@@ -1860,13 +1860,660 @@ fn draw_microphone(ui: &mut Ui, app: &mut App, a: Rect) {
     }
 }
 
-/// Abas da página: Programas, Equalizador, Atraso e Microfone.
+// ---------------------------------------------------------------------------------------------
+// Aba "Surround" (Ponte DTS 5.1 nativa em Rust puro: 10,67 ms · 1509,75 kbps · Equalizador 5.1)
+
+const SURROUND_CABLE_CONSENT: &str = "O VB-CABLE é da VB-Audio, donationware de terceiros: o uso pessoal é livre, com doação opcional, e o uso profissional ou em empresa pede licenças pagas na loja da VB-Audio. O Prisma vai baixar o pacote da página oficial (vb-audio.com), conferir a soma e abrir o instalador da VB-Audio, que pede permissão de administrador. Nele, clique em Install Driver; o PC pode pedir para reiniciar.";
+
+struct SurroundUi {
+    candidates: Option<Vec<audio::HdmiDtsCandidate>>,
+    probing: bool,
+    cable_fmt: Option<(u16, u32, u32)>,
+    cable_checked_ready: bool,
+    cable_busy: bool,
+    body_h: f32,
+}
+
+impl Default for SurroundUi {
+    fn default() -> Self {
+        Self {
+            candidates: None,
+            probing: false,
+            cable_fmt: None,
+            cable_checked_ready: false,
+            cable_busy: false,
+            body_h: 536.0,
+        }
+    }
+}
+
+static SURROUND_UI: Mutex<Option<SurroundUi>> = Mutex::new(None);
+
+fn spawn_surround_probe(hwnd_raw: isize, cable_ready_at_start: bool) {
+    if std::thread::Builder::new()
+        .name("surround-probe".into())
+        .spawn(move || {
+            // Sonda 100% silenciosa: jamais chama IAudioClient::Start().
+            let cands = audio::probe_hdmi_dts_endpoints();
+            let cable_fmt = crate::sys::vbcable::cable_input_format();
+            if let Ok(mut g) = SURROUND_UI.lock() {
+                let st = g.get_or_insert_with(SurroundUi::default);
+                st.candidates = Some(cands);
+                st.cable_fmt = cable_fmt;
+                st.cable_checked_ready = cable_ready_at_start || cable_fmt.is_some();
+                st.probing = false;
+            }
+            invalidate_hwnd(hwnd_raw);
+        })
+        .is_err()
+    {
+        if let Ok(mut g) = SURROUND_UI.lock() {
+            g.get_or_insert_with(SurroundUi::default).probing = false;
+        }
+    }
+}
+
+fn draw_surround(ui: &mut Ui, app: &mut App, a: Rect) {
+    use crate::i18n::{comma, tr};
+    use crate::sys::surround::{self, SurroundState, SurroundTestCmd};
+    use crate::sys::vbcable::{self, Stage};
+
+    let hwnd_raw = app.main.as_ref().map_or(0isize, |m| m.hwnd.0 as isize);
+    let cable_stage = vbcable::stage();
+    let cable_ready = matches!(cable_stage, Stage::Ready);
+
+    // Snapshot breve sem segurar SURROUND_UI.lock() durante o desenho nem durante ações do usuário.
+    let (cands, probing, cable_fmt, cable_busy, prev_body_h) = {
+        let mut guard = SURROUND_UI.lock().unwrap_or_else(|e| e.into_inner());
+        let st = guard.get_or_insert_with(SurroundUi::default);
+        if !cable_ready {
+            st.cable_checked_ready = false;
+        }
+        let need_initial_probe = st.candidates.is_none() && !st.probing;
+        let need_post_install_fmt = cable_ready && !st.cable_checked_ready && !st.probing;
+        if need_initial_probe || need_post_install_fmt {
+            st.probing = true;
+            spawn_surround_probe(hwnd_raw, cable_ready);
+        }
+        (
+            st.candidates.clone().unwrap_or_default(),
+            st.probing,
+            st.cable_fmt,
+            st.cable_busy,
+            st.body_h,
+        )
+    };
+
+    let tel = surround::telemetry();
+    let is_live = matches!(tel.state, SurroundState::Active | SurroundState::WarmingUp);
+    let is_busy_toggle = surround::is_transitioning();
+
+    // Auto-seleciona primeira saída HDMI compatível com DTS exclusivo se `surround_out` ainda estiver vazio.
+    if app.cfg.surround_out.is_empty() {
+        if let Some(best) = cands.iter().find(|c| c.dts_exclusive).or_else(|| cands.first()) {
+            app.cfg.surround_out = best.id.clone();
+            app.cfg.save();
+        }
+    }
+
+    // Enquanto o Surround está ao vivo, resolve o dispositivo selecionado diretamente pelo `tel.hdmi_id` ativo.
+    let effective_id = if is_live && !tel.hdmi_id.is_empty() {
+        tel.hdmi_id.as_str()
+    } else {
+        app.cfg.surround_out.as_str()
+    };
+    let sel_idx_init = cands
+        .iter()
+        .position(|c| c.id.eq_ignore_ascii_case(effective_id))
+        .unwrap_or(0);
+    let sel_cand = cands.get(sel_idx_init).cloned();
+    let active_hdmi_id = if is_live && !tel.hdmi_id.is_empty() {
+        tel.hdmi_id.clone()
+    } else {
+        sel_cand.as_ref().map(|c| c.id.clone()).unwrap_or_default()
+    };
+
+    let fmt_num = |s: String| s.replace('.', comma());
+
+    let scroll_r = rect(a.x, a.y, a.w - 10.0, a.h);
+    ui.begin_scroll("sur-scroll", scroll_r, prev_body_h);
+    let rw = scroll_r.w - 2.0;
+    let mut y = a.y;
+
+    // 1) Cartão principal (Hero): Estado + Botão Ligar/Desligar + Seletor HDMI/eARC.
+    let c1_h = 112.0;
+    let c1 = rect(a.x, y, rw, c1_h);
+    if is_live {
+        ui.card_hero(c1);
+    } else {
+        ui.card(c1);
+    }
+
+    let cta_w = 180.0;
+    let cta_r = rect(c1.right() - 16.0 - cta_w, c1.y + 12.0, cta_w, 34.0);
+    let title_tw = measure("Surround DTS 5.1", 15.5, Weight::Semibold, None).0;
+    ui.title(rect(c1.x + 16.0, c1.y + 12.0, (title_tw + 6.0).min(cta_r.x - c1.x - 24.0), 22.0), "Surround DTS 5.1");
+
+    let (st_txt, st_col) = match tel.state {
+        SurroundState::Active => ("Ativo · DTS 5.1", OK),
+        SurroundState::Starting => ("Iniciando…", ACCENT),
+        SurroundState::WarmingUp => ("Aquecendo eARC…", ACCENT),
+        SurroundState::Error => ("Atenção", WARN),
+        SurroundState::Inactive => {
+            if !cable_ready {
+                ("Instale o VB-CABLE", WARN)
+            } else if sel_cand.as_ref().is_some_and(|c| c.dts_exclusive) {
+                ("Pronto · HDMI DTS", OK)
+            } else if probing {
+                ("Verificando HDMI…", ACCENT)
+            } else {
+                ("Sem saída DTS", MUTED)
+            }
+        }
+    };
+    let bx = c1.x + 16.0 + title_tw + 12.0;
+    if bx + 120.0 < cta_r.x {
+        ui.badge_dot(bx, c1.y + 12.0, 22.0, st_txt, st_col);
+    }
+
+    ui.c.text_fit(
+        rect(c1.x + 16.0, c1.y + 37.0, (cta_r.x - c1.x - 28.0).max(160.0), 18.0),
+        "Codificador DTS Core 5.1 em Rust puro (10,67 ms · 1509,75 kbps) direto para HDMI/eARC exclusivo.",
+        12.0,
+        TEXT2,
+        Align::Left,
+        Weight::Regular,
+    );
+
+    let can_start = !is_busy_toggle
+        && cable_ready
+        && sel_cand.as_ref().is_some_and(|c| c.dts_exclusive)
+        && !active_hdmi_id.is_empty();
+    let need_vbc_install = matches!(cable_stage, Stage::Absent | Stage::Failed(_));
+    let toggle_hit = if is_live {
+        ui.button_tone("sur-toggle", cta_r, "Desligar Surround", WARN, !is_busy_toggle)
+    } else if is_busy_toggle {
+        ui.button_ex("sur-toggle", cta_r, "Aguarde…", false, false)
+    } else if need_vbc_install {
+        ui.button_prism("sur-toggle", cta_r, "Instalar VB-CABLE…", true)
+    } else {
+        ui.button_prism("sur-toggle", cta_r, "Ligar Surround", can_start)
+    };
+    if toggle_hit {
+        if is_live {
+            surround::stop_async(true, "Surround DTS 5.1 desligado — saída anterior restaurada", hwnd_raw);
+        } else if need_vbc_install {
+            ui.ask("sur-vbc-ask", &tr("Instalar o VB-CABLE?"), &tr(SURROUND_CABLE_CONSENT));
+        } else {
+            if !app.cfg.surround_out.eq_ignore_ascii_case(&active_hdmi_id) {
+                app.cfg.surround_out = active_hdmi_id.clone();
+                app.cfg.save();
+            }
+            let (eq_name, eq_prof) = surround::resolve_eq_for_app(app, &active_hdmi_id);
+            surround::start_async(
+                active_hdmi_id.clone(),
+                app.cfg.surround_eq,
+                app.cfg.surround_rear_db,
+                eq_name,
+                eq_prof,
+                hwnd_raw,
+            );
+        }
+    }
+
+    // Linha 2 do cartão Hero: seletor de saída HDMI + botão Recarregar + indicador DMA alinhado à mesma linha-base (34 px)
+    let ref_w = 108.0;
+    let dma_lbl = if is_live && tel.hdmi_dma_ms > 0.0 {
+        let ms = fmt_num(format!("{:.2}", tel.hdmi_dma_ms));
+        format!("DTS 5.1 · {ms} ms DMA")
+    } else if let Some(ref c) = sel_cand {
+        if c.dts_exclusive {
+            let ms = fmt_num(format!("{:.2}", c.dma_ms));
+            format!("DTS 5.1 · {ms} ms DMA")
+        } else {
+            tr("Sem DTS exclusivo").into_owned()
+        }
+    } else if probing {
+        tr("Sondando…").into_owned()
+    } else {
+        tr("Nenhuma saída").into_owned()
+    };
+    let dma_w = (measure_raw(&dma_lbl, 12.0, Weight::Semibold) + 34.0).max(144.0);
+    let sel_w = (c1.w - 32.0 - ref_w - dma_w - 16.0).max(180.0);
+    let hdmi_sel_r = rect(c1.x + 16.0, c1.y + 66.0, sel_w, 34.0);
+    let ref_r = rect(hdmi_sel_r.right() + 8.0, c1.y + 66.0, ref_w, 34.0);
+    if ui.button_ex("sur-refresh", ref_r, "Recarregar", false, !probing) {
+        if let Ok(mut g) = SURROUND_UI.lock() {
+            g.get_or_insert_with(SurroundUi::default).probing = true;
+        }
+        spawn_surround_probe(hwnd_raw, cable_ready);
+    }
+    let dma_col = if is_live || sel_cand.as_ref().is_some_and(|c| c.dts_exclusive) { OK } else { WARN };
+    let dma_box = rect(ref_r.right() + 8.0, c1.y + 66.0, dma_w, 34.0);
+    ui.c.round(dma_box, 9.0, BG);
+    ui.c.round_line(dma_box, 9.0, dma_col.alpha(0.45), 1.0);
+    ui.c.circle(dma_box.x + 12.0, dma_box.y + dma_box.h * 0.5, 3.5, dma_col);
+    ui.c.text_fit_raw(
+        rect(dma_box.x + 22.0, dma_box.y, dma_box.w - 30.0, dma_box.h),
+        &dma_lbl,
+        12.0,
+        TEXT,
+        Align::Left,
+        Weight::Semibold,
+    );
+    y = c1.bottom() + 8.0;
+
+    // 2) Faixa de 4 KPIs tabulares (Motor, Latência PC->HDMI, Entrada Virtual, Equalizador 5.1)
+    let kpi_h = 74.0;
+    let kw = (rw - 36.0) / 4.0;
+    ui.kpi_card(
+        rect(a.x, y, kw, kpi_h),
+        "MOTOR & CODEC",
+        "DTS-512",
+        &fmt_num("10.67 ms · 1509.75 kbps · FILTS 0".into()),
+        ACCENT,
+    );
+
+    let (lat_val, lat_sub, lat_col) = if is_live {
+        (
+            fmt_num(format!("{:.1} ms", tel.total_pc_out_ms)),
+            fmt_num(format!(
+                "DMA {:.1} · Ring {:.1} · Enc {:.0} µs · U:{} T:{}",
+                tel.hdmi_dma_ms, tel.ring_fill_ms, tel.encode_us, tel.underruns, tel.drift_trims
+            )),
+            if tel.underruns == 0 { OK } else { WARN },
+        )
+    } else if let Some(ref c) = sel_cand {
+        if c.dts_exclusive {
+            let est = 10.67 + c.dma_ms + 3.0;
+            let dma_s = fmt_num(format!("{:.2}", c.dma_ms));
+            (
+                fmt_num(format!("~{est:.1} ms")),
+                tr("DMA {} ms · 0 pipe VBCABLE").replace("{}", &dma_s),
+                OK,
+            )
+        } else {
+            ("—".into(), tr("Escolha uma saída HDMI/eARC").into_owned(), MUTED)
+        }
+    } else {
+        ("—".into(), tr("Aguardando leitura HDMI").into_owned(), MUTED)
+    };
+    ui.kpi_card(rect(a.x + kw + 12.0, y, kw, kpi_h), "LATÊNCIA PC→HDMI", &lat_val, &lat_sub, lat_col);
+
+    let (in_val, in_sub, in_col): (String, String, Color) = if is_live && tel.input_channels > 0 {
+        let ch_lbl = match tel.input_channels {
+            8 => "7.1",
+            6 => "5.1",
+            2 => "2.0",
+            _ => "PCM",
+        };
+        (
+            format!("{ch_lbl} · {} kHz", tel.input_rate / 1000),
+            tr("Loopback direto CABLE Input").into_owned(),
+            if tel.input_channels == 8 { OK } else { WARN },
+        )
+    } else if !cable_ready {
+        (tr("Ausente").into_owned(), tr("Instale o VB-CABLE abaixo").into_owned(), WARN)
+    } else if let Some((ch, rate, mask)) = cable_fmt {
+        let ch_lbl = match ch {
+            8 => "7.1",
+            6 => "5.1",
+            2 => "2.0",
+            _ => "PCM",
+        };
+        let is_71 = ch == 8 && rate == 48_000 && mask == 0x063F;
+        (
+            format!("{ch_lbl} · {} kHz", (rate / 1000).max(1)),
+            if is_71 { tr("Loopback direto pronto").into_owned() } else { tr("Clique em Configurar 7.1").into_owned() },
+            if is_71 { OK } else { WARN },
+        )
+    } else {
+        (tr("Pronto").into_owned(), tr("CABLE Input detectado").into_owned(), OK)
+    };
+    ui.kpi_card(rect(a.x + 2.0 * (kw + 12.0), y, kw, kpi_h), "ENTRADA VIRTUAL", &in_val, &in_sub, in_col);
+
+    let (eq_val, eq_sub, eq_col): (String, String, Color) = if !app.cfg.surround_eq {
+        (tr("Desligado").into_owned(), tr("Áudio direto sem equalização").into_owned(), MUTED)
+    } else if is_live {
+        let name = if tel.eq_active_name.is_empty() { tr("Curva plana").into_owned() } else { tel.eq_active_name.clone() };
+        (
+            name,
+            if tel.eq_applied {
+                tr("Ativo em 6 ch (L R C LFE SL SR)").into_owned()
+            } else {
+                tr("Pronto em 6 ch (perfil plano)").into_owned()
+            },
+            OK,
+        )
+    } else {
+        let name = surround::resolve_eq_name_for_app(app, &active_hdmi_id);
+        let shown = if name.is_empty() { tr("Curva plana").into_owned() } else { name };
+        (shown, tr("6 ch antes do DTS (ignora SysFx)").into_owned(), ACCENT)
+    };
+    ui.kpi_card(rect(a.x + 3.0 * (kw + 12.0), y, kw, kpi_h), "EQUALIZADOR 5.1", &eq_val, &eq_sub, eq_col);
+    y += kpi_h + 8.0;
+
+    // 3) Cartão de Opções, Equalizador 5.1 & Fold-Down 7.1 -> 5.1
+    let c3_h = 140.0;
+    let c3 = rect(a.x, y, rw, c3_h);
+    ui.card(c3);
+    let left_w = ((c3.w - 44.0) * 0.56).floor();
+    let right_x = c3.x + 16.0 + left_w + 12.0;
+    let right_w = (c3.right() - 16.0 - right_x).max(180.0);
+
+    let mut eq_on = app.cfg.surround_eq;
+    if ui.switch_tile(
+        "sur-eq-on",
+        rect(c3.x + 16.0, c3.y + 10.0, left_w, 54.0),
+        "Equalizador 5.1 antes do DTS",
+        "Aplica EQ paramétrico/gráfico, graves LR4 e loudness nos 6 canais.",
+        &mut eq_on,
+    ) {
+        app.cfg.surround_eq = eq_on;
+        app.cfg.save();
+        let (eq_name, eq_prof) = surround::resolve_eq_for_app(app, &active_hdmi_id);
+        surround::sync_eq(eq_on, &eq_name, eq_prof.as_ref());
+    }
+
+    let mut auto_on = app.cfg.surround_auto;
+    if ui.switch_tile(
+        "sur-auto-on",
+        rect(c3.x + 16.0, c3.y + 74.0, left_w, 54.0),
+        "Ligar automaticamente ao abrir o Prisma",
+        "Restaura sua saída padrão em 5 camadas (fechar, headset ou queda).",
+        &mut auto_on,
+    ) {
+        app.cfg.surround_auto = auto_on;
+        app.cfg.save();
+    }
+
+    // Coluna direita: Fold-down 7.1 -> 5.1 (-6..=0 dB) + abrir Equalizador + nota de restauração
+    let rear_db = app.cfg.surround_rear_db.clamp(-6, 0);
+    let rear_badge = if rear_db == -3 {
+        tr("-3 dB · Ideal").into_owned()
+    } else {
+        format!("{rear_db} dB")
+    };
+    let rear_bw = (measure_raw(&rear_badge, 11.5, Weight::Semibold) + 18.0).max(28.0);
+    ui.c.text_fit(
+        rect(right_x, c3.y + 12.0, (right_w - rear_bw - 8.0).max(80.0), 18.0),
+        "Traseiras 7.1 → 5.1",
+        13.0,
+        TEXT,
+        Align::Left,
+        Weight::Semibold,
+    );
+    ui.badge_raw(right_x + right_w - rear_bw, c3.y + 10.0, 20.0, &rear_badge, ACCENT);
+
+    let rear_opts: [i8; 5] = [-6, -4, -3, -2, 0];
+    let rbw = (right_w - 24.0) / rear_opts.len() as f32;
+    for (i, &db) in rear_opts.iter().enumerate() {
+        let br = rect(right_x + i as f32 * (rbw + 6.0), c3.y + 36.0, rbw, 30.0);
+        let lbl = format!("{db} dB");
+        let hit = if rear_db == db {
+            ui.button_tone(&format!("sur-rear-{i}"), br, &lbl, ACCENT, true)
+        } else {
+            ui.button(&format!("sur-rear-{i}"), br, &lbl, false)
+        };
+        if hit && app.cfg.surround_rear_db != db {
+            app.cfg.surround_rear_db = db;
+            app.cfg.save();
+            surround::set_rear_db(db);
+        }
+    }
+
+    let eq_btn_r = rect(right_x, c3.y + 74.0, right_w, 30.0);
+    if ui.button("sur-open-eq", eq_btn_r, "Abrir Equalizador 5.1 nesta saída", false) {
+        if !active_hdmi_id.is_empty() {
+            app.eq.dev = active_hdmi_id.clone();
+        }
+        app.eq.tab = 1;
+    }
+
+    let safe_note = if is_live && !tel.restore_name.is_empty() {
+        tr("Saída protegida: volta para {}").replace("{}", &tel.restore_name)
+    } else if !tel.error.is_empty() {
+        tr("Último aviso: {}").replace("{}", &tel.error)
+    } else if let Some(sp) = sel_cand.as_ref().filter(|c| !c.spatial.is_empty()).map(|c| c.spatial.as_str()) {
+        tr("{} ativo no Windows · DTS exclusivo ignora SysFx e mantém EQ 5.1.").replace("{}", sp)
+    } else {
+        tr("Proteção 5 camadas ativa · trocar para headset pausa automaticamente.").into_owned()
+    };
+    ui.c.text_fit_raw(
+        rect(right_x, c3.y + 112.0, right_w, 18.0),
+        &safe_note,
+        11.5,
+        if !tel.error.is_empty() && !is_live { WARN } else { TEXT2 },
+        Align::Left,
+        Weight::Regular,
+    );
+    y = c3.bottom() + 8.0;
+
+    // 4) Faixa de teste de caixas & clique de sincronia (25 ms)
+    let c4_h = 82.0;
+    let c4 = rect(a.x, y, rw, c4_h);
+    ui.card(c4);
+    ui.title(rect(c4.x + 16.0, c4.y + 10.0, 320.0, 20.0), "Teste de caixas e sincronia (DTS 5.1)");
+    let test_busy = surround::is_standalone_test_running();
+    let mode_lbl = if is_live {
+        tr("Injeção ao vivo (0 corte)")
+    } else if test_busy {
+        tr("Tocando teste DTS…")
+    } else {
+        tr("Aquecimento eARC 2 s")
+    };
+    let mw = (measure_raw(&mode_lbl, 11.5, Weight::Semibold) + 18.0).max(110.0);
+    ui.badge_raw(c4.right() - 16.0 - mw, c4.y + 9.0, 21.0, &mode_lbl, if is_live { OK } else { TEXT2 });
+
+    let can_test = !active_hdmi_id.is_empty()
+        && !is_busy_toggle
+        && (is_live || (!test_busy && sel_cand.as_ref().is_some_and(|c| c.dts_exclusive)));
+    let click_w = 116.0;
+    let sweep_w = 122.0;
+    let spk_gap = 6.0;
+    let spk_area = (c4.w - 32.0 - click_w - sweep_w - spk_gap * 7.0).max(240.0);
+    let spk_w = spk_area / 6.0;
+    let row_y = c4.y + 40.0;
+
+    let mut pending_cmd: Option<SurroundTestCmd> = None;
+    if ui.button_tone("sur-tst-click", rect(c4.x + 16.0, row_y, click_w, 32.0), "Clique 25 ms", ACCENT, can_test) {
+        pending_cmd = Some(SurroundTestCmd::Click);
+    }
+    let spk_btns: [(&str, usize); 6] = [
+        ("FL", 0), ("FC", 1), ("FR", 2), ("SL", 4), ("SR", 3), ("LFE", 5),
+    ];
+    let mut sx = c4.x + 16.0 + click_w + spk_gap;
+    for (lbl, slot) in spk_btns {
+        if ui.button_ex(&format!("sur-tst-ch-{slot}"), rect(sx, row_y, spk_w, 32.0), lbl, false, can_test) {
+            pending_cmd = Some(SurroundTestCmd::Channel(slot));
+        }
+        sx += spk_w + spk_gap;
+    }
+    if ui.button_ex("sur-tst-all", rect(sx, row_y, sweep_w, 32.0), "Varredura 5.1", false, can_test) {
+        pending_cmd = Some(SurroundTestCmd::SweepAll);
+    }
+    if let Some(cmd) = pending_cmd {
+        match surround::trigger_test(&active_hdmi_id, cmd, hwnd_raw) {
+            Ok(()) if !is_live => app.toast.info("Teste DTS 5.1 iniciado (2 s de aquecimento eARC + tom)"),
+            Ok(()) => {}
+            Err(e) => app.toast.info(&tr("Teste DTS: {}").replace("{}", &e)),
+        }
+    }
+    y = c4.bottom() + 8.0;
+
+    // 5) Cartão VB-CABLE (instalação oficial em 1 clique + configuração automática 7.1 48 kHz)
+    let c5_h = 92.0;
+    let c5 = rect(a.x, y, rw, c5_h);
+    ui.card(c5);
+    let (vb_badge, vb_col, vb_desc) = match &cable_stage {
+        Stage::Absent => (
+            tr("Não instalado").into_owned(),
+            WARN,
+            tr("Necessário para capturar áudio 7.1 dos jogos em loopback direto (sem atraso). Instalação oficial da VB-Audio em 1 clique.").into_owned(),
+        ),
+        Stage::Downloading => (tr("Baixando…").into_owned(), ACCENT, tr("Baixando o pacote oficial do VB-CABLE (vb-audio.com) e conferindo SHA-256.").into_owned()),
+        Stage::Installing => (tr("Instalando…").into_owned(), ACCENT, tr("No instalador da VB-Audio, clique em Install Driver.").into_owned()),
+        Stage::Reboot => (tr("Reinicie o PC").into_owned(), WARN, tr("Se o instalador terminou, reinicie o Windows para o CABLE Input aparecer.").into_owned()),
+        Stage::Removing => (tr("Removendo…").into_owned(), ACCENT, tr("No instalador da VB-Audio, clique em Remove Driver.").into_owned()),
+        Stage::Failed(e) => (tr("Falhou").into_owned(), WARN, tr("Instalação do VB-CABLE falhou: {}").replace("{}", e)),
+        Stage::Ready => match cable_fmt {
+            Some((ch, rate, mask)) if ch == 8 && rate == 48_000 && mask == 0x063F => (
+                format!("7.1 · {} kHz", rate / 1000),
+                OK,
+                tr("VB-CABLE pronto em 7.1 (48 kHz). Captura direta em loopback no CABLE Input com latência mínima.").into_owned(),
+            ),
+            Some((ch, rate, _)) => (
+                format!("{ch} ch · {} kHz", (rate / 1000).max(1)),
+                WARN,
+                tr("CABLE Input ainda não está em 7.1 (48 kHz). Clique em Configurar 7.1 para ajustar automaticamente.").into_owned(),
+            ),
+            None => (
+                tr("Pronto").into_owned(),
+                OK,
+                tr("VB-CABLE detectado. Ao ligar o Surround, o Prisma garante 7.1 (48 kHz) automaticamente.").into_owned(),
+            ),
+        },
+    };
+    let vb_btn_w = 180.0;
+    let vb_btn_r = rect(c5.right() - 16.0 - vb_btn_w, c5.y + 12.0, vb_btn_w, 32.0);
+    let vb_tw = measure("Cabo virtual (VB-CABLE)", 14.5, Weight::Semibold, None).0;
+    ui.title(rect(c5.x + 16.0, c5.y + 12.0, vb_tw + 8.0, 20.0), "Cabo virtual (VB-CABLE)");
+    ui.badge_raw(c5.x + 26.0 + vb_tw, c5.y + 12.0, 21.0, &vb_badge, vb_col);
+    ui.c.text_wrap_raw(
+        rect(c5.x + 16.0, c5.y + 38.0, (vb_btn_r.x - c5.x - 28.0).max(200.0), 44.0),
+        &vb_desc,
+        12.0,
+        TEXT2,
+        Weight::Regular,
+    );
+
+    match &cable_stage {
+        Stage::Absent | Stage::Failed(_) => {
+            if ui.button_prism("sur-vbc-install", vb_btn_r, "Instalar VB-CABLE…", true) {
+                ui.ask("sur-vbc-ask", &tr("Instalar o VB-CABLE?"), &tr(SURROUND_CABLE_CONSENT));
+            }
+            if ui.button("sur-vbc-chk", rect(vb_btn_r.x, vb_btn_r.bottom() + 6.0, vb_btn_w, 30.0), "Já instalei", false) {
+                vbcable::recheck();
+                if let Ok(mut g) = SURROUND_UI.lock() {
+                    let st = g.get_or_insert_with(SurroundUi::default);
+                    st.cable_checked_ready = false;
+                    st.probing = true;
+                }
+                spawn_surround_probe(hwnd_raw, matches!(vbcable::stage(), Stage::Ready));
+            }
+        }
+        Stage::Reboot => {
+            if ui.button("sur-vbc-reboot", vb_btn_r, "Já reiniciei", false) {
+                vbcable::recheck();
+                if let Ok(mut g) = SURROUND_UI.lock() {
+                    let st = g.get_or_insert_with(SurroundUi::default);
+                    st.cable_checked_ready = false;
+                    st.probing = true;
+                }
+                spawn_surround_probe(hwnd_raw, matches!(vbcable::stage(), Stage::Ready));
+            }
+        }
+        Stage::Ready => {
+            let need_71 = cable_fmt.is_none_or(|(ch, rate, mask)| ch != 8 || rate != 48_000 || mask != 0x063F);
+            let can_cfg_71 = !cable_busy && !is_live && !is_busy_toggle;
+            let hit = if need_71 {
+                ui.button_prism("sur-vbc-71", vb_btn_r, "Configurar 7.1 (48 kHz)", can_cfg_71)
+            } else {
+                ui.button_ex("sur-vbc-71", vb_btn_r, "Reaplicar 7.1 (48 kHz)", false, can_cfg_71)
+            };
+            if hit {
+                if let Ok(mut g) = SURROUND_UI.lock() {
+                    g.get_or_insert_with(SurroundUi::default).cable_busy = true;
+                }
+                if std::thread::Builder::new()
+                    .name("vbc-71".into())
+                    .spawn(move || {
+                        if let Err(e) = vbcable::ensure_71_48k() {
+                            crate::config::log(&format!("vbcable 7.1: {e}"));
+                            surround::report_ui_notice(
+                                crate::i18n::tr("VB-CABLE 7.1: {}").replace("{}", &e),
+                            );
+                        }
+                        let fmt = vbcable::cable_input_format();
+                        if let Ok(mut g) = SURROUND_UI.lock() {
+                            let s = g.get_or_insert_with(SurroundUi::default);
+                            s.cable_fmt = fmt;
+                            s.cable_checked_ready = true;
+                            s.cable_busy = false;
+                        }
+                        invalidate_hwnd(hwnd_raw);
+                    })
+                    .is_err()
+                {
+                    if let Ok(mut g) = SURROUND_UI.lock() {
+                        g.get_or_insert_with(SurroundUi::default).cable_busy = false;
+                    }
+                }
+            }
+        }
+        Stage::Downloading | Stage::Installing | Stage::Removing => {
+            let _ = ui.button_ex("sur-vbc-wait", vb_btn_r, "Aguarde…", false, false);
+        }
+    }
+    if ui.answered("sur-vbc-ask") {
+        vbcable::start_install();
+    }
+    y = c5.bottom() + 4.0;
+
+    // Dropdown HDMI desenhado por último para sobrepor os demais cartões (travado enquanto ao vivo para manter sincronia).
+    if !cands.is_empty() {
+        let opts: Vec<String> = cands
+            .iter()
+            .map(|c| {
+                if c.dts_exclusive {
+                    let ms = fmt_num(format!("{:.2}", c.dma_ms));
+                    format!("{}  ·  DTS 5.1 ({ms} ms)", c.name)
+                } else {
+                    let khz = if c.rate > 0 { c.rate / 1000 } else { 48 };
+                    tr("{}  ·  {} ch {} kHz (sem DTS)")
+                        .replacen("{}", &c.name, 1)
+                        .replacen("{}", &c.channels.max(2).to_string(), 1)
+                        .replacen("{}", &khz.to_string(), 1)
+                }
+            })
+            .collect();
+        if is_live {
+            ui.c.round(hdmi_sel_r, 9.0, BG);
+            ui.c.round_line(hdmi_sel_r, 9.0, BORDER, 1.0);
+            let cur_lbl = opts.get(sel_idx_init).map(String::as_str).unwrap_or("");
+            ui.c.text_fit_raw(
+                rect(hdmi_sel_r.x + 12.0, hdmi_sel_r.y, hdmi_sel_r.w - 24.0, hdmi_sel_r.h),
+                cur_lbl,
+                13.0,
+                TEXT,
+                Align::Left,
+                Weight::Regular,
+            );
+            ui.tip(hdmi_sel_r, "Desligue o Surround para trocar a saída HDMI");
+        } else {
+            let mut sel_i = sel_idx_init;
+            if ui.select("sur-hdmi-dev", hdmi_sel_r, &opts, &mut sel_i) {
+                if let Some(chosen) = cands.get(sel_i) {
+                    app.cfg.surround_out = chosen.id.clone();
+                    app.cfg.save();
+                }
+            }
+        }
+    }
+
+    if let Ok(mut g) = SURROUND_UI.lock() {
+        g.get_or_insert_with(SurroundUi::default).body_h = y - a.y;
+    }
+    ui.end_scroll();
+}
+
+/// Abas da página: Programas, Equalizador, Atraso, Microfone e Surround.
 fn tabs(ui: &mut Ui, x: f32, y: f32, sel: &mut usize) {
-    ui.tabs("snd-tab", x, y, &["Programas", "Equalizador", "Atraso", "Microfone"].map(crate::i18n::tr), sel, true, None);
+    ui.tabs("snd-tab", x, y, &["Programas", "Equalizador", "Atraso", "Microfone", "Surround"].map(crate::i18n::tr), sel, true, None);
 }
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
-    header(ui, a, "Som", "Volume, aparelhos, equalizador, microfone e diagnóstico de atraso.");
+    header(ui, a, "Som", "Volume, aparelhos, equalizador, microfone, atraso e Surround DTS 5.1.");
     let x = a.x + 28.0;
     let w = a.w - 56.0;
     tabs(ui, x, 84.0, &mut app.eq.tab);
@@ -1878,6 +2525,9 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     }
     if app.eq.tab == 3 {
         return draw_microphone(ui, app, rect(x, 132.0, w, a.h - 132.0 - 20.0));
+    }
+    if app.eq.tab == 4 {
+        return draw_surround(ui, app, rect(x, 132.0, w, a.h - 132.0 - 20.0));
     }
     defaults_button(ui, app, a.right() - 124.0, crate::config::Defaults::Volume, "Volta o modificador, o passo e o aviso na tela ao padrão.");
 

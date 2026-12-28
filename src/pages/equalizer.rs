@@ -82,23 +82,23 @@ fn eval_curve_cache<'a>(
 
 #[derive(Default)]
 pub struct State {
-    /// Aba da página Som: 0 Programas, 1 Equalizador, 2 Atraso.
+    /// Aba da página Som: 0 Programas, 1 Equalizador, 2 Atraso, 3 Microfone, 4 Surround.
     pub tab: usize,
     /// Aparelho aberto (id do Windows) e o formato dele, lido de vez em quando.
-    dev: String,
+    pub(crate) dev: String,
     out: Option<(Instant, audio::Output)>,
     /// Perfis do aparelho, o aberto ("" é o plano) e o conteúdo.
     list: Vec<String>,
-    name: String,
-    prof: Profile,
+    pub(crate) name: String,
+    pub(crate) prof: Profile,
     /// Geração monotônica do perfil para invalidar o cache da curva Direct2D.
-    prof_gen: u64,
+    pub(crate) prof_gen: u64,
     curve: Option<CurveCache>,
     /// Cache da leitura CTA-861 EDID de áudio.
     edid: Option<(Instant, Vec<audio::EdidAudioInfo>)>,
-    loaded: Option<String>,
+    pub(crate) loaded: Option<String>,
     /// Mudou: grava um pouco depois (o motor troca o som a cada gravação).
-    save_at: Option<Instant>,
+    pub(crate) save_at: Option<Instant>,
     graphic: bool,
     sel: usize,
     last_press: Option<Instant>,
@@ -108,7 +108,7 @@ pub struct State {
     naming: Option<(u8, String)>,
     imported: Option<Profile>,
     bufs: HashMap<String, String>,
-    compare: bool,
+    pub(crate) compare: bool,
     /// Estado do motor: quando leu, registrado no Windows, ligado neste aparelho, precisa atualizar.
     apo: Option<(Instant, bool, bool, bool)>,
     busy: bool,
@@ -190,6 +190,12 @@ fn choose(st: &mut State, app: &mut App, name: &str) {
     if let Err(e) = eq::set_device(&g, (!st.name.is_empty()).then_some(&st.prof)) {
         app.log(&format!("equalizador: {e}"));
     }
+    crate::sys::surround::notify_eq_edit(
+        &st.dev,
+        app.cfg.surround_eq,
+        &st.name,
+        (!st.name.is_empty()).then_some(&st.prof),
+    );
 }
 
 fn flush(st: &mut State, app: &mut App) {
@@ -202,6 +208,12 @@ fn flush(st: &mut State, app: &mut App) {
     if !st.compare {
         r = r.and(eq::set_device(&g, Some(&st.prof)));
     }
+    crate::sys::surround::notify_eq_edit(
+        &st.dev,
+        app.cfg.surround_eq,
+        &st.name,
+        (!st.compare).then_some(&st.prof),
+    );
     if let Err(e) = r {
         app.log(&format!("equalizador: {e}"));
         app.toast.info("Não consegui gravar o perfil do equalizador");
@@ -280,7 +292,10 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
         return;
     }
     if !outputs.iter().any(|d| d.id == st.dev) {
-        st.dev = audio::default_id(false).filter(|id| outputs.iter().any(|d| d.id == *id)).unwrap_or_else(|| outputs[0].id.clone());
+        st.dev = crate::sys::surround::active_hdmi_id()
+            .filter(|id| outputs.iter().any(|d| d.id.eq_ignore_ascii_case(id)))
+            .or_else(|| audio::default_id(false).filter(|id| outputs.iter().any(|d| d.id == *id)))
+            .unwrap_or_else(|| outputs[0].id.clone());
     }
     if st.loaded.as_deref() != Some(st.dev.as_str()) {
         if st.save_at.is_some() {
@@ -305,10 +320,27 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
     let out = st.out.as_ref().map(|o| o.1.clone()).unwrap_or_default();
     let edid_summary = st.edid.as_ref().and_then(|(_, list)| audio::edid_audio_summary(list, out.channels, &out.spatial));
     let (_, registered, active, needs_refresh) = st.apo.unwrap_or((now, false, false, false));
-    let rate = if out.rate > 0 { out.rate as f64 } else { 48_000.0 };
-    let names: Vec<&'static str> = prisma_eq::channel_names(out.mask, out.channels.max(2) as usize).into_iter().filter(|n| !n.is_empty()).collect();
-    let spatial = !out.spatial.is_empty();
-    let warn_state = spatial || (registered && needs_refresh);
+    let surround_eq_active = crate::sys::surround::is_eq_active_on(&st.dev, app.cfg.surround_eq);
+    let rate = if surround_eq_active {
+        48_000.0
+    } else if out.rate > 0 {
+        out.rate as f64
+    } else {
+        48_000.0
+    };
+    let names: Vec<&'static str> = if surround_eq_active {
+        prisma_eq::channel_names(crate::sys::surround::engine::SURROUND_51_MASK, 6)
+            .into_iter()
+            .filter(|n| !n.is_empty())
+            .collect()
+    } else {
+        prisma_eq::channel_names(out.mask, out.channels.max(2) as usize)
+            .into_iter()
+            .filter(|n| !n.is_empty())
+            .collect()
+    };
+    let spatial = !out.spatial.is_empty() && !surround_eq_active;
+    let warn_state = spatial || (!surround_eq_active && registered && needs_refresh);
     let editable = !st.name.is_empty();
 
     let prev_scroll = ui.scroll_y_of("eq-scroll");
@@ -345,9 +377,19 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
         8 => "7.1".into(),
         n => tr("{} canais").replace("{}", &n.to_string()),
     };
-    let eq_st_lbl = if active { format!("EQ · {}", tr("Ativo")) } else { format!("EQ · {}", tr("Desligado")) };
-    let eq_st_w = ui.badge_dot_raw(c.x + 16.0, c.y + 75.0, 22.0, &eq_st_lbl, if active { OK } else { MUTED });
-    let fmt = format!("{} kHz · {ch}", (out.rate / 1000).max(1));
+    let eq_st_lbl = if surround_eq_active {
+        tr("Ativo na ponte Surround DTS (5.1)").into_owned()
+    } else if active {
+        format!("EQ · {}", tr("Ativo"))
+    } else {
+        format!("EQ · {}", tr("Desligado"))
+    };
+    let eq_st_w = ui.badge_dot_raw(c.x + 16.0, c.y + 75.0, 22.0, &eq_st_lbl, if surround_eq_active || active { OK } else { MUTED });
+    let fmt = if surround_eq_active {
+        "48 kHz · 5.1 DTS".into()
+    } else {
+        format!("{} kHz · {ch}", (out.rate / 1000).max(1))
+    };
     let fmt_w = (measure_raw(&fmt, 11.5, Weight::Semibold) + 18.0).max(28.0);
     if c.x + 16.0 + eq_st_w + 8.0 + fmt_w <= c.x + 16.0 + half {
         ui.badge_raw(c.x + 16.0 + eq_st_w + 8.0, c.y + 75.0, 22.0, &fmt, ACCENT);
@@ -492,7 +534,9 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
     let has_b0 = registered;
     let btns_total = btn_w + if has_b0 { btn_w + 8.0 } else { 0.0 };
     let motor_text_w = (rw - 48.0 - btns_total).max(200.0);
-    let (badge_txt, badge_col) = if st.busy {
+    let (badge_txt, badge_col) = if surround_eq_active {
+        (tr("Ativo na ponte Surround DTS (5.1)").into_owned(), OK)
+    } else if st.busy {
         (tr("Atualizar").into_owned(), ACCENT)
     } else if spatial {
         (tr("Som espacial").into_owned(), WARN)
@@ -505,7 +549,9 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
     } else {
         (tr("Não instalado").into_owned(), MUTED)
     };
-    let status_body = if st.busy {
+    let status_body = if surround_eq_active {
+        tr("Ativo na ponte Surround DTS (5.1). Os 6 canais (L, R, C, LFE, SL, SR), graves e loudness são aplicados antes do DTS, mesmo com Som Espacial ou sem APO.").into_owned()
+    } else if st.busy {
         tr("Esperando o Windows…").into_owned()
     } else if active {
         tr("Ligado neste aparelho. O som de todos os programas passa pelo perfil do aparelho.").into_owned()
@@ -519,7 +565,7 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
             tr("Conflito com Som Espacial").into_owned(),
             tr("Com {} ligado, o Windows não passa o som deste aparelho pelo equalizador. Desligue o som espacial dele para usar.").replace("{}", &out.spatial),
         ))
-    } else if registered && needs_refresh {
+    } else if !surround_eq_active && registered && needs_refresh {
         Some((
             tr("Atualização do motor disponível").into_owned(),
             tr("O motor do equalizador foi atualizado nesta versão do Prisma e precisa atualizar no Windows.").into_owned(),
@@ -539,7 +585,7 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
         (42.0 + body_th + 14.0).max(76.0)
     };
     let m = rect(a.x, y, rw, mh);
-    if active && !warn_state {
+    if (active || surround_eq_active) && !warn_state {
         ui.card_hero(m);
     } else {
         ui.card(m);
@@ -552,17 +598,24 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
     let m_tw = measure("Motor do equalizador", 15.0, Weight::Semibold, None).0;
     let title_limit = (if has_b0 { b0.x } else { b1.x } - m.x - 24.0).max(100.0);
     ui.title(rect(m.x + 16.0, m.y + 14.0, (m_tw + 6.0).min(title_limit), 22.0), "Motor do equalizador");
+    let right_limit = (if has_b0 { b0.x } else { b1.x }) - 10.0;
     let mbw = (measure_raw(&badge_txt, 11.5, Weight::Semibold) + 18.0).max(28.0);
     let mbx = m.x + 16.0 + m_tw + 10.0;
-    if mbx + mbw <= (if has_b0 { b0.x } else { b1.x }) - 10.0 {
+    if mbx + mbw <= right_limit {
         ui.badge_raw(mbx, m.y + 14.0, 21.0, &badge_txt, badge_col);
+    } else if surround_eq_active {
+        let short_lbl = tr("Surround DTS (5.1)");
+        let sw = (measure_raw(&short_lbl, 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if mbx + sw <= right_limit {
+            ui.badge_raw(mbx, m.y + 14.0, 21.0, &short_lbl, badge_col);
+        }
     }
     if let Some((bt, bb)) = &banner_info {
         ui.banner(rect(m.x + 16.0, m.y + 52.0, m.w - 32.0, banner_h), bt, bb, WARN);
     } else {
         ui.c.text_wrap(rect(m.x + 16.0, m.y + 42.0, motor_text_w, body_th + 4.0), &status_body, 12.0, if st.busy { MUTED } else { TEXT2 }, Weight::Regular);
     }
-    let motor_uses_prism = (!active && !spatial) || (registered && needs_refresh);
+    let motor_uses_prism = (!active && !spatial && !surround_eq_active) || (!surround_eq_active && registered && needs_refresh);
     if active {
         if ui.button_ex("eq-apo-off", b1, "Desligar aqui", false, !st.busy) {
             st.pending = format!("remove:{g}");
@@ -572,13 +625,21 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
                 &tr("O Windows vai pedir administrador. A configuração original do aparelho volta e o som do Windows reinicia (alguns segundos de silêncio)."),
             );
         }
-    } else if ui.button_prism("eq-apo-on", b1, if registered { "Ligar aqui" } else { "Ligar o equalizador…" }, !st.busy && !spatial) {
-        st.pending = format!("install:{g}");
-        ui.ask(
-            "eq-apo",
-            &tr("Ligar o equalizador neste aparelho?"),
-            &tr("O Windows vai pedir administrador. O Prisma copia o motor para Arquivos de Programas, coloca no aparelho e reinicia o som do Windows (alguns segundos de silêncio). A configuração original do aparelho fica guardada para voltar igual ao remover. Nada é baixado.\n\nO motor ainda não é assinado: para o Windows carregar, a proteção do motor de áudio fica desligada (o Equalizer APO faz o mesmo). Conteúdo protegido, como alguns filmes em streaming, pode tocar em qualidade menor ou não tocar."),
-        );
+    } else {
+        let on_lbl = if registered { "Ligar aqui" } else { "Ligar o equalizador…" };
+        let on_hit = if surround_eq_active {
+            ui.button_ex("eq-apo-on", b1, on_lbl, false, !st.busy && !spatial)
+        } else {
+            ui.button_prism("eq-apo-on", b1, on_lbl, !st.busy && !spatial)
+        };
+        if on_hit {
+            st.pending = format!("install:{g}");
+            ui.ask(
+                "eq-apo",
+                &tr("Ligar o equalizador neste aparelho?"),
+                &tr("O Windows vai pedir administrador. O Prisma copia o motor para Arquivos de Programas, coloca no aparelho e reinicia o som do Windows (alguns segundos de silêncio). A configuração original do aparelho fica guardada para voltar igual ao remover. Nada é baixado.\n\nO motor ainda não é assinado: para o Windows carregar, a proteção do motor de áudio fica desligada (o Equalizer APO faz o mesmo). Conteúdo protegido, como alguns filmes em streaming, pode tocar em qualidade menor ou não tocar."),
+            );
+        }
     }
     if registered && needs_refresh {
         let upd_hit = if !active && !spatial {
@@ -661,6 +722,12 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
     if cmp_hit {
         st.compare = !st.compare;
         let _ = eq::set_device(&g, (!st.compare).then_some(&st.prof));
+        crate::sys::surround::notify_eq_edit(
+            &st.dev,
+            app.cfg.surround_eq,
+            &st.name,
+            (!st.compare && !st.name.is_empty()).then_some(&st.prof),
+        );
     }
     let mut ch_opts = vec![tr("Canal: todos").into_owned()];
     ch_opts.extend(names.iter().map(|n| tr("Canal: {}").replace("{}", n)));
@@ -1142,7 +1209,30 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
             let tst_r = rect(cell.right() - test_w - 6.0, cell.y + 6.0, test_w, 28.0);
             ui.tip(tst_r, "Tocar 900 ms de ruído rosa (-18 dBFS) apenas nesta caixa");
             if ui.button(&format!("eq-tst-{i}"), tst_r, "Testar", false) {
-                let _ = audio::play_speaker_test(st.dev.clone(), i, out.channels, out.mask);
+                let surround_owns_dev = crate::sys::surround::active_hdmi_id()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(&st.dev));
+                if surround_eq_active || surround_owns_dev {
+                    // Mapeia ["L", "R", "C", "LFE", "SL", "SR", "RL", "RR"] -> slot SWEEP_CHANNELS [FL=0, FC=1, FR=2, SR=3, SL=4, LFE=5]
+                    let slot = match *ch {
+                        "L" => Some(0),
+                        "C" => Some(1),
+                        "R" => Some(2),
+                        "SR" | "RR" => Some(3),
+                        "SL" | "RL" => Some(4),
+                        "LFE" => Some(5),
+                        _ => None,
+                    };
+                    if let Some(s) = slot {
+                        let hwnd_raw = app.main.as_ref().map_or(0isize, |m| m.hwnd.0 as isize);
+                        let _ = crate::sys::surround::trigger_test(
+                            &st.dev,
+                            crate::sys::surround::SurroundTestCmd::Channel(s),
+                            hwnd_raw,
+                        );
+                    }
+                } else {
+                    let _ = audio::play_speaker_test(st.dev.clone(), i, out.channels, out.mask);
+                }
             }
         }
         if let Some(ref sum) = edid_summary {
@@ -1166,6 +1256,12 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
     if changed && editable {
         st.prof_gen = st.prof_gen.wrapping_add(1);
         st.save_at.get_or_insert(now);
+        crate::sys::surround::notify_eq_edit(
+            &st.dev,
+            app.cfg.surround_eq,
+            &st.name,
+            (!st.compare).then_some(&st.prof),
+        );
     }
     if let Some(t) = st.save_at {
         if now.duration_since(t) > Duration::from_millis(250) {

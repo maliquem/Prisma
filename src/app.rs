@@ -290,6 +290,7 @@ const TRAY_OPEN: u32 = 1;
 const TRAY_WIDGET: u32 = 2;
 const TRAY_OPT: u32 = 3;
 const TRAY_SHOT: u32 = 4;
+const TRAY_SURROUND: u32 = 5;
 const TRAY_EXIT: u32 = 9;
 
 pub struct MainWin {
@@ -1206,6 +1207,17 @@ pub fn start(background: bool) {
                 if mic_ext.auto_duck_enabled {
                     audio::configure_auto_duck(true, mic_ext.duck_target_pct, mic_ext.duck_threshold_dbfs);
                 }
+                if app.cfg.surround_auto && !app.cfg.surround_out.is_empty() && crate::sys::vbcable::input_id().is_some() {
+                    let hdmi_id = app.cfg.surround_out.clone();
+                    let eq_on = app.cfg.surround_eq;
+                    let rear_db = app.cfg.surround_rear_db;
+                    let (eq_name, eq_prof) = crate::sys::surround::resolve_eq_for_app(&app, &hdmi_id);
+                    let _ = std::thread::Builder::new().name("surround-auto".into()).spawn(move || {
+                        if let Err(e) = crate::sys::surround::start(&hdmi_id, eq_on, rear_db, &eq_name, eq_prof.as_ref()) {
+                            crate::config::log(&format!("surround auto: {e}"));
+                        }
+                    });
+                }
             }
             let _ = WTSRegisterSessionNotification(hub, NOTIFY_FOR_THIS_SESSION);
             audio::watch_default_output(hub.0 as isize);
@@ -1285,6 +1297,7 @@ pub fn shutdown() {
     crate::sys::macros::wait_stopped(std::time::Duration::from_millis(50));
     crate::sys::remap::flush_last();
     crate::sys::pads::release_pads();
+    crate::sys::surround::shutdown();
     crate::sys::audio::shutdown();
     crate::pages::share::shutdown();
     crate::downloads::shutdown();
@@ -2277,6 +2290,7 @@ impl App {
             Page::Volume => {
                 crate::sys::keepalive::set(if on { self.cfg.snd_keep } else { 0 });
                 if !on {
+                    crate::sys::surround::stop(true);
                     let _ = crate::sys::eq::apply(None);
                     self.eq_sync.invalidate();
                 }
@@ -3821,6 +3835,16 @@ impl App {
                 Some("meter") => self.page = Page::Meter,
                 Some("shaders") => self.page = Page::Shaders,
                 Some("sound") => self.page = Page::Volume,
+                #[cfg(debug_assertions)]
+                Some("sound-eq") => {
+                    self.page = Page::Volume;
+                    self.eq.tab = 1;
+                }
+                #[cfg(debug_assertions)]
+                Some("sound-surround") => {
+                    self.page = Page::Volume;
+                    self.eq.tab = 4;
+                }
                 Some("guide") => self.page = Page::Guide,
                 Some("home") => self.page = Page::Home,
                 Some("palette") => {
@@ -4331,6 +4355,7 @@ impl App {
         #[cfg(debug_assertions)]
         self.test_shot_tick();
         crate::sys::cmds::term_tick();
+        crate::sys::surround::tick(self);
         if self.on(Page::Shaders) {
             crate::pages::shaders::tick(self);
         }
@@ -5330,13 +5355,47 @@ impl App {
         self.invalidate();
     }
 
-    fn tray_spec(&self) -> (HWND, bool, bool, bool, bool) {
+    pub fn toggle_surround(&mut self) {
+        if crate::sys::surround::is_transitioning() {
+            return;
+        }
+        let hwnd_raw = self.main.as_ref().map_or(0isize, |m| m.hwnd.0 as isize);
+        if crate::sys::surround::is_active() {
+            crate::sys::surround::stop_async(true, "Surround DTS 5.1 desligado — saída restaurada", hwnd_raw);
+            self.invalidate();
+            return;
+        }
+        let hdmi_id = self.cfg.surround_out.clone();
+        if hdmi_id.is_empty() {
+            self.toast.info("Escolha uma saída HDMI com suporte a DTS 5.1 em Som > Surround");
+            self.page = Page::Volume;
+            self.eq.tab = 4;
+            self.show_main();
+            return;
+        }
+        let (eq_name, eq_prof) = crate::sys::surround::resolve_eq_for_app(self, &hdmi_id);
+        crate::sys::surround::start_async(
+            hdmi_id,
+            self.cfg.surround_eq,
+            self.cfg.surround_rear_db,
+            eq_name,
+            eq_prof,
+            hwnd_raw,
+        );
+        self.invalidate();
+    }
+
+    fn tray_spec(&self) -> (HWND, bool, bool, bool, bool, bool, bool) {
+        let sur_on = crate::sys::surround::is_active();
+        let sur_show = self.on(Page::Volume) && (sur_on || !self.cfg.surround_out.is_empty());
         (
             self.hub,
             self.on(Page::Widget),
             self.widget.visible,
             self.on(Page::Optimize),
             self.on(Page::Capture),
+            sur_show,
+            sur_on,
         )
     }
 
@@ -5346,6 +5405,7 @@ impl App {
             TRAY_WIDGET => self.toggle_widget(),
             TRAY_OPT => self.optimize_prompt(true),
             TRAY_SHOT => self.on_hotkey(HK_SHOT),
+            TRAY_SURROUND => self.toggle_surround(),
             TRAY_EXIT => unsafe { PostQuitMessage(0) },
             _ => {}
         }
@@ -5534,13 +5594,17 @@ unsafe extern "system" fn hub_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                 WM_RBUTTONUP => {
                     // Solta o `RefMut` de `APP` antes de `TrackPopupMenu`, para `WM_TICK`, `prisma-link`,
                     // `WM_HOTKEY` e `WM_PAINT` continuarem rodando enquanto o menu está aberto.
-                    if let Some((hub, widget_on, widget_vis, opt_on, cap_on)) = with(|a| a.tray_spec()) {
+                    if let Some((hub, widget_on, widget_vis, opt_on, cap_on, sur_show, sur_on)) = with(|a| a.tray_spec()) {
                         if let Ok(menu) = CreatePopupMenu() {
                             let item = |s: &str| HSTRING::from(crate::i18n::tr(s).as_ref());
                             let _ = AppendMenuW(menu, MF_STRING, TRAY_OPEN as usize, &item("Abrir o Prisma"));
                             if widget_on {
                                 let flag = if widget_vis { MF_CHECKED } else { MF_UNCHECKED };
                                 let _ = AppendMenuW(menu, MF_STRING | flag, TRAY_WIDGET as usize, w!("Widget"));
+                            }
+                            if sur_show {
+                                let flag = if sur_on { MF_CHECKED } else { MF_UNCHECKED };
+                                let _ = AppendMenuW(menu, MF_STRING | flag, TRAY_SURROUND as usize, &item("Surround DTS 5.1"));
                             }
                             if opt_on {
                                 let _ = AppendMenuW(menu, MF_STRING, TRAY_OPT as usize, &item("Otimizar agora"));

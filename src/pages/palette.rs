@@ -92,6 +92,7 @@ enum Target {
     OpenDataDir,
     ExportConfig,
     FullShot,
+    SurroundTab,
 }
 
 #[derive(Clone)]
@@ -111,7 +112,7 @@ fn page_keywords(p: Page) -> &'static str {
         Page::Nvidia => "vrr lfc oled flicker vrrFrameSplitBehavior shader cache drs gsync",
         Page::Diag => "stutter dpc mpo hpet useplatformclock dynamic lighting aspm shader cache",
         Page::Energy => "prisma jogo prisma repouso epp boost core parking x3d s0ix",
-        Page::Volume => "equalizador eq apo 7.1 canal audio",
+        Page::Volume => "equalizador eq apo 7.1 5.1 surround dts earc hdmi soundbar canal audio",
         Page::Shaders => "crt scanline slangp retroarch filtro",
         Page::Fullscreen => "fn fs fullscreen tela cheia borda borderless",
         Page::Capture => "foto screenshot printscreen gravar replay tela",
@@ -163,6 +164,16 @@ fn entries(cfg: &crate::config::Config) -> Vec<Entry> {
         icon: ICON_UPD,
         target: Target::Page(Page::News),
     });
+    if is_on(cfg, Page::Volume) {
+        out.push(Entry {
+            title: "Surround DTS 5.1",
+            sub: "Ponte 7.1→5.1 de baixa latência (10,67 ms) para HDMI/eARC com Equalizador 5.1.",
+            tag: "Som",
+            keywords: "surround dts 5.1 7.1 earc hdmi soundbar dolby vbcable atraso",
+            icon: ICON_VOL,
+            target: Target::SurroundTab,
+        });
+    }
     if is_on(cfg, Page::Optimize) {
         out.push(Entry {
             title: "Otimizar agora",
@@ -441,6 +452,12 @@ fn run_target(target: Target, app: &mut App, ui: &mut Ui) {
                 );
             }
         }
+        Target::SurroundTab => {
+            app.eq.tab = 4;
+            app.page = Page::Volume;
+            app.palette.note_recent(Page::Volume);
+            app.refresh_page();
+        }
     }
     ui.s.needs_redraw = true;
 }
@@ -654,6 +671,7 @@ mod tests {
         // New quick actions present and searchable
         assert!(filter_entries(all.clone(), "pasta de dados").iter().any(|e| e.target == Target::OpenDataDir));
         assert!(filter_entries(all.clone(), "prisma-cfg").iter().any(|e| e.target == Target::ExportConfig));
+        assert!(filter_entries(all.clone(), "surround dts").iter().any(|e| e.target == Target::SurroundTab));
         assert!(filter_entries(all, "tela inteira").iter().any(|e| e.target == Target::FullShot));
     }
 

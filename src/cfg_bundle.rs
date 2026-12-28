@@ -198,7 +198,18 @@ pub fn feature_of_ini_key(k: &str) -> Option<Feature> {
         | "diag_ai_restore_point" => Feature::General,
         "run_key" | "act_key" | "run_key_uac" => Feature::Shortcuts,
         "hk_fullscreen" | "fs_remember" | "fs_fit" | "fs_filter_3d" | "fs_filter_mix" | "fs_filter_2d" | "fs_app" => Feature::Fullscreen,
-        "vol_mods" | "vol_step" | "vol_osd" | "snd_keep" | "snd_app" | "eq_app" | "eq_dev" | "snd_key" => Feature::SoundEq,
+        "vol_mods"
+        | "vol_step"
+        | "vol_osd"
+        | "snd_keep"
+        | "surround_auto"
+        | "surround_out"
+        | "surround_eq"
+        | "surround_rear_db"
+        | "snd_app"
+        | "eq_app"
+        | "eq_dev"
+        | "snd_key" => Feature::SoundEq,
         "meter_hdr"
         | "meter_items"
         | "meter_power"
@@ -2087,6 +2098,11 @@ fn sync_after_apply(
     }
     if selected_volume || re_enable_off {
         app.eq_sync.invalidate();
+        if !app.on(Page::Volume) {
+            crate::sys::surround::stop(true);
+        } else {
+            crate::sys::surround::set_rear_db(app.cfg.surround_rear_db);
+        }
         crate::sys::keepalive::set(if app.on(Page::Volume) { app.cfg.snd_keep } else { 0 });
         crate::pages::volume::reload_mic_ext_cache();
         let mic = crate::sys::audio::load_mic_ext();

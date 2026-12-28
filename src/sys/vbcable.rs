@@ -34,6 +34,78 @@ fn present() -> bool {
     input_id().is_some()
 }
 
+/// Formato atual `(canais, taxa_hz, mascara)` do `CABLE Input`.
+pub fn cable_input_format() -> Option<(u16, u32, u32)> {
+    let id = input_id()?;
+    super::audio::endpoint_mix_format(&id)
+}
+
+/// Validação estrita de GUID (36 chars `8-4-4-4-12` hex + traços) para CLI elevado `--surround-cable-71=`.
+pub fn valid_guid(g: &str) -> bool {
+    if g.len() != 36 {
+        return false;
+    }
+    for (i, b) in g.bytes().enumerate() {
+        let is_dash = matches!(i, 8 | 13 | 18 | 23);
+        if is_dash {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Configura `CABLE Input` para 8 canais 7.1 (`0x63F`) a `48 000 Hz`.
+/// Se `IPolicyConfig` retornar acesso negado, aciona fallback elevado `--surround-cable-71=<guid>`.
+pub fn ensure_71_48k() -> Result<(u16, u32, u32), String> {
+    let id = input_id().ok_or_else(|| "VB-CABLE não encontrado".to_string())?;
+    match super::audio::configure_endpoint_71_48k(&id) {
+        Ok(fmt) => Ok(fmt),
+        Err(e) if e.starts_with("ACCESS_DENIED") => {
+            let guid = super::eq::guid_of(&id);
+            if !valid_guid(&guid) {
+                return Err(e);
+            }
+            if crate::startup::run_elevated_wait(&format!("--surround-cable-71={guid}")) == Some(0) {
+                if let Some(fmt) = cable_input_format() {
+                    if (fmt.0 == 8 && fmt.1 == 48_000 && fmt.2 == 0x063F)
+                        || (fmt.0 >= 6 && fmt.1 == 48_000)
+                    {
+                        return Ok(fmt);
+                    }
+                }
+            }
+            Err("Não foi possível configurar o CABLE Input em 7.1 (48 kHz)".into())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Cópia de administrador (`--surround-cable-71=<guid>`): configura somente o `CABLE Input` em 7.1 48 kHz.
+pub fn run_arg() -> Option<i32> {
+    let guid = std::env::args()
+        .find_map(|a| a.strip_prefix("--surround-cable-71=").map(str::to_string))?;
+    if !valid_guid(&guid) {
+        return Some(3);
+    }
+    let Some(id) = input_id() else {
+        return Some(3);
+    };
+    if !super::eq::guid_of(&id).eq_ignore_ascii_case(&guid) {
+        return Some(3);
+    }
+    Some(match super::audio::configure_endpoint_71_48k(&id) {
+        Ok(_) => 0,
+        Err(e) => {
+            crate::config::log(&format!("--surround-cable-71={guid}: {e}"));
+            3
+        }
+    })
+}
+
 /// O pacote conferido fica guardado: marca que o Prisma instalou e serve ao Remover.
 /// Enquanto houver reinício pendente específico do VB-CABLE na sessão atual de boot, a marca é preservada.
 fn kept() -> PathBuf {
@@ -393,6 +465,16 @@ mod tests {
         assert!(is_vbcable_pnp_node(r"ROOT\VBAUDIOVAC\0000", "Audio Device"));
         assert!(!is_vbcable_pnp_node(r"HDAUDIO\FUNC_01&VEN_10EC", "Realtek High Definition Audio"));
         assert!(!is_vbcable_pnp_node(r"PCI\VEN_10DE&DEV_2684", "NVIDIA High Definition Audio"));
+    }
+
+    #[test]
+    fn valid_guid_aceita_somente_uuid_estrito() {
+        assert!(valid_guid("11111111-2222-3333-4444-555555555555"));
+        assert!(valid_guid("aAbBcCdD-0123-4567-89aB-cDeF01234567"));
+        assert!(!valid_guid(""));
+        assert!(!valid_guid("{11111111-2222-3333-4444-555555555555}"));
+        assert!(!valid_guid("11111111-2222-3333-4444-55555555555g"));
+        assert!(!valid_guid("111111112222-3333-4444-5555555555555"));
     }
 
     #[test]

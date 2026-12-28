@@ -17,6 +17,7 @@ use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
 use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CLASSES_ROOT, REG_VALUE_TYPE, RRF_RT_ANY};
 use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
@@ -287,16 +288,24 @@ pub fn devices(capture: bool) -> Vec<Device> {
     out
 }
 
-/// Id do aparelho padrão do Windows, de saída ou de entrada.
-pub fn default_id(capture: bool) -> Option<String> {
+/// Re-exporta papéis WASAPI (`eConsole`, `eMultimedia`, `eCommunications`) para snapshots por papel.
+pub use windows::Win32::Media::Audio::{eCommunications, eConsole, eMultimedia, ERole};
+
+/// Id do aparelho padrão do Windows para um papel específico (`eConsole`, `eMultimedia`, `eCommunications`).
+pub fn default_id_for_role(capture: bool, role: ERole) -> Option<String> {
     let flow = if capture { eCapture } else { eRender };
     unsafe {
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-        let raw = en.GetDefaultAudioEndpoint(flow, eConsole).ok()?.GetId().ok()?;
+        let raw = en.GetDefaultAudioEndpoint(flow, role).ok()?.GetId().ok()?;
         let id = raw.to_string().ok();
         CoTaskMemFree(Some(raw.0 as *const _));
         id
     }
+}
+
+/// Id do aparelho padrão do Windows, de saída ou de entrada.
+pub fn default_id(capture: bool) -> Option<String> {
+    default_id_for_role(capture, eConsole)
 }
 
 // O Windows não publica esta interface: é a mesma que a tela Volume e preferências de
@@ -629,10 +638,100 @@ pub fn route_of(pid: u32, capture: bool) -> Option<String> {
 }
 
 // Aparelho padrão do Windows: a interface que a tela Som do Painel de Controle usa, também
-// sem documentação. `SetDefaultEndpoint` é o 14º método (3 do IUnknown e 10 antes dele).
+// sem documentação (`IPolicyConfig`: slot 6 `SetDeviceFormat`, 12 `SetPropertyValue`,
+// 13 `SetDefaultEndpoint`).
 const POLICY_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
 const POLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+const SET_DEVICE_FORMAT: usize = 6;
+const SET_PROPERTY_VALUE: usize = 12;
 const SET_DEFAULT: usize = 13;
+
+const PKEY_AUDIO_ENDPOINT_PHYSICAL_SPEAKERS: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x1da5d803_d492_4edd_8c23_e0c0ffee7f0e),
+    pid: 3,
+};
+const PKEY_AUDIO_ENDPOINT_FULL_RANGE_SPEAKERS: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x1da5d803_d492_4edd_8c23_e0c0ffee7f0e),
+    pid: 6,
+};
+
+struct PolicyConfigPtr(*mut core::ffi::c_void);
+
+impl PolicyConfigPtr {
+    unsafe fn acquire() -> Option<Self> {
+        let unk = CoCreateInstance::<_, IUnknown>(&POLICY_CLIENT, None, CLSCTX_ALL).ok()?;
+        let mut p = std::ptr::null_mut();
+        if unk.query(&POLICY_CONFIG, &mut p).is_err() || p.is_null() {
+            return None;
+        }
+        Some(Self(p))
+    }
+
+    unsafe fn set_default_endpoint(&self, id: &HSTRING, role: ERole) -> HRESULT {
+        let f: unsafe extern "system" fn(*mut core::ffi::c_void, PCWSTR, i32) -> HRESULT =
+            std::mem::transmute(method(self.0, SET_DEFAULT));
+        f(self.0, PCWSTR(id.as_ptr()), role.0)
+    }
+
+    unsafe fn set_device_format(
+        &self,
+        id: &HSTRING,
+        ep_fmt: *const WAVEFORMATEX,
+        mix_fmt: *const WAVEFORMATEX,
+    ) -> HRESULT {
+        // SAFETY: `self.0` is a valid `IPolicyConfig` COM interface; slot 6 matches `SetDeviceFormat`.
+        let f: unsafe extern "system" fn(
+            *mut core::ffi::c_void,
+            PCWSTR,
+            *const WAVEFORMATEX,
+            *const WAVEFORMATEX,
+        ) -> HRESULT = std::mem::transmute(method(self.0, SET_DEVICE_FORMAT));
+        f(self.0, PCWSTR(id.as_ptr()), ep_fmt, mix_fmt)
+    }
+
+    unsafe fn set_property_value(
+        &self,
+        id: &HSTRING,
+        fx_store: bool,
+        key: &PROPERTYKEY,
+        pv: &PROPVARIANT,
+    ) -> HRESULT {
+        let f: unsafe extern "system" fn(
+            *mut core::ffi::c_void,
+            PCWSTR,
+            BOOL,
+            *const PROPERTYKEY,
+            *const PROPVARIANT,
+        ) -> HRESULT = std::mem::transmute(method(self.0, SET_PROPERTY_VALUE));
+        f(self.0, PCWSTR(id.as_ptr()), BOOL::from(fx_store), key, pv)
+    }
+}
+
+impl Drop for PolicyConfigPtr {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { release(self.0) };
+        }
+    }
+}
+
+/// Torna `id` o aparelho padrão do Windows para um único papel (`eConsole`, `eMultimedia` ou `eCommunications`).
+pub fn set_default_for_role(id: &str, role: ERole) -> bool {
+    if id.is_empty() {
+        return false;
+    }
+    let ok = unsafe {
+        let Some(p) = PolicyConfigPtr::acquire() else { return false };
+        let wide = HSTRING::from(id);
+        p.set_default_endpoint(&wide, role).is_ok()
+    };
+    if ok {
+        RENDER_SEQ.fetch_add(1, Ordering::Relaxed);
+        invalidate_device_cache();
+        super::keepalive::notify_device_change();
+    }
+    ok
+}
 
 /// Torna `id` o aparelho padrão do Windows (saída ou entrada, para os três usos).
 pub fn set_default(id: &str) -> bool {
@@ -640,18 +739,12 @@ pub fn set_default(id: &str) -> bool {
         return false;
     }
     let ok = unsafe {
-        let Ok(unk) = CoCreateInstance::<_, IUnknown>(&POLICY_CLIENT, None, CLSCTX_ALL) else { return false };
-        let mut p = std::ptr::null_mut();
-        if unk.query(&POLICY_CONFIG, &mut p).is_err() || p.is_null() {
-            return false;
-        }
-        let f: unsafe extern "system" fn(*mut core::ffi::c_void, PCWSTR, i32) -> HRESULT = std::mem::transmute(method(p, SET_DEFAULT));
+        let Some(p) = PolicyConfigPtr::acquire() else { return false };
         let wide = HSTRING::from(id);
         let mut ok = true;
         for role in [eConsole, eMultimedia, eCommunications] {
-            ok &= f(p, PCWSTR(wide.as_ptr()), role.0).is_ok();
+            ok &= p.set_default_endpoint(&wide, role).is_ok();
         }
-        release(p);
         ok
     };
     if ok {
@@ -660,6 +753,240 @@ pub fn set_default(id: &str) -> bool {
         super::keepalive::notify_device_change();
     }
     ok
+}
+
+/// Lê `(channels, sample_rate, channel_mask)` atual do `GetMixFormat` de `endpoint_id`.
+pub fn endpoint_mix_format(endpoint_id: &str) -> Option<(u16, u32, u32)> {
+    if endpoint_id.is_empty() {
+        return None;
+    }
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let res = (|| -> Option<(u16, u32, u32)> {
+            let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+            let dev = en.GetDevice(&HSTRING::from(endpoint_id)).ok()?;
+            let client: IAudioClient = dev.Activate(CLSCTX_ALL, None).ok()?;
+            let f = client.GetMixFormat().ok()?;
+            if f.is_null() {
+                return None;
+            }
+            let ch = (*f).nChannels;
+            let rate = (*f).nSamplesPerSec;
+            let mask = if (*f).wFormatTag == 0xFFFE && (*f).cbSize >= 22 {
+                std::ptr::addr_of!((*(f as *const WAVEFORMATEXTENSIBLE)).dwChannelMask).read_unaligned()
+            } else {
+                0
+            };
+            CoTaskMemFree(Some(f as *const _));
+            Some((ch, rate, mask))
+        })();
+        if com_ok {
+            CoUninitialize();
+        }
+        res
+    }
+}
+
+/// Configura `endpoint_id` (ex.: `CABLE Input`) para 8 canais 7.1 (`0x63F`), `48 000 Hz`, via `IPolicyConfig`.
+/// Retorna `Ok((channels, rate, mask))` validado em novo `GetMixFormat()`, ou `Err("ACCESS_DENIED: ...")`
+/// quando o Windows exigir elevação.
+pub fn configure_endpoint_71_48k(endpoint_id: &str) -> std::result::Result<(u16, u32, u32), String> {
+    use super::surround::engine::{make_wfext, SUBTYPE_IEEE_FLOAT, SUBTYPE_PCM};
+    const MASK_71: u32 = 0x063F;
+    const E_ACCESSDENIED_HR: i32 = 0x8007_0005u32 as i32;
+
+    if endpoint_id.is_empty() {
+        return Err("endpoint vazio".into());
+    }
+
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let res = (|| -> std::result::Result<(u16, u32, u32), String> {
+            let p = PolicyConfigPtr::acquire()
+                .ok_or_else(|| "IPolicyConfig indisponível".to_string())?;
+            let wide = HSTRING::from(endpoint_id);
+            let pv_mask = PROPVARIANT::from(MASK_71);
+
+            let mut access_denied = false;
+            let hr_phys = p.set_property_value(&wide, false, &PKEY_AUDIO_ENDPOINT_PHYSICAL_SPEAKERS, &pv_mask);
+            if hr_phys.0 == E_ACCESSDENIED_HR {
+                access_denied = true;
+            }
+            let hr_full = p.set_property_value(&wide, false, &PKEY_AUDIO_ENDPOINT_FULL_RANGE_SPEAKERS, &pv_mask);
+            if hr_full.0 == E_ACCESSDENIED_HR {
+                access_denied = true;
+            }
+
+            if let Some((ch, rate, mask)) = endpoint_mix_format(endpoint_id) {
+                if ch == 8 && rate == 48_000 && mask == MASK_71 && !access_denied {
+                    invalidate_device_cache();
+                    return Ok((ch, rate, mask));
+                }
+            }
+
+            let mix_f32 = make_wfext(8, 48_000, 32, 32, MASK_71, SUBTYPE_IEEE_FLOAT);
+            let candidates = [
+                make_wfext(8, 48_000, 32, 24, MASK_71, SUBTYPE_PCM),
+                make_wfext(8, 48_000, 16, 16, MASK_71, SUBTYPE_PCM),
+                make_wfext(8, 48_000, 24, 24, MASK_71, SUBTYPE_PCM),
+                mix_f32,
+            ];
+
+            let mut fmt_ok = false;
+            let mut last_hr = S_OK;
+            for cand in &candidates {
+                let hr1 = p.set_device_format(&wide, &cand.Format, std::ptr::null());
+                if hr1.is_ok() {
+                    fmt_ok = true;
+                    break;
+                }
+                if hr1.0 == E_ACCESSDENIED_HR {
+                    access_denied = true;
+                }
+                last_hr = hr1;
+
+                let hr2 = p.set_device_format(&wide, &cand.Format, &mix_f32.Format);
+                if hr2.is_ok() {
+                    fmt_ok = true;
+                    break;
+                }
+                if hr2.0 == E_ACCESSDENIED_HR {
+                    access_denied = true;
+                }
+                last_hr = hr2;
+            }
+
+            // Re-aplica PhysicalSpeakers/FullRangeSpeakers após SetDeviceFormat para consolidar 7.1.
+            let _ = p.set_property_value(&wide, false, &PKEY_AUDIO_ENDPOINT_PHYSICAL_SPEAKERS, &pv_mask);
+            let _ = p.set_property_value(&wide, false, &PKEY_AUDIO_ENDPOINT_FULL_RANGE_SPEAKERS, &pv_mask);
+
+            for attempt in 0..4 {
+                if attempt > 0 {
+                    std::thread::sleep(Duration::from_millis(45));
+                }
+                if let Some((ch, rate, mask)) = endpoint_mix_format(endpoint_id) {
+                    if ch == 8 && rate == 48_000 && mask == MASK_71 {
+                        invalidate_device_cache();
+                        return Ok((ch, rate, mask));
+                    }
+                }
+            }
+
+            if access_denied {
+                return Err(format!("ACCESS_DENIED: Windows recusou alterar formato 7.1 (0x{:08X})", last_hr.0 as u32));
+            }
+            // Se não houve acesso negado e o driver só suporta 5.1/6ch a 48 kHz, aceita como fallback explícito.
+            if let Some((ch, rate, mask)) = endpoint_mix_format(endpoint_id) {
+                if ch >= 6 && rate == 48_000 {
+                    invalidate_device_cache();
+                    return Ok((ch, rate, mask));
+                }
+            }
+            if !fmt_ok {
+                return Err(format!("SetDeviceFormat falhou (0x{:08X})", last_hr.0 as u32));
+            }
+            let got = endpoint_mix_format(endpoint_id).unwrap_or((0, 0, 0));
+            Err(format!("Formato não convergiu para 7.1 48 kHz (atual: {} ch, {} Hz)", got.0, got.1))
+        })();
+        if com_ok {
+            CoUninitialize();
+        }
+        res
+    }
+}
+
+/// Candidato de saída HDMI/eARC auditado de forma 100% silenciosa (`IsFormatSupported` + `Initialize` -> `Drop`,
+/// NUNCA chama `IAudioClient::Start()`).
+#[derive(Clone, Debug)]
+pub struct HdmiDtsCandidate {
+    pub id: String,
+    pub name: String,
+    pub dts_exclusive: bool,
+    pub dma_ms: f64,
+    pub channels: u16,
+    pub rate: u32,
+    pub spatial: String,
+}
+
+/// Enumera saídas de áudio ativas (excluindo VB-CABLE) e testa suporte a IEC 61937 DTS exclusivo
+/// de forma estritamente silenciosa (jamais chama `Start()`).
+pub fn probe_hdmi_dts_endpoints() -> Vec<HdmiDtsCandidate> {
+    let mut out = Vec::new();
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        if let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) {
+            if let Ok(list) = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
+                let count = list.GetCount().unwrap_or(0);
+                let active_tel = super::surround::telemetry();
+                let active_live = matches!(
+                    active_tel.state,
+                    super::surround::SurroundState::Active | super::surround::SurroundState::WarmingUp
+                );
+                for i in 0..count {
+                    let Ok(dev) = list.Item(i) else { continue };
+                    let Ok(raw_id) = dev.GetId() else { continue };
+                    let id = raw_id.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(raw_id.0 as *const _));
+                    if id.is_empty() {
+                        continue;
+                    }
+                    let name = dev
+                        .OpenPropertyStore(STGM_READ)
+                        .and_then(|s| s.GetValue(&PKEY_Device_FriendlyName))
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|_| id.clone());
+                    let low = name.to_ascii_lowercase();
+                    if low.starts_with("cable input") || low.contains("vb-audio virtual cable") {
+                        continue;
+                    }
+
+                    let (mut channels, mut rate) = (0u16, 0u32);
+                    if let Ok(c) = dev.Activate::<IAudioClient>(CLSCTX_ALL, None) {
+                        if let Ok(f) = c.GetMixFormat() {
+                            if !f.is_null() {
+                                channels = (*f).nChannels;
+                                rate = (*f).nSamplesPerSec;
+                                CoTaskMemFree(Some(f as *const _));
+                            }
+                        }
+                    }
+
+                    let spatial = SpatialAudioDeviceConfiguration::GetForDeviceId(&HSTRING::from(
+                        endpoint_path(&id, false),
+                    ))
+                    .ok()
+                    .and_then(|c| c.ActiveSpatialAudioFormat().ok())
+                    .map(|g| spatial_name(&g.to_string()).to_string())
+                    .unwrap_or_default();
+
+                    let dma = if active_live && active_tel.hdmi_id.eq_ignore_ascii_case(&id) {
+                        Some(active_tel.hdmi_dma_ms)
+                    } else {
+                        super::surround::silent_probe_dts_dma_ms(&dev)
+                    };
+                    out.push(HdmiDtsCandidate {
+                        id,
+                        name,
+                        dts_exclusive: dma.is_some(),
+                        dma_ms: dma.unwrap_or(0.0),
+                        channels,
+                        rate,
+                        spatial,
+                    });
+                }
+            }
+        }
+        if com_ok {
+            CoUninitialize();
+        }
+    }
+    // Prioriza saídas com DTS exclusivo (HDMI/TV/AVR) primeiro, depois ordem alfabética.
+    out.sort_by(|a, b| {
+        b.dts_exclusive
+            .cmp(&a.dts_exclusive)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+    out
 }
 
 static RENDER_SEQ: AtomicU64 = AtomicU64::new(1);

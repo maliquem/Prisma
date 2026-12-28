@@ -65,6 +65,7 @@ pub mod safeupd;
 pub mod winupd;
 pub mod uninstall;
 pub mod vbcable;
+pub mod surround;
 pub mod vdd;
 pub mod xbridge;
 pub mod hidhide;

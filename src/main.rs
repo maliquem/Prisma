@@ -100,6 +100,14 @@ fn main() {
     if let Some(code) = sys::eqapo::run_arg() {
         std::process::exit(code);
     }
+    // Cópia de administrador que configura CABLE Input em 7.1 (48 kHz) e sai.
+    if let Some(code) = sys::vbcable::run_arg() {
+        std::process::exit(code);
+    }
+    // Cópia vigia do Surround DTS 5.1: espera o processo pai sair e restaura a saída padrão do Windows.
+    if sys::surround::run_watch_arg() {
+        return;
+    }
     // Cópia de administrador do Diagnóstico (--diag-apply=<json> ou --diag-scan) e sai.
     if let Some(code) = sys::diag::run_arg() {
         std::process::exit(code);
@@ -178,6 +186,8 @@ fn main() {
         crash::install();
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // Camada 5 de restauração do Surround: recupera saída padrão se uma sessão anterior caiu presa no CABLE Input.
+        sys::surround::recover_stale_on_startup();
         app::start(background);
         // Só a instância principal chega aqui: a ponte com o Prisma Launcher.
         if let Some(hub) = app::with(|a| a.hub) {

@@ -492,6 +492,14 @@ pub struct Config {
     pub hk_limit_up: Hotkey,
     pub hk_limit_down: Hotkey,
     pub snd_keep: u8,
+    /// Liga a ponte Surround DTS 5.1 automaticamente ao abrir o Prisma.
+    pub surround_auto: bool,
+    /// ID WASAPI da saída HDMI de destino para a ponte Surround DTS 5.1.
+    pub surround_out: String,
+    /// Aplica o Equalizador 5.1 (`prisma-eq`) nos 6 canais antes da codificação DTS.
+    pub surround_eq: bool,
+    /// Ganho das caixas traseiras no fold-down 7.1 → 5.1 (`-6..=0 dB`, padrão `-3 dB`).
+    pub surround_rear_db: i8,
     pub snd_apps: Vec<SndApp>,
     /// Perfil de equalizador de cada jogo: (exe, perfil). Sem linha é o padrão do aparelho.
     pub eq_apps: Vec<(String, String)>,
@@ -724,6 +732,10 @@ impl Default for Config {
             hk_limit_up: Hotkey::new(MOD_CTRL | MOD_ALT, 0x26),
             hk_limit_down: Hotkey::new(MOD_CTRL | MOD_ALT, 0x28),
             snd_keep: 0,
+            surround_auto: false,
+            surround_out: String::new(),
+            surround_eq: true,
+            surround_rear_db: -3,
             snd_apps: Vec::new(),
             eq_apps: Vec::new(),
             eq_devs: Vec::new(),
@@ -1367,6 +1379,10 @@ impl Config {
                 "act_key" => c.act_keys.extend(parse_act_key(v)),
                 "run_key_uac" => c.run_key_uac = b,
                 "snd_keep" => c.snd_keep = v.parse().unwrap_or(0),
+                "surround_auto" => c.surround_auto = b,
+                "surround_out" => c.surround_out = v.trim().to_string(),
+                "surround_eq" => c.surround_eq = b,
+                "surround_rear_db" => c.surround_rear_db = v.parse::<i8>().unwrap_or(-3).clamp(-6, 0),
                 "share_name" => {
                     if let Some((id, name)) = v.split_once('|') {
                         c.share_names.push((id.into(), name.into()));
@@ -1688,6 +1704,12 @@ impl Config {
         }
         let _ = writeln!(s, "run_key_uac={}", b(self.run_key_uac));
         let _ = writeln!(s, "snd_keep={}", self.snd_keep);
+        let _ = writeln!(s, "surround_auto={}", b(self.surround_auto));
+        if !self.surround_out.is_empty() {
+            let _ = writeln!(s, "surround_out={}", self.surround_out);
+        }
+        let _ = writeln!(s, "surround_eq={}", b(self.surround_eq));
+        let _ = writeln!(s, "surround_rear_db={}", self.surround_rear_db.clamp(-6, 0));
         let _ = writeln!(s, "meter_hdr={}", self.meter_hdr);
         let _ = writeln!(s, "meter_items={}\nmeter_power=1", self.meter_items);
         let _ = writeln!(s, "meter_compact={}", self.meter_compact);
@@ -2239,5 +2261,33 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), b);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn surround_config_roundtrip_and_clamping() {
+        let mut c = Config::default();
+        assert!(!c.surround_auto);
+        assert!(c.surround_out.is_empty());
+        assert!(c.surround_eq);
+        assert_eq!(c.surround_rear_db, -3);
+
+        c.surround_auto = true;
+        c.surround_out = "{0.0.0.00000000}.{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}".into();
+        c.surround_eq = false;
+        c.surround_rear_db = -6;
+        let ini = c.text();
+        let mut parsed = Config::default();
+        parsed.parse_lines(&ini);
+        assert!(parsed.surround_auto);
+        assert_eq!(parsed.surround_out, c.surround_out);
+        assert!(!parsed.surround_eq);
+        assert_eq!(parsed.surround_rear_db, -6);
+
+        let mut clamped = Config::default();
+        clamped.parse_lines("surround_rear_db=-20\n");
+        assert_eq!(clamped.surround_rear_db, -6);
+        let mut clamped_hi = Config::default();
+        clamped_hi.parse_lines("surround_rear_db=9\n");
+        assert_eq!(clamped_hi.surround_rear_db, 0);
     }
 }

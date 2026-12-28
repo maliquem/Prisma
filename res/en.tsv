@@ -6903,3 +6903,101 @@ Salvar .zip	Save .zip
 Autoteste	Self-test
 Autoteste OK ({}/{} em {} ms)	Self-test OK ({}/{} in {} ms)
 Autoteste: {}/{} OK ({} ms)	Self-test: {}/{} OK ({} ms)
+
+Surround	Surround
+Surround DTS 5.1	Surround DTS 5.1
+Ponte 7.1→5.1 de baixa latência (10,67 ms) para HDMI/eARC com Equalizador 5.1.	Low-latency 7.1→5.1 bridge (10.67 ms) for HDMI/eARC with 5.1 Equalizer.
+Volume, aparelhos, equalizador, microfone, atraso e Surround DTS 5.1.	Volume, devices, equalizer, microphone, latency and Surround DTS 5.1.
+Ativo na ponte Surround DTS (5.1)	Active in Surround DTS bridge (5.1)
+Surround DTS (5.1)	Surround DTS (5.1)
+Ativo na ponte Surround DTS (5.1). Os 6 canais (L, R, C, LFE, SL, SR), graves e loudness são aplicados antes do DTS, mesmo com Som Espacial ou sem APO.	Active in Surround DTS bridge (5.1). All 6 channels (L, R, C, LFE, SL, SR), bass management and loudness are applied before DTS, even with Spatial Audio or without APO.
+Ativo · DTS 5.1	Active · DTS 5.1
+Iniciando…	Starting…
+Aquecendo eARC…	Warming up eARC…
+Instale o VB-CABLE	Install VB-CABLE
+Pronto · HDMI DTS	Ready · HDMI DTS
+Verificando HDMI…	Checking HDMI…
+Sem saída DTS	No DTS output
+Codificador DTS Core 5.1 em Rust puro (10,67 ms · 1509,75 kbps) direto para HDMI/eARC exclusivo.	Pure-Rust DTS Core 5.1 encoder (10.67 ms · 1509.75 kbps) straight to exclusive HDMI/eARC.
+Ligar Surround	Enable Surround
+Desligar Surround	Disable Surround
+Instalar VB-CABLE…	Install VB-CABLE…
+Sem DTS exclusivo	No exclusive DTS
+Sondando…	Probing…
+Nenhuma saída	No output
+MOTOR & CODEC	ENGINE & CODEC
+LATÊNCIA PC→HDMI	PC→HDMI LATENCY
+ENTRADA VIRTUAL	VIRTUAL INPUT
+EQUALIZADOR 5.1	5.1 EQUALIZER
+DMA {} ms · 0 pipe VBCABLE	DMA {} ms · 0 VBCABLE pipe
+Escolha uma saída HDMI/eARC	Choose an HDMI/eARC output
+Aguardando leitura HDMI	Waiting for HDMI probe
+Loopback direto CABLE Input	Direct CABLE Input loopback
+Ausente	Missing
+Instale o VB-CABLE abaixo	Install VB-CABLE below
+Loopback direto pronto	Direct loopback ready
+Clique em Configurar 7.1	Click Configure 7.1
+CABLE Input detectado	CABLE Input detected
+Áudio direto sem equalização	Direct audio without EQ
+Ativo em 6 ch (L R C LFE SL SR)	Active on 6 ch (L R C LFE SL SR)
+Pronto em 6 ch (perfil plano)	Ready on 6 ch (flat profile)
+6 ch antes do DTS (ignora SysFx)	6 ch before DTS (bypasses SysFx)
+Equalizador 5.1 antes do DTS	5.1 Equalizer before DTS
+Aplica EQ paramétrico/gráfico, graves LR4 e loudness nos 6 canais.	Applies parametric/graphic EQ, LR4 bass management and loudness across 6 channels.
+Ligar automaticamente ao abrir o Prisma	Enable automatically when Prisma starts
+Restaura sua saída padrão em 5 camadas (fechar, headset ou queda).	Restores your default output across 5 layers (exit, headset switch or crash).
+Traseiras 7.1 → 5.1	7.1 → 5.1 Rear fold-down
+-3 dB · Ideal	-3 dB · Ideal
+Abrir Equalizador 5.1 nesta saída	Open 5.1 Equalizer on this output
+Saída protegida: volta para {}	Protected output: returns to {}
+Último aviso: {}	Last notice: {}
+{} ativo no Windows · DTS exclusivo ignora SysFx e mantém EQ 5.1.	{} active in Windows · Exclusive DTS bypasses SysFx and keeps 5.1 EQ.
+Proteção 5 camadas ativa · trocar para headset pausa automaticamente.	5-layer protection active · switching to a headset pauses automatically.
+Teste de caixas e sincronia (DTS 5.1)	Speaker & sync test (DTS 5.1)
+Injeção ao vivo (0 corte)	Live injection (0 gap)
+Tocando teste DTS…	Playing DTS test…
+Aquecimento eARC 2 s	2 s eARC warmup
+Clique 25 ms	25 ms Click
+Varredura 5.1	5.1 Sweep
+Teste DTS 5.1 iniciado (2 s de aquecimento eARC + tom)	DTS 5.1 test started (2 s eARC warmup + tone)
+Cabo virtual (VB-CABLE)	Virtual cable (VB-CABLE)
+Necessário para capturar áudio 7.1 dos jogos em loopback direto (sem atraso). Instalação oficial da VB-Audio em 1 clique.	Required to capture 7.1 game audio via direct loopback (zero pipe lag). 1-click official VB-Audio installer.
+Baixando o pacote oficial do VB-CABLE (vb-audio.com) e conferindo SHA-256.	Downloading the official VB-CABLE package (vb-audio.com) and verifying SHA-256.
+Se o instalador terminou, reinicie o Windows para o CABLE Input aparecer.	If the installer finished, restart Windows for CABLE Input to appear.
+Instalação do VB-CABLE falhou: {}	VB-CABLE installation failed: {}
+VB-CABLE pronto em 7.1 (48 kHz). Captura direta em loopback no CABLE Input com latência mínima.	VB-CABLE ready in 7.1 (48 kHz). Direct loopback capture on CABLE Input at minimum latency.
+CABLE Input ainda não está em 7.1 (48 kHz). Clique em Configurar 7.1 para ajustar automaticamente.	CABLE Input is not in 7.1 (48 kHz) yet. Click Configure 7.1 to set it automatically.
+VB-CABLE detectado. Ao ligar o Surround, o Prisma garante 7.1 (48 kHz) automaticamente.	VB-CABLE detected. When enabling Surround, Prisma ensures 7.1 (48 kHz) automatically.
+Configurar 7.1 (48 kHz)	Configure 7.1 (48 kHz)
+Reaplicar 7.1 (48 kHz)	Reapply 7.1 (48 kHz)
+Já instalei	Already installed
+Já reiniciei	Already restarted
+{}  ·  {} ch {} kHz (sem DTS)	{}  ·  {} ch {} kHz (no DTS)
+Desligue o Surround para trocar a saída HDMI	Disable Surround to change HDMI output
+Surround DTS 5.1 ligado (10,67 ms · 1509 kbps)	Surround DTS 5.1 enabled (10.67 ms · 1509 kbps)
+Surround DTS 5.1 desligado — saída anterior restaurada	Surround DTS 5.1 disabled — previous output restored
+Surround DTS 5.1 desligado — saída restaurada	Surround DTS 5.1 disabled — output restored
+Escolha uma saída HDMI com suporte a DTS 5.1 em Som > Surround	Choose an HDMI output supporting DTS 5.1 in Sound > Surround
+Surround DTS desligado: saída HDMI foi interrompida	Surround DTS stopped: HDMI output was interrupted
+Surround DTS pausado: saída mudou para {}	Surround DTS paused: output switched to {}
+O VB-CABLE é da VB-Audio, donationware de terceiros: o uso pessoal é livre, com doação opcional, e o uso profissional ou em empresa pede licenças pagas na loja da VB-Audio. O Prisma vai baixar o pacote da página oficial (vb-audio.com), conferir a soma e abrir o instalador da VB-Audio, que pede permissão de administrador. Nele, clique em Install Driver; o PC pode pedir para reiniciar.	VB-CABLE is third-party donationware by VB-Audio: personal use is free with an optional donation, and commercial/business use requires paid licenses from the VB-Audio store. Prisma will download the official package (vb-audio.com), verify its checksum, and open the VB-Audio installer (administrator prompt). Click Install Driver; your PC may ask to restart.
+Curva plana	Flat
+Recarregar	Refresh
+Aguarde…	Please wait…
+Reinicie o PC	Restart your PC
+Removendo…	Removing…
+Teste DTS: {}	DTS test: {}
+Surround: {}	Surround: {}
+VB-CABLE 7.1: {}	VB-CABLE 7.1: {}
+Saída HDMI desconectada ou ocupada por outro programa.	HDMI output disconnected or busy in another program.
+outro aparelho	another device
+Saída anterior	Previous output
+Prisma está encerrando	Prisma is shutting down
+Aguarde a transição do Surround terminar	Wait for the Surround transition to finish
+Escolha uma saída HDMI antes de testar as caixas	Choose an HDMI output before testing speakers
+Já há um teste de caixas em andamento	A speaker test is already running
+Escolha uma saída HDMI com suporte a DTS 5.1	Choose an HDMI output supporting DTS 5.1
+VB-CABLE não está instalado. Instale o cabo virtual abaixo primeiro.	VB-CABLE is not installed. Install the virtual cable below first.
+A saída HDMI de destino não pode ser o próprio CABLE Input	Target HDMI output cannot be CABLE Input itself
+Saída HDMI recusou DTS IEC 61937 exclusivo (48 kHz)	HDMI output refused exclusive IEC 61937 DTS (48 kHz)
+Dispositivo HDMI perdido durante o teste	HDMI device lost during test
