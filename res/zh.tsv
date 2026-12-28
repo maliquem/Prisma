@@ -5670,7 +5670,7 @@ Injeção ao vivo (0 corte)	实时注入（零中断）
 Tocando teste DTS…	正在播放 DTS 测试…
 Aquecimento eARC 2 s	2 秒 eARC 预热
 Clique 25 ms	25 ms 脉冲
-Varredura 5.1	5.1 扫频测试
+Varredura 5.1	5.1 声道轮测
 Teste DTS 5.1 iniciado (2 s de aquecimento eARC + tom)	DTS 5.1 测试已开始（2 秒 eARC 预热 + 测试音）
 Cabo virtual (VB-CABLE)	虚拟音频线 (VB-CABLE)
 Necessário para capturar áudio 7.1 dos jogos em loopback direto (sem atraso). Instalação oficial da VB-Audio em 1 clique.	用于以直通环回（零管道延迟）捕获游戏的 7.1 音频。支持一键官方 VB-Audio 安装。
