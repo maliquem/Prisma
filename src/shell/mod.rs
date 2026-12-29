@@ -21,14 +21,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageW, IsWindow, PostQuitMessage, RegisterClassW, SetWindowPos, ShowWindow,
     TranslateMessage, MSG, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_SHOW,
     SW_SHOWNA, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_PAINT, WM_SHOWWINDOW, WM_SIZE, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use self::comp::{
     apply_window_backdrop, draw_foundation_frame, enable_per_monitor_dpi_v2,
     probe_direct_composition_available, window_dpi, ShellSurface,
 };
-use self::ipc::{theme_changed_msg, PrismaShellThemeShm, CLASS_BAR_WND, CLASS_FILES_WND};
+use self::ipc::{theme_changed_msg, PrismaShellThemeShm, CLASS_BAR_WND};
 use self::theme::{ResolvedShellPalette, ShellMetrics, ShellSurfaceKind, ShellTheme, ShellThemeStore};
 use crate::ui::layered::VisualHasher;
 
@@ -110,8 +110,8 @@ pub fn run_args() -> Option<i32> {
     let code = match cli {
         ShellCli::BarWatch(pid) => run_bar_watch(pid),
         ShellCli::SmokeTest => run_smoke_test(),
-        ShellCli::Bar => run_shell_host(ShellSurfaceKind::Bar, None, false),
-        ShellCli::Files { path, select } => run_shell_host(ShellSurfaceKind::Files, path, select),
+        ShellCli::Bar => run_shell_host(ShellSurfaceKind::Bar),
+        ShellCli::Files { path, select } => crate::files::run_files_window(path, select),
     };
     Some(code)
 }
@@ -352,7 +352,7 @@ unsafe extern "system" fn shell_wnd_proc(
     }
 }
 
-fn run_shell_host(kind: ShellSurfaceKind, initial_path: Option<PathBuf>, select: bool) -> i32 {
+fn run_shell_host(kind: ShellSurfaceKind) -> i32 {
     enable_per_monitor_dpi_v2();
     let _com = ComGuard::init_sta();
 
@@ -383,22 +383,15 @@ fn run_shell_host(kind: ShellSurfaceKind, initial_path: Option<PathBuf>, select:
             960u16,
             theme.metrics.sanitized().bar_thickness_dip,
         ),
-        ShellSurfaceKind::Files | ShellSurfaceKind::Flyout => {
-            let sub = match (&initial_path, select) {
-                (Some(p), true) => format!("select: {}", p.display()),
-                (Some(p), false) => p.display().to_string(),
-                (None, _) => format!("{} · DirectComposition", theme.material.display_name()),
-            };
-            (
-                CLASS_FILES_WND,
-                "Prisma Files".to_string(),
-                sub,
-                base_ex,
-                WS_OVERLAPPEDWINDOW,
-                920u16,
-                600u16,
-            )
-        }
+        ShellSurfaceKind::Flyout | ShellSurfaceKind::Files => (
+            CLASS_BAR_WND,
+            "Prisma Shell".to_string(),
+            format!("{} · DirectComposition", theme.material.display_name()),
+            base_ex | WS_EX_TOOLWINDOW,
+            WS_POPUP,
+            420u16,
+            480u16,
+        ),
     };
 
     let hinst = match unsafe { GetModuleHandleW(None) } {

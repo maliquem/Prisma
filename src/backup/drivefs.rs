@@ -125,6 +125,100 @@ pub fn scan_default() -> DfsReport {
     scan_dir(&default_dir())
 }
 
+/// Lightweight SQLite-only list of configured Google DriveFS sync roots (zero disk walks,
+/// zero cloud hydration) used by `Prisma Files` Cloud Drives sidebar discovery.
+pub fn list_roots_sqlite_only() -> Vec<(String, PathBuf)> {
+    let base = default_dir();
+    if !base.is_dir() || sqlite::api().is_none() {
+        return Vec::new();
+    }
+    let root_db_path = base.join("root_preference_sqlite.db");
+    if !root_db_path.is_file() {
+        return Vec::new();
+    }
+    let Ok(roots) = sqlite::SnapDb::with_db(&root_db_path, read_roots) else {
+        return Vec::new();
+    };
+    roots
+        .into_iter()
+        .filter(|r| !r.local_path.as_os_str().is_empty())
+        .map(|r| (r.title, r.local_path))
+        .collect()
+}
+
+/// Read-only lightweight DriveFS mirror status snapshot from SQLite only (ZERO disk walks,
+/// ZERO `scan_parallel`, ZERO cloud hydration, bounded to `max_entries`).
+pub fn scan_mirror_statuses_sqlite_only(max_entries: usize) -> HashMap<String, DfsStatus> {
+    let mut out = HashMap::new();
+    let base = default_dir();
+    if max_entries == 0 || !base.is_dir() || sqlite::api().is_none() {
+        return out;
+    }
+    let root_db_path = base.join("root_preference_sqlite.db");
+    if !root_db_path.is_file() {
+        return out;
+    }
+    let Ok(roots) = sqlite::SnapDb::with_db(&root_db_path, read_roots) else {
+        return out;
+    };
+    if roots.is_empty() {
+        return out;
+    }
+
+    let mut accounts: HashMap<String, Option<MirrorState>> = HashMap::new();
+    let fallback_accounts = account_dirs(&base);
+
+    for r in roots {
+        if out.len() >= max_entries {
+            break;
+        }
+        let acct = if !r.account_token.is_empty() && base.join(&r.account_token).join("mirror_sqlite.db").is_file() {
+            r.account_token.clone()
+        } else {
+            fallback_accounts.first().cloned().unwrap_or_default()
+        };
+        if acct.is_empty() {
+            continue;
+        }
+        let mirror_path = base.join(&acct).join("mirror_sqlite.db");
+        let ms_opt = accounts
+            .entry(acct)
+            .or_insert_with(|| sqlite::SnapDb::with_db(&mirror_path, read_mirror).ok());
+        let Some(ms) = ms_opt.as_ref() else {
+            continue;
+        };
+        let local_root = ms.root_map.get(&r.root_id).copied().or_else(|| {
+            let fname = r.local_path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let title = r.title.to_lowercase();
+            ms.root_names.iter().find(|(_, n)| {
+                let nl = n.to_lowercase();
+                (!fname.is_empty() && nl == fname) || (!title.is_empty() && nl == title)
+            }).map(|(id, _)| *id)
+        });
+        let Some(entries) = local_root.and_then(|lid| ms.by_root.get(&lid)) else {
+            continue;
+        };
+        let root_str = r.local_path.to_string_lossy().replace('/', "\\");
+        let root_trim = root_str.trim_end_matches('\\');
+        for me in entries.values() {
+            if out.len() >= max_entries {
+                break;
+            }
+            let rel = me.rel.replace('/', "\\");
+            let full = format!("{root_trim}\\{}", rel.trim_start_matches('\\'));
+            let status = if me.synced {
+                DfsStatus::Synced
+            } else if me.cloud_file {
+                DfsStatus::Pending
+            } else {
+                DfsStatus::CloudOnly
+            };
+            out.insert(full.to_ascii_lowercase(), status);
+        }
+    }
+    out
+}
+
 /// Lê o estado do DriveFS a partir de `base` e cruza com as pastas locais no disco.
 pub fn scan_dir(base: &Path) -> DfsReport {
     if !base.is_dir() {

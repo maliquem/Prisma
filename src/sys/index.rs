@@ -121,10 +121,12 @@ impl Vol {
             self.names.reserve_exact(1 << 20);
         }
         self.names.extend_from_slice(&s.as_bytes()[..e.name_len as usize]);
-        if self.masks.len() <= i as usize {
-            self.masks.resize(i as usize + 1, 0);
+        if !self.masks.is_empty() {
+            if self.masks.len() <= i as usize {
+                self.masks.resize(i as usize + 1, 0);
+            }
+            self.masks[i as usize] = name_mask(s);
         }
-        self.masks[i as usize] = name_mask(s);
     }
 
     fn path(&self, i: u32) -> String {
@@ -675,7 +677,9 @@ fn apply_chunk(v: &mut Vol, data: &[u8], refresh: &mut HashMap<u32, u64>, prune_
                 v.entries.reserve_exact(idx as usize + 1 - v.entries.len() + 4096);
             }
             v.entries.resize(idx as usize + 1, Entry::default());
-            v.masks.resize(idx as usize + 1, 0);
+            if !v.masks.is_empty() {
+                v.masks.resize(idx as usize + 1, 0);
+            }
         }
         let was = v.entries[idx as usize].flags & USED != 0;
         if reason & R_DELETE != 0 {
@@ -719,7 +723,7 @@ fn apply_chunk(v: &mut Vol, data: &[u8], refresh: &mut HashMap<u32, u64>, prune_
         }
         if !dir && reason & (R_DATA | R_CREATE | R_BASIC) != 0 {
             v.entries[idx as usize].mtime = mft::unix_secs(ts);
-            if reason & R_CLOSE != 0 {
+            if reason & R_CLOSE != 0 && (attr & mft::CLOUD_ATTR_MASK) == 0 {
                 refresh.insert(idx, frn);
             }
             changed = true;
@@ -759,7 +763,7 @@ fn apply(v: &mut Vol, data: &[u8], refresh: &mut HashMap<u32, u64>) -> bool {
 fn file_info(vol: &Handle, frn: u64) -> Option<(u64, u32)> {
     unsafe {
         let d = FILE_ID_DESCRIPTOR { dwSize: std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32, Type: FileIdType, Anonymous: FILE_ID_DESCRIPTOR_0 { FileId: frn as i64 } };
-        let h = Handle(OpenFileById(vol.0, &d, FILE_READ_ATTRIBUTES.0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, None, FILE_FLAG_BACKUP_SEMANTICS).ok()?);
+        let h = Handle(OpenFileById(vol.0, &d, FILE_READ_ATTRIBUTES.0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, None, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL).ok()?);
         let mut bi = BY_HANDLE_FILE_INFORMATION::default();
         GetFileInformationByHandle(h.0, &mut bi).ok()?;
         let ft = ((bi.ftLastWriteTime.dwHighDateTime as u64) << 32) | bi.ftLastWriteTime.dwLowDateTime as u64;
@@ -2829,6 +2833,434 @@ pub fn items(keys: &[u64]) -> Vec<Option<Item>> {
             Some(Item { name: v.name(i).to_string(), folder: v.path(e.parent), size: e.size, mtime: e.mtime, dir: e.flags & DIR != 0 })
         })
         .collect()
+}
+
+// ---------- Read-only PRX2 directory size table for 0 ms Prisma Files folder sizes ----------
+
+/// Recursive byte size and file count for a single directory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DirSizeStats {
+    pub total_bytes: u64,
+    pub file_count: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DirSizeRecord {
+    key: u128,
+    bytes: u64,
+    files: u64,
+}
+
+/// Compact read-only `0 ms` directory-size lookup table built bottom-up from a persisted `PRX2`
+/// volume index (plus optional USN journal catch-up when elevated). Retains ONLY directory
+/// aggregates (`32 B/dir`, dropping all file-name arenas immediately to stay well under `18 MB`).
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct DirSizeTable {
+    letter: char,
+    records: Vec<DirSizeRecord>,
+    built_unix: u64,
+    usn_caught_up: bool,
+}
+
+#[inline]
+fn hash_step_128(mut h1: u64, mut h2: u64, b: u8) -> (u64, u64) {
+    h1 ^= b as u64;
+    h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+    h2 ^= (b as u64).wrapping_add(0x9e);
+    h2 = h2.wrapping_mul(0xd6e8_feb8_6659_fd93);
+    h2 ^= h2 >> 32;
+    (h1, h2)
+}
+
+#[inline]
+fn hash_extend_lower(mut h1: u64, mut h2: u64, text: &str) -> (u64, u64) {
+    let mut utf8 = [0u8; 4];
+    for ch in text.chars() {
+        let mapped = if ch == '/' { '\\' } else { ch };
+        if mapped.is_ascii() {
+            (h1, h2) = hash_step_128(h1, h2, (mapped as u8).to_ascii_lowercase());
+        } else {
+            for lc in mapped.to_lowercase() {
+                for &b in lc.encode_utf8(&mut utf8).as_bytes() {
+                    (h1, h2) = hash_step_128(h1, h2, b);
+                }
+            }
+        }
+    }
+    (h1, h2)
+}
+
+#[inline]
+fn hash_init_128() -> (u64, u64) {
+    (0xcbf2_9ce4_8422_2325, 0x9e37_79b9_7f4a_7c15)
+}
+
+#[inline]
+fn pack_128(h1: u64, h2: u64) -> u128 {
+    ((h1 as u128) << 64) | (h2 as u128)
+}
+
+/// Computes a case-folded 128-bit path key matching `DirSizeTable` (`C:\foo\bar\` == `c:\FOO\BAR`).
+pub fn dir_path_hash(path: &str) -> u128 {
+    let mut s = path.trim();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if let Some(unc) = rest.strip_prefix("UNC\\") {
+            let (mut h1, mut h2) = hash_init_128();
+            (h1, h2) = hash_extend_lower(h1, h2, r"\\");
+            let trimmed = unc.trim_end_matches(['\\', '/']);
+            (h1, h2) = hash_extend_lower(h1, h2, trimmed);
+            return pack_128(h1, h2);
+        }
+        s = rest;
+    }
+    let trimmed = s.trim_end_matches(['\\', '/']);
+    let (h1, h2) = hash_init_128();
+    let (h1, h2) = hash_extend_lower(h1, h2, trimmed);
+    pack_128(h1, h2)
+}
+
+impl DirSizeTable {
+    #[allow(dead_code)]
+    #[inline]
+    pub fn letter(&self) -> char {
+        self.letter
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn dir_count(&self) -> usize {
+        self.records.len()
+    }
+
+    #[inline]
+    pub fn approx_bytes(&self) -> usize {
+        self.records.capacity() * std::mem::size_of::<DirSizeRecord>()
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn built_unix(&self) -> u64 {
+        self.built_unix
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn usn_caught_up(&self) -> bool {
+        self.usn_caught_up
+    }
+
+    /// `0 ms` (`O(log D)`) recursive folder size and file count lookup.
+    pub fn lookup(&self, path: &Path) -> Option<DirSizeStats> {
+        let key = dir_path_hash(&path.to_string_lossy());
+        let idx = self.records.binary_search_by_key(&key, |r| r.key).ok()?;
+        let rec = self.records[idx];
+        Some(DirSizeStats {
+            total_bytes: rec.bytes,
+            file_count: rec.files,
+        })
+    }
+}
+
+/// Returns the default directory where Prisma persists `PRX2` `<letter>.idx` files.
+#[allow(dead_code)]
+pub fn index_store_dir() -> PathBuf {
+    store_dir()
+}
+
+fn load_without_masks(dir: &Path, letter: char) -> Option<Vol> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(file_for(dir, letter)).ok()?;
+    let mut b = [0u8; HEADER];
+    f.read_exact(&mut b).ok()?;
+    let is_v2 = match &b[0..4] {
+        m if m == MAGIC_V2 => true,
+        m if m == MAGIC_V1 => false,
+        _ => return None,
+    };
+    if !(b[4] as char).eq_ignore_ascii_case(&letter) {
+        return None;
+    }
+    let n = u32_at(&b, 44) as usize;
+    let nl = u32_at(&b, 48) as usize;
+    let es = std::mem::size_of::<Entry>();
+    let root = u32_at(&b, 8);
+    let entries_bytes = n.checked_mul(es)?;
+    let masks_bytes = if is_v2 { n.checked_mul(std::mem::size_of::<u64>())? } else { 0 };
+    let expected = (HEADER as u64)
+        .checked_add(entries_bytes as u64)?
+        .checked_add(masks_bytes as u64)?
+        .checked_add(nl as u64)?;
+    if n == 0 || f.metadata().ok()?.len() != expected || root as usize >= n {
+        return None;
+    }
+    let mut entries = vec![Entry::default(); n];
+    f.read_exact(unsafe { std::slice::from_raw_parts_mut(entries.as_mut_ptr() as *mut u8, entries_bytes) }).ok()?;
+    if masks_bytes > 0 {
+        f.seek(SeekFrom::Current(masks_bytes as i64)).ok()?;
+    }
+    let mut names = vec![0u8; nl];
+    f.read_exact(&mut names).ok()?;
+    Some(Vol {
+        letter: letter.to_ascii_uppercase(),
+        ntfs: b[5] != 0,
+        entries,
+        masks: Vec::new(),
+        names,
+        root,
+        serial: u32_at(&b, 12),
+        journal: u64_at(&b, 16),
+        next_usn: u64_at(&b, 24) as i64,
+        built: u64_at(&b, 32),
+        garbage: 0,
+        dirty: false,
+        files: u32_at(&b, 40),
+        live: false,
+    })
+}
+
+fn build_dir_size_table(v: &Vol, usn_caught_up: bool) -> DirSizeTable {
+    let n = v.entries.len();
+    let root = v.root as usize;
+
+    // 1. Assign dense indices `0..D` ONLY to live directories (typically 5-10% of MFT entries),
+    // cutting transient RAM by ~8x compared to allocating per-file tables.
+    const NO_DIR: u32 = u32::MAX;
+    let mut dir_slot = vec![NO_DIR; n];
+    let mut dir_mft: Vec<usize> = Vec::new();
+    for (i, e) in v.entries.iter().enumerate() {
+        if (e.flags & (USED | DIR)) == (USED | DIR) {
+            dir_slot[i] = dir_mft.len() as u32;
+            dir_mft.push(i);
+        }
+    }
+    let d_count = dir_mft.len();
+    let mut in_deg = vec![0u32; d_count];
+    let mut totals = vec![(0u64, 0u64); d_count];
+
+    // 2. Direct file contributions and child-directory in-degree count.
+    for (i, e) in v.entries.iter().enumerate() {
+        if e.flags & USED == 0 || i == root {
+            continue;
+        }
+        let p = e.parent as usize;
+        if p >= n || p == i {
+            continue;
+        }
+        let ps = dir_slot[p];
+        if ps == NO_DIR {
+            continue;
+        }
+        let ps = ps as usize;
+        if e.flags & DIR != 0 {
+            in_deg[ps] = in_deg[ps].saturating_add(1);
+        } else {
+            totals[ps].0 = totals[ps].0.saturating_add(e.size);
+            totals[ps].1 = totals[ps].1.saturating_add(1);
+        }
+    }
+
+    // 3. Bottom-up topological accumulation over directories only (zero recursion stack risk).
+    let mut queue = VecDeque::new();
+    for d in 0..d_count {
+        if in_deg[d] == 0 {
+            queue.push_back(d);
+        }
+    }
+    while let Some(ds) = queue.pop_front() {
+        let mft_idx = dir_mft[ds];
+        if mft_idx == root {
+            continue;
+        }
+        let p = v.entries[mft_idx].parent as usize;
+        if p >= n || p == mft_idx {
+            continue;
+        }
+        let ps = dir_slot[p];
+        if ps == NO_DIR {
+            continue;
+        }
+        let ps = ps as usize;
+        totals[ps].0 = totals[ps].0.saturating_add(totals[ds].0);
+        totals[ps].1 = totals[ps].1.saturating_add(totals[ds].1);
+        if in_deg[ps] > 0 {
+            in_deg[ps] -= 1;
+            if in_deg[ps] == 0 {
+                queue.push_back(ps);
+            }
+        }
+    }
+    drop(in_deg);
+
+    // 4. Memoized top-down 128-bit path hashing for live directories only (zero String allocations).
+    let mut hashes: Vec<Option<(u64, u64)>> = vec![None; d_count];
+    let root_prefix = format!("{}:", v.letter.to_ascii_lowercase());
+    let (rh1, rh2) = hash_init_128();
+    let root_hash = hash_extend_lower(rh1, rh2, &root_prefix);
+    if root < n && dir_slot[root] != NO_DIR {
+        hashes[dir_slot[root] as usize] = Some(root_hash);
+    }
+
+    let mut chain: Vec<usize> = Vec::with_capacity(64);
+    let mut records: Vec<DirSizeRecord> = Vec::with_capacity(d_count);
+    for ds in 0..d_count {
+        if hashes[ds].is_none() {
+            chain.clear();
+            let mut cur_s = ds;
+            let mut base = None;
+            while chain.len() < 400 {
+                if let Some(h) = hashes[cur_s] {
+                    base = Some(h);
+                    break;
+                }
+                chain.push(cur_s);
+                let mft_idx = dir_mft[cur_s];
+                let p = v.entries[mft_idx].parent as usize;
+                if p >= n || p == mft_idx {
+                    break;
+                }
+                let ps = dir_slot[p];
+                if ps == NO_DIR {
+                    break;
+                }
+                cur_s = ps as usize;
+            }
+            if let Some(mut acc) = base {
+                for &node_s in chain.iter().rev() {
+                    let (h1, h2) = hash_step_128(acc.0, acc.1, b'\\');
+                    acc = hash_extend_lower(h1, h2, v.name(dir_mft[node_s] as u32));
+                    hashes[node_s] = Some(acc);
+                }
+            }
+        }
+        if let Some((h1, h2)) = hashes[ds] {
+            let (bytes, files) = totals[ds];
+            records.push(DirSizeRecord {
+                key: pack_128(h1, h2),
+                bytes,
+                files,
+            });
+        }
+    }
+
+    records.sort_unstable_by_key(|r| r.key);
+    records.dedup_by_key(|r| r.key);
+    records.shrink_to_fit();
+
+    DirSizeTable {
+        letter: v.letter,
+        records,
+        built_unix: v.built,
+        usn_caught_up,
+    }
+}
+
+/// Loads a read-only `DirSizeTable` for `letter` from persisted `PRX2`/`PRX1` index in `dir`.
+/// When `catch_up_usn` is true and the process has volume-read permission (e.g. elevated), applies
+/// live USN journal deltas before aggregating bottom-up recursive folder sizes and immediately drops
+/// the file-name arena so resident memory stays compact (`32 B/dir`).
+pub fn load_dir_size_table_from(dir: &Path, letter: char, catch_up_usn: bool) -> Option<DirSizeTable> {
+    let letter = letter.to_ascii_uppercase();
+    let mut v = load_without_masks(dir, letter)?;
+    let mut caught_up = false;
+
+    if catch_up_usn && v.ntfs && v.journal != 0 {
+        if let Some((serial, true)) = volume_info(letter) {
+            if serial == v.serial {
+                if let Some(vol_h) = open_volume(letter) {
+                    if let Some((jid, _)) = query_journal(&vol_h) {
+                        if jid == v.journal {
+                            let mut refresh: HashMap<u32, u64> = HashMap::new();
+                            let mut prune_st = UsnPruneState::default();
+                            if let Ok(next) = read_journal(&vol_h, v.journal, v.next_usn, |chunk| {
+                                apply_chunk(&mut v, chunk, &mut refresh, &mut prune_st);
+                            }) {
+                                finish_prune(&mut v, &mut refresh, &prune_st);
+                                for (idx, frn) in refresh.into_iter().take(REFRESH_MAX) {
+                                    if let Some((sz, mt)) = file_info(&vol_h, frn) {
+                                        if let Some(e) = v.entries.get_mut(idx as usize) {
+                                            e.size = sz;
+                                            e.mtime = mt;
+                                        }
+                                    }
+                                }
+                                v.next_usn = next;
+                                caught_up = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let table = build_dir_size_table(&v, caught_up);
+    drop(v);
+    Some(table)
+}
+
+/// Loads a read-only `DirSizeTable` for `letter` from Prisma's default `PRX2` index directories.
+pub fn load_dir_size_table(letter: char, catch_up_usn: bool) -> Option<DirSizeTable> {
+    let primary = store_dir();
+    if let Some(t) = load_dir_size_table_from(&primary, letter, catch_up_usn) {
+        return Some(t);
+    }
+    let fallback = crate::config::data_dir().join("indice");
+    if fallback != primary {
+        return load_dir_size_table_from(&fallback, letter, catch_up_usn);
+    }
+    None
+}
+
+/// Test helper: writes a genuine binary `PRX2` `.idx` file into `dir` from `(id, parent, name, is_dir, size)`.
+#[cfg(test)]
+pub fn write_prx2_for_test(dir: &Path, letter: char, items: &[(u32, u32, &str, bool, u64)]) -> bool {
+    let max_id = items
+        .iter()
+        .map(|(id, parent, _, _, _)| (*id).max(*parent))
+        .max()
+        .unwrap_or(NTFS_ROOT)
+        .max(NTFS_ROOT);
+    let mut entries = vec![Entry::default(); max_id as usize + 1];
+    entries[NTFS_ROOT as usize] = Entry {
+        parent: NTFS_ROOT,
+        flags: USED | DIR,
+        ..Default::default()
+    };
+    let mut names = Vec::new();
+    let mut files = 0u32;
+    for &(id, parent, name, is_dir, size) in items {
+        let off = names.len() as u32;
+        names.extend_from_slice(name.as_bytes());
+        entries[id as usize] = Entry {
+            parent,
+            name_off: off,
+            name_len: name.len() as u16,
+            flags: USED | if is_dir { DIR } else { 0 },
+            _pad: 0,
+            mtime: 1_700_000_000,
+            size: if is_dir { 0 } else { size },
+        };
+        files += 1;
+    }
+    let mut v = Vol {
+        letter: letter.to_ascii_uppercase(),
+        ntfs: true,
+        entries,
+        masks: Vec::new(),
+        names,
+        root: NTFS_ROOT,
+        serial: 0x1234_5678,
+        journal: 0,
+        next_usn: 0,
+        built: 1_700_000_000,
+        garbage: 0,
+        dirty: false,
+        files,
+        live: false,
+    };
+    v.rebuild_masks();
+    save(dir, &v)
 }
 
 #[cfg(test)]

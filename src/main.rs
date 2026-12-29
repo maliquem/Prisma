@@ -10,6 +10,7 @@ mod games;
 mod crash;
 mod downloads;
 mod erase;
+pub mod files;
 mod hdr_menu;
 mod i18n;
 mod link;
