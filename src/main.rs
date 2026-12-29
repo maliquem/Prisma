@@ -27,6 +27,7 @@ mod shader_profile;
 mod shell;
 #[cfg(debug_assertions)]
 mod selftest;
+pub mod start;
 mod startup;
 mod stream;
 mod sys;

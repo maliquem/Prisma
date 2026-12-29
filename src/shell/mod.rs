@@ -50,8 +50,13 @@ pub enum ShellCli {
     BarWatch(u32),
     Bar,
     Island,
+    Start,
+    Search,
+    Run,
     BarSmokeTest,
     BarQaCapture(PathBuf),
+    StartSmokeTest,
+    StartQaCapture(PathBuf),
     Files {
         path: Option<PathBuf>,
         select: bool,
@@ -88,6 +93,16 @@ where
             }
         }
     }
+    if items.iter().any(|a| a == "--start-smoke-test") {
+        return Some(ShellCli::StartSmokeTest);
+    }
+    for a in &items {
+        if let Some(dir) = a.strip_prefix("--start-qa-capture=") {
+            if !dir.is_empty() {
+                return Some(ShellCli::StartQaCapture(PathBuf::from(dir)));
+            }
+        }
+    }
     if items.iter().any(|a| a == "--files-smoke-test") {
         return Some(ShellCli::FilesSmokeTest);
     }
@@ -103,6 +118,15 @@ where
     }
     if items.iter().any(|a| a == "--island") {
         return Some(ShellCli::Island);
+    }
+    if items.iter().any(|a| a == "--start") {
+        return Some(ShellCli::Start);
+    }
+    if items.iter().any(|a| a == "--search") {
+        return Some(ShellCli::Search);
+    }
+    if items.iter().any(|a| a == "--run") {
+        return Some(ShellCli::Run);
     }
     let parsed = crate::files::shell_hooks::parse_explorer_files_cli(&items)?;
     Some(ShellCli::Files {
@@ -121,10 +145,15 @@ pub fn run_args() -> Option<i32> {
         ShellCli::SmokeTest => run_smoke_test(),
         ShellCli::BarSmokeTest => crate::bar::run_bar_smoke_test(),
         ShellCli::BarQaCapture(dir) => crate::bar::run_bar_qa_capture(&dir),
+        ShellCli::StartSmokeTest => crate::start::run_start_smoke_test(),
+        ShellCli::StartQaCapture(dir) => crate::start::run_start_qa_capture(&dir),
         ShellCli::FilesSmokeTest => crate::files::run_files_smoke_test(),
         ShellCli::FilesQaCapture(dir) => crate::files::run_files_qa_capture(&dir),
         ShellCli::Bar => crate::bar::run_bar_host(),
         ShellCli::Island => crate::bar::run_island_standalone(),
+        ShellCli::Start => crate::start::run_start_window(),
+        ShellCli::Search => crate::start::run_search_window(),
+        ShellCli::Run => crate::start::run_run_window(),
         ShellCli::Files {
             path,
             select,
@@ -292,10 +321,18 @@ mod tests {
         assert_eq!(parse_args(["--background"]), None);
         assert_eq!(parse_args(["--bar"]), Some(ShellCli::Bar));
         assert_eq!(parse_args(["--island"]), Some(ShellCli::Island));
+        assert_eq!(parse_args(["--start"]), Some(ShellCli::Start));
+        assert_eq!(parse_args(["--search"]), Some(ShellCli::Search));
+        assert_eq!(parse_args(["--run"]), Some(ShellCli::Run));
         assert_eq!(parse_args(["--bar-smoke-test"]), Some(ShellCli::BarSmokeTest));
         assert_eq!(
             parse_args(["--bar-qa-capture=C:\\temp\\bar_qa"]),
             Some(ShellCli::BarQaCapture(PathBuf::from(r"C:\temp\bar_qa")))
+        );
+        assert_eq!(parse_args(["--start-smoke-test"]), Some(ShellCli::StartSmokeTest));
+        assert_eq!(
+            parse_args(["--start-qa-capture=C:\\temp\\start_qa"]),
+            Some(ShellCli::StartQaCapture(PathBuf::from(r"C:\temp\start_qa")))
         );
         assert_eq!(parse_args(["--bar-watch=4242"]), Some(ShellCli::BarWatch(4242)));
         assert_eq!(parse_args(["--bar-watch=invalid"]), Some(ShellCli::BarWatch(0)));

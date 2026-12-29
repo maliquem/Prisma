@@ -46,8 +46,9 @@ use ::windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetMessageW, GetWindowLongPtrW, IsWindow, KillTimer, PostQuitMessage,
     RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
     CS_DBLCLKS, GWLP_USERDATA, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SW_SHOWNOACTIVATE,
-    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_DROPFILES, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN,
     WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN,
     WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -104,6 +105,7 @@ use crate::shell::ipc::{theme_changed_msg, PrismaShellThemeShm, CLASS_BAR_WND};
 use crate::shell::theme::{
     ResolvedShellPalette, ShellMetrics, ShellSurfaceKind, ShellTheme, ShellThemeStore,
 };
+use crate::start::render::{ensure_mft_index_active, StartMenuPopup, WM_APP_START_TOGGLE};
 use crate::ui::layered::VisualHasher;
 
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
@@ -611,12 +613,14 @@ struct BarLiveHost {
     overflow_drawer: OverflowDrawerPopup,
     tray_tooltip: TrayTooltipPopup,
     usb_eject_popup: UsbEjectMenuPopup,
+    start_popup: StartMenuPopup,
     island: Option<PrismaIsland>,
     shell_tray_host: Option<ShellTrayHostWindow>,
     tray_drag: TrayDragState,
     cached_tray_partition: TrayPartition,
     overflow_anchor_instance: usize,
     usb_eject_anchor_instance: usize,
+    start_anchor_instance: usize,
     last_interacted_tray_instance: usize,
     tray_dblclk_pending: bool,
     pending_tray_tooltip: Option<(usize, TrayStripHit)>,
@@ -677,6 +681,8 @@ impl BarLiveHost {
         );
         let _ = self.tray_tooltip.paint(&self.pal_flyout, corner as f32);
         let _ = self.usb_eject_popup.paint(&self.pal_flyout, corner as f32);
+        self.start_popup
+            .invalidate_for_theme(&self.pal_flyout, corner, seq);
         if let Some(island) = &mut self.island {
             island.invalidate_for_theme(&self.pal_flyout, corner, seq);
         }
@@ -703,6 +709,9 @@ impl BarLiveHost {
         }
         if !self.usb_eject_popup.hwnd().0.is_null() {
             own.push(self.usb_eject_popup.hwnd().0 as isize);
+        }
+        if !self.start_popup.hwnd().0.is_null() {
+            own.push(self.start_popup.hwnd().0 as isize);
         }
         if let Some(island) = &self.island {
             if !island.hwnd().0.is_null() {
@@ -1451,12 +1460,15 @@ impl BarLiveHost {
                 hasher.u8(0);
             }
         }
+        let start_open_here =
+            self.start_popup.is_visible() && self.start_anchor_instance == inst_idx;
+        hasher.u8(u8::from(start_open_here));
         let hash = hasher.finish();
 
         let render_state = BarRenderState {
             edge,
             dpi,
-            hovered_start: inst.hovered_hit == BarHitTarget::StartButton,
+            hovered_start: inst.hovered_hit == BarHitTarget::StartButton || start_open_here,
             hovered_slot: match inst.hovered_hit {
                 BarHitTarget::AppSlot(i) => Some(i),
                 _ => None,
@@ -1524,6 +1536,8 @@ impl BarLiveHost {
             .visible_window_rects_on_monitor(inst.monitor.hmonitor);
         let touches = should_intellihide(docked, &win_rects);
 
+        inst.hold_flags.start_menu_open =
+            self.start_popup.is_visible() && self.start_anchor_instance == inst_idx;
         inst.hold_flags.preview_flyout_open = self.preview.is_visible();
         inst.hold_flags.jump_list_open = self.jumplist.is_visible();
         inst.hold_flags.overflow_drawer_open =
@@ -1568,6 +1582,62 @@ impl BarLiveHost {
                 let _ = KillTimer(Some(inst.hwnd), TIMER_ID_AUTOHIDE);
             }
         }
+    }
+
+    fn toggle_start_menu(&mut self, inst_idx: usize) {
+        if self.runtime.game_focus.is_frozen() {
+            return;
+        }
+        let prev_anchor = self.start_anchor_instance;
+        if self.start_popup.is_visible() && prev_anchor == inst_idx {
+            self.start_popup.hide();
+            self.update_auto_hide_for(inst_idx);
+            self.paint_bar(inst_idx);
+            return;
+        }
+        self.preview.hide();
+        self.jumplist.hide();
+        self.overflow_drawer.hide();
+        self.usb_eject_popup.hide();
+        self.tray_tooltip.hide(&self.runtime.tray_host);
+
+        let Some((anchor_screen, monitor, edge)) = self.runtime.instances.get(inst_idx).map(|inst| {
+            let start_rect = inst
+                .cached_layout
+                .as_ref()
+                .map(|l| l.start_button)
+                .unwrap_or_else(|| RectPx::from_xywh(0, 0, 44, 44));
+            let anchor = inst.client_to_screen_rect(start_rect);
+            let edge = self.runtime.state.effective_edge(&inst.monitor.device_name);
+            (anchor, inst.monitor.clone(), edge)
+        }) else {
+            return;
+        };
+
+        self.start_anchor_instance = inst_idx;
+        let align = self
+            .runtime
+            .state
+            .effective_alignment(&monitor.device_name);
+        let pin_corner = self.runtime.state.pin_start_at_corner;
+        let pal = self.pal_flyout;
+        let corner = self.theme.metrics.corner_radius_dip;
+        let seq = self.last_theme_seq;
+        self.start_popup.show_anchored(
+            anchor_screen,
+            &monitor,
+            edge,
+            align,
+            pin_corner,
+            &pal,
+            corner,
+            seq,
+        );
+        if prev_anchor != inst_idx {
+            self.update_auto_hide_for(prev_anchor);
+        }
+        self.update_auto_hide_for(inst_idx);
+        self.paint_all_bars();
     }
 
     fn open_preview_for_slot(&mut self, inst_idx: usize, slot_idx: usize) {
@@ -1898,6 +1968,7 @@ impl BarLiveHost {
                 || fg == self.overflow_drawer.hwnd()
                 || fg == self.tray_tooltip.hwnd()
                 || fg == self.usb_eject_popup.hwnd()
+                || fg == self.start_popup.hwnd()
                 || self.island.as_ref().is_some_and(|isl| isl.hwnd() == fg);
             if !is_own {
                 self.last_external_fg_hwnd = fg;
@@ -1913,6 +1984,8 @@ impl BarLiveHost {
                 self.usb_eject_popup.hide();
                 self.tray_tooltip.hide(&self.runtime.tray_host);
             }
+            self.start_popup
+                .set_frozen(st.frozen, &self.pal_flyout, corner);
             if let Some(island) = &mut self.island {
                 island.set_frozen(st.frozen, &self.pal_flyout, corner);
             }
@@ -1939,6 +2012,7 @@ impl BarLiveHost {
         self.overflow_drawer.hide();
         self.usb_eject_popup.hide();
         self.tray_tooltip.hide(&self.runtime.tray_host);
+        self.start_popup.shutdown();
         if let Some(island) = &mut self.island {
             island.shutdown();
         }
@@ -2225,6 +2299,11 @@ unsafe extern "system" fn bar_wnd_proc(
                 }
             }
             if !rec.added.is_empty() || !rec.removed_device_names.is_empty() {
+                if host.start_popup.is_visible() {
+                    host.start_popup.hide();
+                    let sa = host.start_anchor_instance;
+                    host.update_auto_hide_for(sa);
+                }
                 host.rebind_primary_hooks_if_needed();
                 host.sync_own_bar_hwnds();
                 host.arm_tray_poll_timer();
@@ -2471,12 +2550,27 @@ unsafe extern "system" fn bar_wnd_proc(
                     .unwrap_or(BarHitTarget::None);
                 let mut deferred_sys_menu: Option<(HWND, HWND, i32, i32)> = None;
                 match hit {
+                    BarHitTarget::StartButton => {
+                        host.toggle_start_menu(idx);
+                    }
                     BarHitTarget::AppSlot(slot_idx) => {
                         host.overflow_drawer.hide();
+                        if host.start_popup.is_visible() {
+                            host.start_popup.hide();
+                            let sa = host.start_anchor_instance;
+                            host.update_auto_hide_for(sa);
+                            host.paint_bar(sa);
+                        }
                         deferred_sys_menu =
                             host.handle_slot_click(idx, slot_idx, SlotMouseButton::Left);
                     }
                     BarHitTarget::Tray => {
+                        if host.start_popup.is_visible() {
+                            host.start_popup.hide();
+                            let sa = host.start_anchor_instance;
+                            host.update_auto_hide_for(sa);
+                            host.paint_bar(sa);
+                        }
                         host.last_interacted_tray_instance = idx;
                         host.tray_tooltip.hide(&host.runtime.tray_host);
                         if host.tray_dblclk_pending {
@@ -2531,6 +2625,12 @@ unsafe extern "system" fn bar_wnd_proc(
                         host.preview.hide();
                         host.jumplist.hide();
                         host.overflow_drawer.hide();
+                        if host.start_popup.is_visible() {
+                            host.start_popup.hide();
+                            let sa = host.start_anchor_instance;
+                            host.update_auto_hide_for(sa);
+                            host.paint_bar(sa);
+                        }
                     }
                 }
                 if let Some((bar_h, tgt_h, sx, sy)) = deferred_sys_menu {
@@ -3396,6 +3496,188 @@ unsafe extern "system" fn usb_eject_wnd_proc(
     }
 }
 
+unsafe extern "system" fn start_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let Some(cell) = host_cell_from_hwnd(hwnd) else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
+    let Ok(mut host_guard) = cell.try_borrow_mut() else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
+    let host = &mut *host_guard;
+    if msg == theme_changed_msg() && msg != 0 {
+        host.reload_theme_from_shm();
+        return LRESULT(0);
+    }
+    match msg {
+        WM_APP_START_TOGGLE => {
+            let idx = if host.start_popup.is_visible() {
+                host.start_anchor_instance
+            } else {
+                host.primary_instance_index()
+            };
+            host.toggle_start_menu(idx);
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let pal = host.pal_flyout;
+            let seq = host.last_theme_seq;
+            host.start_popup.paint(&pal, seq);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as u32;
+            let suggested = if lparam.0 != 0 {
+                // SAFETY: `WM_DPICHANGED` `lparam` points to a valid Win32 `RECT`.
+                let rc = *(lparam.0 as *const RECT);
+                Some(RectPx::new(rc.left, rc.top, rc.right, rc.bottom))
+            } else {
+                None
+            };
+            let pal = host.pal_flyout;
+            host.start_popup.on_dpi_changed(new_dpi, suggested, &pal);
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = TrackMouseEvent(&mut tme);
+            let (x, y) = unpack_xy(lparam);
+            if host.start_popup.on_mouse_move(x, y) {
+                let pal = host.pal_flyout;
+                let seq = host.last_theme_seq;
+                host.start_popup.paint(&pal, seq);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE_MSG => {
+            if host.start_popup.on_mouse_leave() {
+                let pal = host.pal_flyout;
+                let seq = host.last_theme_seq;
+                host.start_popup.paint(&pal, seq);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = unpack_xy(lparam);
+            host.start_popup.on_lbutton_down(x, y);
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            host.start_popup.on_capture_changed();
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let (x, y) = unpack_xy(lparam);
+            if host.start_popup.on_lbutton_up(x, y) {
+                if host.start_popup.take_bar_pins_dirty() {
+                    host.runtime.state.pinned_apps = BarState::load().pinned_apps;
+                    host.paint_all_bars();
+                }
+                if !host.start_popup.is_visible() {
+                    let sa = host.start_anchor_instance;
+                    host.update_auto_hide_for(sa);
+                    host.paint_bar(sa);
+                } else {
+                    let pal = host.pal_flyout;
+                    let seq = host.last_theme_seq;
+                    host.start_popup.paint(&pal, seq);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let (x, y) = unpack_xy(lparam);
+            if host.start_popup.on_rbutton_up(x, y) {
+                let pal = host.pal_flyout;
+                let seq = host.last_theme_seq;
+                host.start_popup.paint(&pal, seq);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as u16 as i16) as i32;
+            if host.start_popup.on_mouse_wheel(delta) {
+                let pal = host.pal_flyout;
+                let seq = host.last_theme_seq;
+                host.start_popup.paint(&pal, seq);
+            }
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                if host.start_popup.on_char(ch) {
+                    let pal = host.pal_flyout;
+                    let seq = host.last_theme_seq;
+                    host.start_popup.paint(&pal, seq);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if host.start_popup.on_keydown(wparam.0 as u16) {
+                if host.start_popup.take_bar_pins_dirty() {
+                    host.runtime.state.pinned_apps = BarState::load().pinned_apps;
+                    host.paint_all_bars();
+                }
+                if !host.start_popup.is_visible() {
+                    let sa = host.start_anchor_instance;
+                    host.update_auto_hide_for(sa);
+                    host.paint_bar(sa);
+                } else {
+                    let pal = host.pal_flyout;
+                    let seq = host.last_theme_seq;
+                    host.start_popup.paint(&pal, seq);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if host.start_popup.on_timer(wparam.0) {
+                if host.start_popup.take_bar_pins_dirty() {
+                    host.runtime.state.pinned_apps = BarState::load().pinned_apps;
+                    host.paint_all_bars();
+                }
+                if !host.start_popup.is_visible() {
+                    let sa = host.start_anchor_instance;
+                    host.update_auto_hide_for(sa);
+                    host.paint_bar(sa);
+                } else {
+                    let pal = host.pal_flyout;
+                    let seq = host.last_theme_seq;
+                    host.start_popup.paint(&pal, seq);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) == 0 && host.start_popup.is_visible() {
+                host.start_popup.hide();
+                let sa = host.start_anchor_instance;
+                host.update_auto_hide_for(sa);
+                host.paint_bar(sa);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CLOSE => {
+            host.start_popup.hide();
+            let sa = host.start_anchor_instance;
+            host.update_auto_hide_for(sa);
+            host.paint_bar(sa);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
 unsafe extern "system" fn island_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -3531,12 +3813,14 @@ pub fn run_bar_host() -> i32 {
         overflow_drawer: OverflowDrawerPopup::new_headless(),
         tray_tooltip: TrayTooltipPopup::new_headless(),
         usb_eject_popup: UsbEjectMenuPopup::new_headless(),
+        start_popup: StartMenuPopup::new_headless(),
         island: None,
         shell_tray_host: None,
         tray_drag: TrayDragState::default(),
         cached_tray_partition: TrayPartition::default(),
         overflow_anchor_instance: 0,
         usb_eject_anchor_instance: 0,
+        start_anchor_instance: 0,
         last_interacted_tray_instance: 0,
         tray_dblclk_pending: false,
         pending_tray_tooltip: None,
@@ -3573,6 +3857,8 @@ pub fn run_bar_host() -> i32 {
         host.overflow_drawer = OverflowDrawerPopup::create_live(Some(overflow_wnd_proc), self_ptr);
         host.tray_tooltip = TrayTooltipPopup::create_live(None, self_ptr);
         host.usb_eject_popup = UsbEjectMenuPopup::create_live(Some(usb_eject_wnd_proc), self_ptr);
+        host.start_popup = StartMenuPopup::create_live(Some(start_wnd_proc), self_ptr, dcomp_ok);
+        ensure_mft_index_active();
         if host.runtime.state.island_config.enabled {
             if let Some(prim) = host
                 .runtime

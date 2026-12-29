@@ -2798,6 +2798,54 @@ pub fn exes_under(dir: &Path) -> Option<Vec<(PathBuf, u64)>> {
     Some(items(&r.hits).into_iter().flatten().map(|i| (PathBuf::from(i.path()), i.size)).collect())
 }
 
+/// Non-blocking `< 5 ms` synchronous query directly over the in-memory MFT+USN volume index.
+/// Wakes an idle/sleeping index asynchronously via `touch()` and uses `try_read()` so Start Menu /
+/// Global Search never stalls on a concurrent USN write lock.
+/// Returns `None` when the index is off, warming up/waking, or momentarily write-locked.
+pub fn search_instant(q: &str, sort: Sort, desc: bool, cap: usize) -> Option<(Vec<Item>, usize, u32)> {
+    let cap = cap.clamp(1, CAP);
+    if !active() {
+        return None;
+    }
+    touch();
+    let vols = IX.vols.try_read().ok()?;
+    if vols.is_empty() {
+        return None;
+    }
+    let r = search_vols_cap(
+        &vols,
+        q,
+        sort,
+        desc,
+        &AtomicU64::new(0),
+        0,
+        now_secs(),
+        local_utc_offset(),
+        cap,
+    )?;
+    let resolved: Vec<Item> = r
+        .hits
+        .iter()
+        .filter_map(|&k| {
+            let l = (k >> 32) as u8 as char;
+            let i = k as u32;
+            let v = vols.iter().find(|v| v.letter == l)?;
+            if !v.live_entry(i) {
+                return None;
+            }
+            let e = &v.entries[i as usize];
+            Some(Item {
+                name: v.name(i).to_string(),
+                folder: v.path(e.parent),
+                size: e.size,
+                mtime: e.mtime,
+                dir: e.flags & DIR != 0,
+            })
+        })
+        .collect();
+    Some((resolved, r.total, r.ms))
+}
+
 /// O que a lista mostra de cada resultado.
 pub struct Item {
     pub name: String,
