@@ -3,6 +3,7 @@
 mod app;
 mod app_dialogs;
 mod backup;
+pub mod bar;
 mod capture;
 mod cfg_bundle;
 mod config;

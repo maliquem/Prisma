@@ -24,11 +24,12 @@ const MAX_PRE_IMPORT_BACKUPS: usize = 3;
 static UNDO_BACKUP_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Sidecars JSON (`<data_dir>/*.json`) mapeados exatamente para a função dona.
-const EXT_JSON_FILES: [(&str, Feature); 10] = [
+const EXT_JSON_FILES: [(&str, Feature); 11] = [
     ("home_ext.json", Feature::General),
     ("widget_ext.json", Feature::General),
     ("shell_theme.json", Feature::General),
     ("files_state.json", Feature::General),
+    ("bar_state.json", Feature::General),
     ("shortcuts_ext.json", Feature::Shortcuts),
     ("fullscreen_ext.json", Feature::Fullscreen),
     ("mic_ext.json", Feature::SoundEq),
@@ -1260,6 +1261,13 @@ fn adapt_ext_json(file_name: &str, raw: &[u8], index: &ProgramIndex, report: &mu
             }
             Err(_) => false,
         },
+        "bar_state.json" => match serde_json::from_value::<crate::bar::state::BarState>(val.clone()) {
+            Ok(st) => {
+                val = serde_json::to_value(st.sanitized()).ok()?;
+                true
+            }
+            Err(_) => false,
+        },
         "shortcuts_ext.json" => serde_json::from_value::<crate::sys::quick::ShortcutsExt>(val.clone()).is_ok(),
         "fullscreen_ext.json" => serde_json::from_value::<crate::sys::fullscreen::FullscreenExtConfig>(val.clone()).is_ok(),
         "mic_ext.json" => serde_json::from_value::<crate::sys::audio::MicExtConfig>(val.clone()).is_ok(),
@@ -2459,6 +2467,14 @@ mod tests {
             serde_json::to_vec_pretty(&files_st).unwrap(),
         )
         .unwrap();
+        let mut bar_st = crate::bar::state::BarState::default();
+        bar_st.dock_edge = crate::bar::state::DockEdge::Left;
+        bar_st.auto_hide = crate::bar::state::AutoHideMode::OnWindowTouch;
+        std::fs::write(
+            dirs.data.join("bar_state.json"),
+            serde_json::to_vec_pretty(&bar_st).unwrap(),
+        )
+        .unwrap();
         std::fs::write(
             dirs.data.join("shortcuts_ext.json"),
             r#"{"version":1,"run_opts":{"d:\\old\\7zfm.exe":{"args":"\"D:\\Old\\7zFM.exe\" --flag","working_dir":"","window_mode":1,"quake_toggle":false}}}"#,
@@ -2503,6 +2519,9 @@ mod tests {
         let w_after: serde_json::Value = serde_json::from_slice(&std::fs::read(dirs_dst.data.join("widget_ext.json")).unwrap()).unwrap();
         assert_eq!(w_after["opacity"], 80);
         assert!(dirs_dst.data.join("mic_ext.json").exists());
+        let bar_after = crate::bar::state::BarState::load_from(&dirs_dst.data.join("bar_state.json"));
+        assert_eq!(bar_after.dock_edge, crate::bar::state::DockEdge::Left);
+        assert_eq!(bar_after.auto_hide, crate::bar::state::AutoHideMode::OnWindowTouch);
 
         // Desfaz a última importação -> restaura estado local exato e remove sidecars novos.
         undo_last_import_in(&mut dst, &dirs_dst).unwrap();
@@ -2511,6 +2530,7 @@ mod tests {
         let w_restored: serde_json::Value = serde_json::from_slice(&std::fs::read(dirs_dst.data.join("widget_ext.json")).unwrap()).unwrap();
         assert_eq!(w_restored["opacity"], 100);
         assert!(!dirs_dst.data.join("mic_ext.json").exists(), "sidecar criado só na importação deve sumir no undo");
+        assert!(!dirs_dst.data.join("bar_state.json").exists(), "bar_state.json criado só na importação deve sumir no undo");
 
         // Rejeita JSON malformado, raiz não-objeto ou tipos inválidos sem corromper arquivo existente em disco.
         let mut bad_rep = PathReport::default();
@@ -2519,6 +2539,7 @@ mod tests {
         assert!(adapt_ext_json("widget_ext.json", br#"{"opacity":"bad"}"#, &index, &mut bad_rep).is_none());
         assert!(adapt_ext_json("shell_theme.json", br#"{"active":"bad"}"#, &index, &mut bad_rep).is_none());
         assert!(adapt_ext_json("files_state.json", br#"{"dual_split_ratio":"bad"}"#, &index, &mut bad_rep).is_none());
+        assert!(adapt_ext_json("bar_state.json", br#"{"dock_edge":"bad"}"#, &index, &mut bad_rep).is_none());
 
         // Pruning mantém apenas os 3 backups pre_import_<unix> mais recentes além do pre_import_last.
         let prune_dir = root_dst.join("prune_backups");

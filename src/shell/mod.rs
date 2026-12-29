@@ -8,29 +8,24 @@ pub mod comp;
 pub mod ipc;
 pub mod theme;
 
-use std::cell::RefCell;
 use std::path::PathBuf;
 
-use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, GetClientRect,
-    GetMessageW, IsWindow, PostQuitMessage, RegisterClassW, SetWindowPos, ShowWindow,
-    TranslateMessage, MSG, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_SHOW,
-    SW_SHOWNA, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_PAINT, WM_SHOWWINDOW, WM_SIZE, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, RegisterClassW, ShowWindow,
+    SW_SHOWNA, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use self::comp::{
     apply_window_backdrop, draw_foundation_frame, enable_per_monitor_dpi_v2,
-    probe_direct_composition_available, window_dpi, ShellSurface,
+    probe_direct_composition_available, ShellSurface,
 };
-use self::ipc::{theme_changed_msg, PrismaShellThemeShm, CLASS_BAR_WND};
-use self::theme::{ResolvedShellPalette, ShellMetrics, ShellSurfaceKind, ShellTheme, ShellThemeStore};
-use crate::ui::layered::VisualHasher;
+use self::ipc::PrismaShellThemeShm;
+use self::theme::{ShellSurfaceKind, ShellThemeStore};
 
 struct ComGuard(bool);
 
@@ -54,6 +49,8 @@ impl Drop for ComGuard {
 pub enum ShellCli {
     BarWatch(u32),
     Bar,
+    BarSmokeTest,
+    BarQaCapture(PathBuf),
     Files {
         path: Option<PathBuf>,
         select: bool,
@@ -79,6 +76,16 @@ where
     }
     if items.iter().any(|a| a == "--shell-smoke-test") {
         return Some(ShellCli::SmokeTest);
+    }
+    if items.iter().any(|a| a == "--bar-smoke-test") {
+        return Some(ShellCli::BarSmokeTest);
+    }
+    for a in &items {
+        if let Some(dir) = a.strip_prefix("--bar-qa-capture=") {
+            if !dir.is_empty() {
+                return Some(ShellCli::BarQaCapture(PathBuf::from(dir)));
+            }
+        }
     }
     if items.iter().any(|a| a == "--files-smoke-test") {
         return Some(ShellCli::FilesSmokeTest);
@@ -108,9 +115,11 @@ pub fn run_args() -> Option<i32> {
     let code = match cli {
         ShellCli::BarWatch(pid) => run_bar_watch(pid),
         ShellCli::SmokeTest => run_smoke_test(),
+        ShellCli::BarSmokeTest => crate::bar::run_bar_smoke_test(),
+        ShellCli::BarQaCapture(dir) => crate::bar::run_bar_qa_capture(&dir),
         ShellCli::FilesSmokeTest => crate::files::run_files_smoke_test(),
         ShellCli::FilesQaCapture(dir) => crate::files::run_files_qa_capture(&dir),
-        ShellCli::Bar => run_shell_host(ShellSurfaceKind::Bar),
+        ShellCli::Bar => crate::bar::run_bar_host(),
         ShellCli::Files {
             path,
             select,
@@ -169,329 +178,6 @@ pub fn run_bar_watch(pid: u32) -> i32 {
     watch_pid_then(pid, || {
         let _ = restore_native_taskbars();
     });
-    0
-}
-
-struct HostState {
-    kind: ShellSurfaceKind,
-    title: String,
-    subtitle: String,
-    shm: Option<PrismaShellThemeShm>,
-    theme: ShellTheme,
-    palette: ResolvedShellPalette,
-    last_seq: u64,
-    surface: Option<ShellSurface>,
-}
-
-thread_local! {
-    static HOST: RefCell<Option<HostState>> = const { RefCell::new(None) };
-}
-
-impl HostState {
-    fn visual_hash(&self, width_px: u32, height_px: u32, dpi: u32) -> u64 {
-        let mut h = VisualHasher::new();
-        h.u32(width_px);
-        h.u32(height_px);
-        h.u32(dpi);
-        h.u64(self.last_seq);
-        h.u8(self.theme.material as u8);
-        h.u32(self.palette.surface_rgb);
-        h.f32(self.palette.opacity);
-        h.u8(self.palette.blur_px);
-        h.u16_le(self.theme.metrics.corner_radius_dip);
-        h.str(&self.title);
-        h.str(&self.subtitle);
-        h.finish()
-    }
-
-    fn reload_from_shm(&mut self, hwnd: HWND) {
-        if let Some(shm) = &self.shm {
-            if let Some((seq, theme, effective_accent)) = shm.read_theme() {
-                if seq != self.last_seq {
-                    self.last_seq = seq;
-                    self.theme = theme;
-                    self.palette = theme.resolve_surface_with_accent(self.kind, effective_accent);
-                    apply_window_backdrop(
-                        hwnd,
-                        &self.palette,
-                        self.theme.metrics.corner_radius_dip,
-                        false,
-                    );
-                    if let Some(surf) = &mut self.surface {
-                        surf.invalidate();
-                    }
-                }
-            }
-        }
-    }
-
-    fn trim_vram(&mut self) {
-        if let Some(surf) = &mut self.surface {
-            surf.trim_gpu();
-        }
-    }
-
-    fn paint(&mut self, hwnd: HWND) {
-        let mut rc = RECT::default();
-        unsafe {
-            let _ = GetClientRect(hwnd, &mut rc);
-        }
-        let cw = rc.right - rc.left;
-        let ch = rc.bottom - rc.top;
-        if cw <= 0 || ch <= 0 {
-            self.trim_vram();
-            return;
-        }
-        let w = cw as u32;
-        let h = ch as u32;
-        let dpi = window_dpi(hwnd);
-        let hash = self.visual_hash(w, h, dpi);
-        let title = self.title.as_str();
-        let subtitle = self.subtitle.as_str();
-        let palette = self.palette;
-        let corner = self.theme.metrics.corner_radius_dip as f32;
-
-        if let Some(surf) = &mut self.surface {
-            surf.resize(w, h, dpi);
-            surf.paint_if_dirty(hash, |canvas, ctx| {
-                draw_foundation_frame(canvas, ctx, title, subtitle, &palette, corner);
-            });
-        }
-    }
-}
-
-trait HasherExt {
-    fn u16_le(&mut self, v: u16);
-}
-impl HasherExt for VisualHasher {
-    fn u16_le(&mut self, v: u16) {
-        self.write_bytes(&v.to_le_bytes());
-    }
-}
-
-/// Runs `f` with `HostState` temporarily taken out of the thread-local `RefCell` so synchronous
-/// re-entrant Win32 messages (e.g., `WM_STYLECHANGED`, `WM_SIZE`) never trigger a `RefCell` panic.
-fn with_host_reentrant_safe(hwnd: HWND, f: impl FnOnce(&mut HostState)) {
-    let Some(mut st) = HOST.with(|cell| cell.borrow_mut().take()) else {
-        return;
-    };
-    f(&mut st);
-    if unsafe { IsWindow(Some(hwnd)).as_bool() } {
-        HOST.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            if slot.is_none() {
-                *slot = Some(st);
-            }
-        });
-    }
-}
-
-unsafe extern "system" fn shell_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    let theme_msg = theme_changed_msg();
-    if theme_msg != 0 && msg == theme_msg {
-        with_host_reentrant_safe(hwnd, |st| {
-            st.reload_from_shm(hwnd);
-            st.paint(hwnd);
-        });
-        return LRESULT(0);
-    }
-
-    match msg {
-        WM_SIZE => {
-            if wparam.0 == SIZE_MINIMIZED as usize {
-                with_host_reentrant_safe(hwnd, |st| st.trim_vram());
-            } else {
-                with_host_reentrant_safe(hwnd, |st| st.paint(hwnd));
-            }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_SHOWWINDOW => {
-            if wparam.0 == 0 {
-                with_host_reentrant_safe(hwnd, |st| st.trim_vram());
-            }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_PAINT => {
-            with_host_reentrant_safe(hwnd, |st| st.paint(hwnd));
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_DPICHANGED => {
-            if lparam.0 != 0 {
-                let suggested = &*(lparam.0 as *const RECT);
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    suggested.left,
-                    suggested.top,
-                    suggested.right - suggested.left,
-                    suggested.bottom - suggested.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-            }
-            with_host_reentrant_safe(hwnd, |st| {
-                if let Some(surf) = &mut st.surface {
-                    surf.invalidate();
-                }
-                st.paint(hwnd);
-            });
-            LRESULT(0)
-        }
-        WM_CLOSE => {
-            let _ = DestroyWindow(hwnd);
-            LRESULT(0)
-        }
-        WM_DESTROY => {
-            HOST.with(|cell| {
-                *cell.borrow_mut() = None;
-            });
-            PostQuitMessage(0);
-            LRESULT(0)
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
-}
-
-fn run_shell_host(kind: ShellSurfaceKind) -> i32 {
-    enable_per_monitor_dpi_v2();
-    let _com = ComGuard::init_sta();
-
-    let store = ShellThemeStore::load();
-    let shm = PrismaShellThemeShm::open_default();
-    let (last_seq, theme, effective_accent) = if let Some(ref bus) = shm {
-        let acc = store.active.effective_accent_rgb();
-        bus.ensure_initialized(&store.active, acc)
-    } else {
-        (0, store.active, store.active.effective_accent_rgb())
-    };
-    let palette = theme.resolve_surface_with_accent(kind, effective_accent);
-
-    let dcomp_ok = probe_direct_composition_available();
-    let base_ex = if dcomp_ok {
-        WS_EX_NOREDIRECTIONBITMAP
-    } else {
-        WS_EX_LAYERED
-    };
-
-    let (class_str, title, subtitle, ex_style, style, dip_w, dip_h) = match kind {
-        ShellSurfaceKind::Bar => (
-            CLASS_BAR_WND,
-            "Prisma Bar".to_string(),
-            format!("{} · DirectComposition", theme.material.display_name()),
-            base_ex | WS_EX_TOOLWINDOW,
-            WS_POPUP,
-            960u16,
-            theme.metrics.sanitized().bar_thickness_dip,
-        ),
-        ShellSurfaceKind::Flyout | ShellSurfaceKind::Files => (
-            CLASS_BAR_WND,
-            "Prisma Shell".to_string(),
-            format!("{} · DirectComposition", theme.material.display_name()),
-            base_ex | WS_EX_TOOLWINDOW,
-            WS_POPUP,
-            420u16,
-            480u16,
-        ),
-    };
-
-    let hinst = match unsafe { GetModuleHandleW(None) } {
-        Ok(h) => h,
-        Err(_) => return 1,
-    };
-    let wclass = HSTRING::from(class_str);
-    let wtitle = HSTRING::from(&title);
-
-    unsafe {
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(shell_wnd_proc),
-            hInstance: hinst.into(),
-            lpszClassName: PCWSTR(wclass.as_ptr()),
-            ..Default::default()
-        };
-        let _ = RegisterClassW(&wc);
-    }
-
-    let hwnd = match unsafe {
-        CreateWindowExW(
-            ex_style,
-            PCWSTR(wclass.as_ptr()),
-            PCWSTR(wtitle.as_ptr()),
-            style,
-            120,
-            120,
-            dip_w as i32,
-            dip_h as i32,
-            None,
-            None,
-            Some(hinst.into()),
-            None,
-        )
-    } {
-        Ok(h) => h,
-        Err(_) => return 1,
-    };
-
-    // Scale initial window dimensions to the actual Per-Monitor V2 DPI of the target display
-    // (Windows does not emit WM_DPICHANGED at initial creation).
-    let init_dpi = window_dpi(hwnd);
-    let scaled_w = ShellMetrics::scale_px(dip_w, init_dpi).max(1);
-    let scaled_h = ShellMetrics::scale_px(dip_h, init_dpi).max(1);
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            0,
-            0,
-            scaled_w,
-            scaled_h,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    }
-
-    let mut rc = RECT::default();
-    unsafe {
-        let _ = GetClientRect(hwnd, &mut rc);
-    }
-    let client_w = (rc.right - rc.left).max(1) as u32;
-    let client_h = (rc.bottom - rc.top).max(1) as u32;
-
-    apply_window_backdrop(hwnd, &palette, theme.metrics.corner_radius_dip, false);
-    let surface = if dcomp_ok {
-        ShellSurface::new(hwnd, client_w, client_h)
-    } else {
-        ShellSurface::new_layered(hwnd, client_w, client_h)
-    };
-    let _ = theme_changed_msg();
-
-    HOST.with(|cell| {
-        *cell.borrow_mut() = Some(HostState {
-            kind,
-            title,
-            subtitle,
-            shm,
-            theme,
-            palette,
-            last_seq,
-            surface: Some(surface),
-        });
-    });
-
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
-    }
-    with_host_reentrant_safe(hwnd, |st| st.paint(hwnd));
-
-    let mut msg = MSG::default();
-    unsafe {
-        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
     0
 }
 
@@ -600,6 +286,11 @@ mod tests {
         assert_eq!(parse_args::<[&str; 0], &str>([]), None);
         assert_eq!(parse_args(["--background"]), None);
         assert_eq!(parse_args(["--bar"]), Some(ShellCli::Bar));
+        assert_eq!(parse_args(["--bar-smoke-test"]), Some(ShellCli::BarSmokeTest));
+        assert_eq!(
+            parse_args(["--bar-qa-capture=C:\\temp\\bar_qa"]),
+            Some(ShellCli::BarQaCapture(PathBuf::from(r"C:\temp\bar_qa")))
+        );
         assert_eq!(parse_args(["--bar-watch=4242"]), Some(ShellCli::BarWatch(4242)));
         assert_eq!(parse_args(["--bar-watch=invalid"]), Some(ShellCli::BarWatch(0)));
         assert_eq!(parse_args(["--shell-smoke-test"]), Some(ShellCli::SmokeTest));
