@@ -41,8 +41,11 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat128bppPRGBAFloat,
     GUID_WICPixelFormat128bppRGBAFloat, GUID_WICPixelFormat128bppRGBFloat,
-    GUID_WICPixelFormat32bppPBGRA, GUID_WICPixelFormat32bppRGBE, GUID_WICPixelFormat48bppRGBHalf,
-    GUID_WICPixelFormat64bppPRGBAHalf, GUID_WICPixelFormat64bppRGBA,
+    GUID_WICPixelFormat16bppGray, GUID_WICPixelFormat16bppGrayHalf,
+    GUID_WICPixelFormat32bppPBGRA, GUID_WICPixelFormat32bppRGBA1010102,
+    GUID_WICPixelFormat32bppRGBA1010102XR, GUID_WICPixelFormat32bppRGBE,
+    GUID_WICPixelFormat48bppBGR, GUID_WICPixelFormat48bppRGB, GUID_WICPixelFormat48bppRGBHalf,
+    GUID_WICPixelFormat64bppBGRA, GUID_WICPixelFormat64bppPRGBAHalf, GUID_WICPixelFormat64bppRGBA,
     GUID_WICPixelFormat64bppRGBAHalf, GUID_WICPixelFormat64bppRGBHalf, IWICBitmapSource,
     IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeHighQualityCubic,
     WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
@@ -574,6 +577,126 @@ fn worker_loop(
 
 // ---------- Synchronous Multi-Format Decoders (WIC SDR + HDR10, SVG, Video) ----------
 
+/// Rich image preview result preserving original dimensions & bit depth for QuickView.
+#[derive(Clone, Debug)]
+pub(crate) struct ImagePreviewInfo {
+    pub thumb: DecodedThumb,
+    pub src_width: u32,
+    pub src_height: u32,
+    pub bit_depth: u16,
+}
+
+/// Decodes an image for QuickView up to `max_px` (e.g. 1600 px), returning original dimensions,
+/// per-channel bit depth, HDR10 tonemapped flag, and premultiplied 32bpp PBGRA pixels.
+pub(crate) fn decode_image_preview_sync(
+    path: &Path,
+    ext_lower: &str,
+    max_px: u32,
+) -> Option<ImagePreviewInfo> {
+    if crate::sys::mft::path_is_cloud_placeholder(path) {
+        return None;
+    }
+    if ext_lower == "svg" {
+        let thumb = decode_svg_thumbnail(path, max_px)?;
+        let (sw, sh) = (thumb.width, thumb.height);
+        return Some(ImagePreviewInfo {
+            thumb,
+            src_width: sw,
+            src_height: sh,
+            bit_depth: 8,
+        });
+    }
+    if ext_lower == "hdr" {
+        if let Some((thumb, sw, sh)) = decode_radiance_hdr_with_dims(path, max_px) {
+            return Some(ImagePreviewInfo {
+                thumb,
+                src_width: sw,
+                src_height: sh,
+                bit_depth: 32,
+            });
+        }
+    }
+    decode_wic_preview_with_meta(path, ext_lower, max_px)
+}
+
+/// Crate-internal wrapper for `IShellItemImageFactory` thumbnail extraction (video posters & PDF pages).
+pub(crate) fn decode_shell_item_thumb(path: &Path, max_px: u32) -> Option<DecodedThumb> {
+    decode_video_thumbnail_capped(path, max_px, 1024)
+}
+
+fn bit_depth_for_wic_format(fmt: &windows::core::GUID, ext_lower: &str) -> u16 {
+    if *fmt == GUID_WICPixelFormat128bppRGBAFloat
+        || *fmt == GUID_WICPixelFormat128bppPRGBAFloat
+        || *fmt == GUID_WICPixelFormat128bppRGBFloat
+        || ext_lower == "hdr"
+    {
+        32
+    } else if *fmt == GUID_WICPixelFormat64bppRGBAHalf
+        || *fmt == GUID_WICPixelFormat64bppPRGBAHalf
+        || *fmt == GUID_WICPixelFormat48bppRGBHalf
+        || *fmt == GUID_WICPixelFormat64bppRGBA
+        || *fmt == GUID_WICPixelFormat64bppBGRA
+        || *fmt == GUID_WICPixelFormat48bppRGB
+        || *fmt == GUID_WICPixelFormat48bppBGR
+        || *fmt == GUID_WICPixelFormat16bppGray
+        || *fmt == GUID_WICPixelFormat16bppGrayHalf
+    {
+        16
+    } else if *fmt == GUID_WICPixelFormat32bppRGBA1010102
+        || *fmt == GUID_WICPixelFormat32bppRGBA1010102XR
+    {
+        10
+    } else {
+        8
+    }
+}
+
+fn decode_wic_preview_with_meta(
+    path: &Path,
+    ext_lower: &str,
+    max_px: u32,
+) -> Option<ImagePreviewInfo> {
+    if ext_lower == "hdr" {
+        if let Some(thumb) = decode_radiance_hdr_fallback(path, max_px) {
+            let (w, h) = (thumb.width, thumb.height);
+            return Some(ImagePreviewInfo {
+                thumb,
+                src_width: w,
+                src_height: h,
+                bit_depth: 32,
+            });
+        }
+    }
+    unsafe {
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let wpath = HSTRING::from(path.as_os_str());
+        let decoder = wic
+            .CreateDecoderFromFilename(
+                PCWSTR(wpath.as_ptr()),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand,
+            )
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let (mut src_w, mut src_h) = (0u32, 0u32);
+        frame.GetSize(&mut src_w, &mut src_h).ok()?;
+        if src_w == 0 || src_h == 0 {
+            return None;
+        }
+        let native_fmt = frame.GetPixelFormat().ok()?;
+        let bit_depth = bit_depth_for_wic_format(&native_fmt, ext_lower);
+        let thumb = decode_wic_frame_sdr_or_hdr(&wic, &frame, src_w, src_h, &native_fmt, ext_lower, max_px)?;
+        Some(ImagePreviewInfo {
+            thumb,
+            src_width: src_w,
+            src_height: src_h,
+            bit_depth,
+        })
+    }
+}
+
 /// Decodes a thumbnail synchronously (enforcing Zero-Hydration Guard before any I/O).
 pub fn decode_thumbnail_sync(path: &Path, ext_lower: &str, max_px: u32) -> Option<DecodedThumb> {
     if crate::sys::mft::path_is_cloud_placeholder(path) {
@@ -674,15 +797,29 @@ fn decode_wic_sdr_or_hdr(path: &Path, ext_lower: &str, max_px: u32) -> Option<De
         if src_w == 0 || src_h == 0 {
             return None;
         }
-        let (dst_w, dst_h) = fit_thumb_size(src_w, src_h, max_px);
         let native_fmt = frame.GetPixelFormat().ok()?;
-        let is_hdr = is_hdr_wic_format(&native_fmt, ext_lower);
+        decode_wic_frame_sdr_or_hdr(&wic, &frame, src_w, src_h, &native_fmt, ext_lower, max_px)
+    }
+}
+
+unsafe fn decode_wic_frame_sdr_or_hdr(
+    wic: &IWICImagingFactory,
+    frame: &windows::Win32::Graphics::Imaging::IWICBitmapFrameDecode,
+    src_w: u32,
+    src_h: u32,
+    native_fmt: &windows::core::GUID,
+    ext_lower: &str,
+    max_px: u32,
+) -> Option<DecodedThumb> {
+    {
+        let (dst_w, dst_h) = fit_thumb_size(src_w, src_h, max_px);
+        let is_hdr = is_hdr_wic_format(native_fmt, ext_lower);
 
         if is_hdr {
             // Convert to 128bppRGBAFloat (linear scRGB) and scale in linear light with HighQualityCubic.
             let conv = wic.CreateFormatConverter().ok()?;
             conv.Initialize(
-                &frame,
+                frame,
                 &GUID_WICPixelFormat128bppRGBAFloat,
                 WICBitmapDitherTypeNone,
                 None,
@@ -743,7 +880,7 @@ fn decode_wic_sdr_or_hdr(path: &Path, ext_lower: &str, max_px: u32) -> Option<De
                 let scaler = wic.CreateBitmapScaler().ok()?;
                 if scaler
                     .Initialize(
-                        &frame,
+                        frame,
                         dst_w,
                         dst_h,
                         WICBitmapInterpolationModeHighQualityCubic,
@@ -863,6 +1000,10 @@ fn downsample_pbgra_box(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u
 
 /// Lightweight Radiance `.hdr` (RGBE, uncompressed or RLE) decoder feeding `tonemap_linear_rgba_f32_to_pbgra`.
 fn decode_radiance_hdr_fallback(path: &Path, max_px: u32) -> Option<DecodedThumb> {
+    decode_radiance_hdr_with_dims(path, max_px).map(|(t, _, _)| t)
+}
+
+fn decode_radiance_hdr_with_dims(path: &Path, max_px: u32) -> Option<(DecodedThumb, u32, u32)> {
     let data = std::fs::read(path).ok()?;
     if data.len() < 16 || (!data.starts_with(b"#?RADIANCE") && !data.starts_with(b"#?RGBE")) {
         return None;
@@ -957,12 +1098,16 @@ fn decode_radiance_hdr_fallback(path: &Path, max_px: u32) -> Option<DecodedThumb
         }
     }
     let pbgra = tonemap_linear_rgba_f32_to_pbgra(&linear, dw, dh);
-    Some(DecodedThumb {
-        width: dw,
-        height: dh,
-        pbgra,
-        is_hdr: true,
-    })
+    Some((
+        DecodedThumb {
+            width: dw,
+            height: dh,
+            pbgra,
+            is_hdr: true,
+        },
+        w as u32,
+        h as u32,
+    ))
 }
 
 // ---------- SVG Vector Thumbnail Renderer (Direct2D ID2D1DeviceContext5 + Pure-Rust Fallback) ----------
@@ -1412,11 +1557,15 @@ fn parse_svg_color(s: &str) -> Option<[u8; 4]> {
 // ---------- Video Keyframe Thumbnail Extraction (`IShellItemImageFactory`) ----------
 
 fn decode_video_thumbnail(path: &Path, max_px: u32) -> Option<DecodedThumb> {
+    decode_video_thumbnail_capped(path, max_px, 256)
+}
+
+fn decode_video_thumbnail_capped(path: &Path, max_px: u32, cap_px: u32) -> Option<DecodedThumb> {
     // Double-check Zero-Hydration Guard before invoking Shell thumbnail extractor!
     if crate::sys::mft::path_is_cloud_placeholder(path) {
         return None;
     }
-    let px = max_px.clamp(32, 256) as i32;
+    let px = max_px.clamp(32, cap_px.max(32)) as i32;
     unsafe {
         let wpath = HSTRING::from(path.as_os_str());
         let factory: IShellItemImageFactory =

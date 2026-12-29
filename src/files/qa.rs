@@ -41,7 +41,11 @@ use crate::files::sidebar::{
 use crate::files::state::{FilesState, GroupBy, PaneMode, PinnedLocation, ViewMode};
 use crate::files::tabs_panes::FilesWorkspace;
 use crate::files::thumbs::{decode_thumbnail_sync, ThumbnailEngine};
-use crate::files::{compute_layout_for_frame, draw_files_frame, HoverTarget};
+use crate::files::{
+    archive, compute_layout_for_frame, context_menu, draw_files_frame,
+    draw_files_phase3b_overlays, draw_files_phase3c_overlays, properties, quickview, shell_hooks,
+    undo_rename, HoverTarget,
+};
 use crate::shell::comp::{
     enable_per_monitor_dpi_v2, probe_direct_composition_available, ShellFrameCtx, ShellSurface,
 };
@@ -77,6 +81,9 @@ struct QaFixture {
     sdr_png: PathBuf,
     hdr_jxr: PathBuf,
     svg_file: PathBuf,
+    code_rs: PathBuf,
+    wav_file: PathBuf,
+    zip_file: PathBuf,
 }
 
 impl Drop for QaFixture {
@@ -126,9 +133,27 @@ fn create_qa_fixture() -> Result<QaFixture, String> {
     let _ = fs::copy(&svg_file, root.join("logo_vector.svg"));
     fs::write(root.join("roadmap.md"), "# Prisma Shell Roadmap\nPhase 2B complete.\n")
         .map_err(|e| e.to_string())?;
-    fs::write(root.join("engine_core.rs"), "// High-craft Rust core\n")
-        .map_err(|e| e.to_string())?;
-    fs::write(root.join("backup_2026.zip"), vec![0u8; 24_576]).map_err(|e| e.to_string())?;
+    let code_rs = root.join("engine_core.rs");
+    fs::write(
+        &code_rs,
+        "//! Prisma Shell Direct2D Engine\n\
+         use std::time::Instant;\n\n\
+         pub struct FrameBudget {\n\
+             pub target_ms: f32,\n\
+             pub hdr10_enabled: bool,\n\
+         }\n\n\
+         pub fn render_context_menu(items: usize) -> u64 {\n\
+             let t0 = Instant::now();\n\
+             // < 4 ms pure-Direct2D magnetic cascading layout\n\
+             let _count = items.min(32);\n\
+             t0.elapsed().as_micros() as u64\n\
+         }\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let wav_file = media_dir.join("chime_48k.wav");
+    write_synthetic_wav(&wav_file)?;
+    let zip_file = root.join("backup_2026.zip");
+    archive::create_zip_multicore(&[code_rs.clone(), root.join("roadmap.md")], &zip_file)?;
 
     // Extra media files for rich Icons / Tiles grid with GroupBy headers.
     write_synthetic_sdr_png(&media_dir.join("alpine_lake.png"), 192, 128)?;
@@ -144,7 +169,37 @@ fn create_qa_fixture() -> Result<QaFixture, String> {
         sdr_png,
         hdr_jxr,
         svg_file,
+        code_rs,
+        wav_file,
+        zip_file,
     })
+}
+
+fn write_synthetic_wav(path: &Path) -> Result<(), String> {
+    let sample_rate = 48_000u32;
+    let num_samples = 4800usize; // 0.1 s stereo 16-bit PCM
+    let data_bytes = (num_samples * 4) as u32;
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&2u16.to_le_bytes()); // Stereo
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+    out.extend_from_slice(&4u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..num_samples {
+        let t = i as f32 / sample_rate as f32;
+        let amp = ((t * 440.0 * std::f32::consts::TAU).sin() * 14000.0) as i16;
+        out.extend_from_slice(&amp.to_le_bytes());
+        out.extend_from_slice(&amp.to_le_bytes());
+    }
+    fs::write(path, out).map_err(|e| format!("write_synthetic_wav: {e}"))
 }
 
 fn write_synthetic_sdr_png(path: &Path, w: u32, h: u32) -> Result<(), String> {
@@ -759,6 +814,231 @@ pub fn run_files_qa_capture(out_dir: &Path) -> i32 {
         }
     }
 
+    // ---- Shot 4: 04_quickview_hdr_code.png (ObsidianMatte: QuickView syntax-highlighted Rust preview + metadata header) ----
+    {
+        let mut st = FilesState::default();
+        st.view_mode = ViewMode::Details;
+        st.pane_mode = PaneMode::Single;
+        let mut ws = FilesWorkspace::new(
+            st,
+            Some(fixture.root.clone()),
+            false,
+            Some(&drivefs),
+            &mut size_engine,
+        );
+        inject_demo_mft_and_cfapi(&mut ws.panes[0].active_mut().entries);
+        ws.panes[0].active_mut().volume_indexed_0ms = true;
+        ws.panes[0].active_mut().rebuild_rows(GroupBy::None);
+        let mut qv = quickview::QuickViewEngine::new(HWND::default(), 0);
+        if let Some(entry) = ws
+            .active_tab()
+            .entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case("engine_core.rs"))
+            .cloned()
+        {
+            qv.open_for_entry(&entry, quickview::QuickViewMode::FullModal);
+            for _ in 0..40 {
+                if qv.drain_ready() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        let gamepad = shell_hooks::GamepadNavigator::new();
+        let theme = ShellTheme::from_preset(ShellMaterial::ObsidianMatte);
+        let pal = theme.resolve_surface_with_accent(ShellSurfaceKind::Files, theme.accent_rgb);
+        let layout = compute_layout_for_frame(w_dip, h_dip, 4, &ws, &snap, 0.0, false);
+
+        if let Err(e) = render_offscreen_png(
+            &out_dir.join("04_quickview_hdr_code.png"),
+            QA_WIDTH_PX,
+            QA_HEIGHT_PX,
+            QA_DPI,
+            [14, 18, 28],
+            &mut thumbs,
+            |canvas, ctx, thumbs| {
+                draw_files_frame(
+                    canvas,
+                    ctx,
+                    &layout,
+                    &mut ws,
+                    &snap,
+                    thumbs,
+                    None,
+                    None,
+                    false,
+                    &pal,
+                    theme.metrics.corner_radius_dip as f32,
+                    HoverTarget::None,
+                    false,
+                );
+                draw_files_phase3b_overlays(
+                    canvas,
+                    ctx,
+                    &layout,
+                    &ws,
+                    &mut qv,
+                    None,
+                    None,
+                    &gamepad,
+                    HoverTarget::None,
+                    &pal,
+                );
+            },
+        ) {
+            eprintln!("qa-capture shot 4 failed: {e}");
+            return 6;
+        }
+    }
+
+    // ---- Shot 5: 05_context_menu_prisma.png (LiquidGlass: cascading right-click Prisma > context menu with zero clipping) ----
+    {
+        let mut st = FilesState::default();
+        st.view_mode = ViewMode::Details;
+        st.pane_mode = PaneMode::Single;
+        let mut ws = FilesWorkspace::new(
+            st,
+            Some(fixture.root.clone()),
+            false,
+            Some(&drivefs),
+            &mut size_engine,
+        );
+        inject_demo_mft_and_cfapi(&mut ws.panes[0].active_mut().entries);
+        ws.panes[0].active_mut().volume_indexed_0ms = true;
+        ws.panes[0].active_mut().rebuild_rows(GroupBy::None);
+        let ctx_info = context_menu::ContextMenuContext {
+            target_dir: fixture.root.clone(),
+            selected_paths: vec![fixture.root.join("prisma.exe")],
+            selected_is_dir: vec![false],
+            is_real_fs: true,
+            clipboard_has_files: true,
+            clipboard_has_image: false,
+            undo_label: Some("Undo rename"),
+            redo_label: None,
+        };
+        let mut menu = context_menu::Direct2DContextMenu::build_selection(
+            ctx_info,
+            Some(&[context_menu::OpenWithApp {
+                label: "Visual Studio Code".into(),
+                prog_id_or_exe: "Code.exe".into(),
+            }]),
+            &[],
+            1,
+            260.0,
+            78.0,
+            w_dip,
+            h_dip,
+        );
+        menu.open_submenu_by_id(0, "prisma", w_dip, h_dip);
+
+        let theme = ShellTheme::from_preset(ShellMaterial::LiquidGlass);
+        let pal = theme.resolve_surface_with_accent(ShellSurfaceKind::Files, theme.accent_rgb);
+        let layout = compute_layout_for_frame(w_dip, h_dip, 5, &ws, &snap, 0.0, false);
+
+        if let Err(e) = render_offscreen_png(
+            &out_dir.join("05_context_menu_prisma.png"),
+            QA_WIDTH_PX,
+            QA_HEIGHT_PX,
+            QA_DPI,
+            [24, 34, 54],
+            &mut thumbs,
+            |canvas, ctx, thumbs| {
+                draw_files_frame(
+                    canvas,
+                    ctx,
+                    &layout,
+                    &mut ws,
+                    &snap,
+                    thumbs,
+                    None,
+                    None,
+                    false,
+                    &pal,
+                    theme.metrics.corner_radius_dip as f32,
+                    HoverTarget::None,
+                    false,
+                );
+                draw_files_phase3c_overlays(
+                    canvas,
+                    ctx,
+                    None,
+                    None,
+                    Some(&menu),
+                    HoverTarget::None,
+                    &pal,
+                );
+            },
+        ) {
+            eprintln!("qa-capture shot 5 failed: {e}");
+            return 7;
+        }
+    }
+
+    // ---- Shot 6: 06_properties_treemap_batch_rename.png (EditorialLight: 0 ms MFT Treemap + Multi-Tab Properties preview) ----
+    {
+        let mut st = FilesState::default();
+        st.view_mode = ViewMode::Details;
+        st.pane_mode = PaneMode::Single;
+        let mut ws = FilesWorkspace::new(
+            st,
+            Some(fixture.root.clone()),
+            false,
+            Some(&drivefs),
+            &mut size_engine,
+        );
+        inject_demo_mft_and_cfapi(&mut ws.panes[0].active_mut().entries);
+        ws.panes[0].active_mut().volume_indexed_0ms = true;
+        ws.panes[0].active_mut().rebuild_rows(GroupBy::None);
+
+        let mut tm = properties::TreemapOverlay::open_synthetic_for_qa(PathBuf::from(r"C:\Workspace\Prisma"));
+        let prop = properties::PropertiesOverlay::open_synthetic_for_qa(
+            fixture.root.join("prisma.exe"),
+        );
+
+        let theme = ShellTheme::from_preset(ShellMaterial::EditorialLight);
+        let pal = theme.resolve_surface_with_accent(ShellSurfaceKind::Files, theme.accent_rgb);
+        let layout = compute_layout_for_frame(w_dip, h_dip, 6, &ws, &snap, 0.0, false);
+
+        if let Err(e) = render_offscreen_png(
+            &out_dir.join("06_properties_treemap_batch_rename.png"),
+            QA_WIDTH_PX,
+            QA_HEIGHT_PX,
+            QA_DPI,
+            [226, 232, 240],
+            &mut thumbs,
+            |canvas, ctx, thumbs| {
+                draw_files_frame(
+                    canvas,
+                    ctx,
+                    &layout,
+                    &mut ws,
+                    &snap,
+                    thumbs,
+                    None,
+                    None,
+                    false,
+                    &pal,
+                    theme.metrics.corner_radius_dip as f32,
+                    HoverTarget::None,
+                    false,
+                );
+                // Subtle backdrop veil + crisp side-by-side layout: 0 ms MFT Treemap (left) + Multi-Tab Properties (right).
+                canvas.fill(
+                    crate::ui::gfx::rect(0.0, 0.0, ctx.width_dip, ctx.height_dip),
+                    crate::ui::gfx::Color { r: 0.0, g: 0.0, b: 0.0, a: 0.22 },
+                );
+                let tm_rect = crate::ui::gfx::rect(18.0, 34.0, 452.0, ctx.height_dip - 68.0);
+                let prop_rect = crate::ui::gfx::rect(484.0, 34.0, ctx.width_dip - 502.0, ctx.height_dip - 68.0);
+                tm.draw_in_panel(canvas, tm_rect, &pal, properties::TreemapHit::None);
+                prop.draw_in_panel(canvas, prop_rect, &pal, properties::PropertiesHit::None);
+            },
+        ) {
+            eprintln!("qa-capture shot 6 failed: {e}");
+            return 8;
+        }
+    }
+
     0
 }
 
@@ -803,6 +1083,103 @@ pub fn run_files_smoke_test() -> i32 {
     if svg.as_ref().is_none_or(|d| d.width == 0 || d.height == 0) {
         eprintln!("files-smoke: SVG decode failed");
         return 5;
+    }
+
+    // 1b. Exercise Phase 3A/3B/3C engines: archives (.zip & .tar.gz), UndoJournal + Batch Rename regex,
+    // QuickView (HDR10 .jxr, Rust code, Markdown, WAV waveform, archive), <4ms ContextMenu, Properties 5 tabs, Treemap.
+    {
+        let zip_list = match archive::list_archive_entries(&fixture.zip_file) {
+            Ok(v) if !v.is_empty() => v,
+            other => {
+                eprintln!("files-smoke: zip list failed: {other:?}");
+                return 9;
+            }
+        };
+        let tgz_path = fixture.root.join("smoke_pack.tar.gz");
+        if let Err(e) = archive::create_tar_archive(&[fixture.code_rs.clone()], &tgz_path, true) {
+            eprintln!("files-smoke: tar.gz create failed: {e}");
+            return 10;
+        }
+        let tgz_list = archive::list_archive_entries(&tgz_path).unwrap_or_default();
+        if tgz_list.is_empty() || zip_list.is_empty() {
+            eprintln!("files-smoke: archive listing empty");
+            return 11;
+        }
+        let arch_uri = archive::format_archive_uri(&fixture.zip_file, "");
+        if !archive::is_archive_uri(&arch_uri) {
+            return 12;
+        }
+
+        // Batch Rename regex + UndoJournal round-trip on temp files.
+        let r1 = fixture.root.join("shot_01.txt");
+        let r2 = fixture.root.join("shot_02.txt");
+        let _ = fs::write(&r1, b"a");
+        let _ = fs::write(&r2, b"b");
+        let mut modal = undo_rename::BatchRenameModal::open(vec![(r1.clone(), false), (r2.clone(), false)]);
+        modal.use_regex = true;
+        modal.search.set_text_caret_end(r"shot_(\d+)");
+        modal.replace.set_text_caret_end("frame_$1");
+        modal.recompute_preview();
+        let mut journal = undo_rename::UndoJournal::default();
+        match modal.apply() {
+            Ok(entry) => {
+                journal.push(entry);
+                if journal.next_undo_label().is_none() {
+                    return 13;
+                }
+            }
+            Err(e) => {
+                eprintln!("files-smoke: batch rename failed: {e}");
+                return 14;
+            }
+        }
+
+        // QuickView across HDR10 .jxr, code, Markdown, WAV waveform, and archive.
+        let mut qv = quickview::QuickViewEngine::new(HWND::default(), 0);
+        for sample in [
+            &fixture.hdr_jxr,
+            &fixture.code_rs,
+            &fixture.root.join("roadmap.md"),
+            &fixture.wav_file,
+            &fixture.zip_file,
+        ] {
+            let ext = sample
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            let entry = crate::files::fs_list::FsEntry {
+                name: sample.file_name().unwrap().to_string_lossy().into_owned(),
+                full_path: sample.clone(),
+                is_dir: false,
+                is_drive: false,
+                is_hidden: false,
+                is_system: false,
+                is_reparse_surrogate: false,
+                attrs: 0,
+                reparse_tag: 0,
+                size: fs::metadata(sample).map(|m| m.len()).unwrap_or(0),
+                drive_total_bytes: 0,
+                folder_file_count: None,
+                folder_size_known: false,
+                mtime_unix: 0,
+                ext_lower: ext,
+                type_label: String::new(),
+                cloud_badge: crate::files::fs_list::CloudBadge::None,
+            };
+            qv.open_for_entry(&entry, quickview::QuickViewMode::FullModal);
+            let mut ready = false;
+            for _ in 0..50 {
+                if qv.drain_ready() {
+                    ready = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+            if !ready {
+                eprintln!("files-smoke: QuickView timeout for {}", sample.display());
+                return 15;
+            }
+        }
     }
 
     // 2. Hidden ShellSurface render across all 4 ViewModes, 3 PaneModes, This PC, and Recycle Bin.
@@ -896,6 +1273,50 @@ pub fn run_files_smoke_test() -> i32 {
         hash_id += 1;
     }
 
+    // Exercise Phase 3C overlays: <4ms ContextMenu (bg + sel), Properties (all 5 tabs), and Treemap squarified paint.
+    let bg_ctx = context_menu::ContextMenuContext {
+        target_dir: fixture.root.clone(),
+        selected_paths: Vec::new(),
+        selected_is_dir: Vec::new(),
+        is_real_fs: true,
+        clipboard_has_files: true,
+        clipboard_has_image: true,
+        undo_label: Some("Undo rename"),
+        redo_label: None,
+    };
+    let mut bg_menu = context_menu::Direct2DContextMenu::build_background(
+        bg_ctx,
+        &ws.state,
+        &[],
+        &context_menu::DetectedTools::default(),
+        120.0,
+        90.0,
+        960.0,
+        600.0,
+    );
+    if bg_menu.build_elapsed_us >= 4000 {
+        eprintln!("files-smoke: context menu build exceeded 4ms: {}us", bg_menu.build_elapsed_us);
+        return 16;
+    }
+    bg_menu.open_submenu_by_id(0, "quick_toggles", 960.0, 600.0);
+
+    let mut prop_ov = properties::PropertiesOverlay::open_synthetic_for_qa(fixture.code_rs.clone());
+    let mut tm_ov = properties::TreemapOverlay::open_synthetic_for_qa(fixture.root.clone());
+    let lay_ov = compute_layout_for_frame(960.0, 600.0, hash_id, &ws, &snap, 0.0, false);
+
+    // Paint context menu + treemap + all 5 Properties tabs cleanly.
+    for tab_kind in properties::PropertiesTab::ALL {
+        prop_ov.active_tab = tab_kind;
+        let painted = surf.paint_if_dirty(hash_id, |c, ctx| {
+            draw_files_frame(c, ctx, &lay_ov, &mut ws, &snap, &mut thumbs, None, None, false, &pal, 10.0, HoverTarget::None, false);
+            draw_files_phase3c_overlays(c, ctx, Some(&mut tm_ov), Some(&prop_ov), Some(&bg_menu), HoverTarget::None, &pal);
+        });
+        if painted {
+            ok_frames += 1;
+        }
+        hash_id += 1;
+    }
+
     // Exercise trim_gpu + thumbnail GPU bitmap eviction.
     thumbs.clear_gpu_bitmaps();
     surf.trim_gpu();
@@ -904,5 +1325,5 @@ pub fn run_files_smoke_test() -> i32 {
         let _ = DestroyWindow(hwnd);
     }
 
-    if ok_frames == 6 { 0 } else { 8 }
+    if ok_frames == 11 { 0 } else { 8 }
 }

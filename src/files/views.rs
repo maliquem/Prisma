@@ -3,12 +3,16 @@
 //! Navigation, Rich `virtual://this-pc` (SMART + Capacity + Bus + BitLocker) & `virtual://recycle-bin`
 //! Views, and Modular 8-Section Direct2D Sidebar Renderer.
 
+use std::collections::HashSet;
+
 use crate::files::fs_list::{
     format_size, format_unix_time, visible_row_range, CloudBadge, DisplayRow, FsEntry,
 };
 use crate::files::path_nav::{
-    draw_d2d_line_editor, D2dLineEditor, VIRTUAL_RECYCLE_BIN, VIRTUAL_THIS_PC,
+    draw_d2d_line_editor, normalize_display_path, D2dLineEditor, VIRTUAL_RECYCLE_BIN,
+    VIRTUAL_THIS_PC,
 };
+use crate::files::undo_rename::InlineRenameState;
 use crate::files::sidebar::{
     CloudProvider, DriveInfo, SidebarNode, SidebarNodeKind, SmbStatus,
 };
@@ -1049,8 +1053,51 @@ pub fn draw_details_header(
     canvas.pop_clip();
 }
 
+#[inline]
+pub fn is_cut_entry(entry: &FsEntry, cut_paths: &HashSet<String>) -> bool {
+    if cut_paths.is_empty() {
+        return false;
+    }
+    let key = normalize_display_path(&entry.full_path.to_string_lossy()).to_ascii_lowercase();
+    cut_paths.contains(&key)
+}
+
+#[inline]
+pub fn dim_if_cut(c: Color, cut: bool) -> Color {
+    if cut { c.alpha(0.55) } else { c }
+}
+
+pub fn draw_inline_rename_overlay(
+    canvas: &Canvas,
+    label_r: Rect,
+    rename: &mut InlineRenameState,
+    pal: &ResolvedShellPalette,
+) {
+    let box_r = rect(
+        label_r.x - 2.0,
+        label_r.y + 2.0,
+        label_r.w.max(120.0),
+        (label_r.h - 4.0).clamp(22.0, 26.0),
+    );
+    rename.last_box_rect = box_r;
+    draw_d2d_line_editor(canvas, box_r, &mut rename.editor, "", 12.0, pal, true);
+    if let Some(err) = rename.validation_error {
+        canvas.round_line(box_r, 6.0, pal.danger, 1.5);
+        let tip = rect(box_r.x, box_r.bottom() + 2.0, box_r.w.max(180.0), 18.0);
+        canvas.round(tip, 4.0, pal.danger.alpha(0.92));
+        canvas.text_raw(
+            tip.inset_xy(6.0, 0.0),
+            err,
+            10.5,
+            Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+            Align::Left,
+            Weight::Semibold,
+        );
+    }
+}
+
 /// Renders **Details** view (`O(visible_rows)`) with matte icons/mini-thumbnails, `cfapi` badges,
-/// tabular numbers, and subtle proportional fill bars for MFT folder sizes.
+/// tabular numbers, cut-item `0.55` alpha dimming, inline `F2` rename, and subtle proportional fill bars for MFT folder sizes.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_view_details(
     canvas: &Canvas,
@@ -1058,7 +1105,11 @@ pub fn draw_view_details(
     col_rects: &[Rect; 4],
     col_visible: &[bool; 4],
     tab: &FileTab,
+    pane_idx: usize,
     hovered_row: Option<usize>,
+    cut_paths: &HashSet<String>,
+    mut inline_rename: Option<&mut InlineRenameState>,
+    show_extensions: bool,
     thumbs: &mut ThumbnailEngine,
     pal: &ResolvedShellPalette,
 ) {
@@ -1100,6 +1151,7 @@ pub fn draw_view_details(
                 let selected = tab.selected.contains(e_idx);
                 let focused = tab.focused_entry == Some(*e_idx);
                 let hovered = hovered_row == Some(row_idx);
+                let is_cut = is_cut_entry(entry, cut_paths);
 
                 if selected {
                     canvas.round(row_r, 5.0, pal.accent_pill_bg);
@@ -1124,12 +1176,15 @@ pub fn draw_view_details(
                     ) {
                         let dst = fit_rect_centered(icon_box, tw as f32, th as f32);
                         canvas.draw_bitmap(&bmp, dst);
+                        if is_cut {
+                            canvas.fill(dst, pal.bg.alpha(0.45));
+                        }
                         drew_thumb = true;
                     }
                 }
                 if !drew_thumb {
                     let (ic, col) = entry_matte_icon(entry, pal);
-                    draw_matte_icon(canvas, ic, icon_box.x + 1.0, icon_box.y + 1.0, 16.0, col);
+                    draw_matte_icon(canvas, ic, icon_box.x + 1.0, icon_box.y + 1.0, 16.0, dim_if_cut(col, is_cut));
                 }
 
                 let badge_w = if entry.cloud_badge == CloudBadge::None {
@@ -1143,14 +1198,23 @@ pub fn draw_view_details(
                     (col_rects[0].w - 36.0 - badge_w).max(20.0),
                     LIST_ROW_H,
                 );
-                canvas.text_raw(
-                    name_r,
-                    &entry.name,
-                    12.5,
-                    if entry.is_hidden { pal.muted } else { pal.text },
-                    Align::Left,
-                    Weight::Regular,
-                );
+                let is_renaming = inline_rename
+                    .as_deref()
+                    .is_some_and(|rn| rn.pane_idx == pane_idx && rn.entry_idx == *e_idx);
+                if is_renaming {
+                    if let Some(rn) = inline_rename.as_deref_mut() {
+                        draw_inline_rename_overlay(canvas, name_r, rn, pal);
+                    }
+                } else {
+                    canvas.text_raw(
+                        name_r,
+                        entry.display_name(show_extensions),
+                        12.5,
+                        dim_if_cut(if entry.is_hidden { pal.muted } else { pal.text }, is_cut),
+                        Align::Left,
+                        Weight::Regular,
+                    );
+                }
 
                 if entry.cloud_badge != CloudBadge::None {
                     let br = rect(col_rects[0].right() - 44.0, y + 6.0, 38.0, 16.0);
@@ -1235,7 +1299,11 @@ pub fn draw_view_list(
     list_rect: Rect,
     metrics: &ViewMetrics,
     tab: &FileTab,
+    pane_idx: usize,
     hovered_row: Option<usize>,
+    cut_paths: &HashSet<String>,
+    mut inline_rename: Option<&mut InlineRenameState>,
+    show_extensions: bool,
     pal: &ResolvedShellPalette,
 ) {
     canvas.push_clip(list_rect);
@@ -1296,16 +1364,27 @@ pub fn draw_view_list(
                 }
 
                 let (ic, col_c) = entry_matte_icon(entry, pal);
-                draw_matte_icon(canvas, ic, cell.x + 5.0, cell.y + 4.0, 14.0, col_c);
+                let is_cut = is_cut_entry(entry, cut_paths);
+                draw_matte_icon(canvas, ic, cell.x + 5.0, cell.y + 4.0, 14.0, dim_if_cut(col_c, is_cut));
                 let badge_w = if entry.cloud_badge == CloudBadge::None { 0.0 } else { 36.0 };
-                canvas.text_raw(
-                    rect(cell.x + 24.0, cell.y, (cell.w - 28.0 - badge_w).max(16.0), cell.h),
-                    &entry.name,
-                    12.0,
-                    if entry.is_hidden { pal.muted } else { pal.text },
-                    Align::Left,
-                    Weight::Regular,
-                );
+                let lbl_r = rect(cell.x + 24.0, cell.y, (cell.w - 28.0 - badge_w).max(16.0), cell.h);
+                if inline_rename
+                    .as_deref()
+                    .is_some_and(|rn| rn.pane_idx == pane_idx && rn.entry_idx == *e_idx)
+                {
+                    if let Some(rn) = inline_rename.as_deref_mut() {
+                        draw_inline_rename_overlay(canvas, lbl_r, rn, pal);
+                    }
+                } else {
+                    canvas.text_raw(
+                        lbl_r,
+                        entry.display_name(show_extensions),
+                        12.0,
+                        dim_if_cut(if entry.is_hidden { pal.muted } else { pal.text }, is_cut),
+                        Align::Left,
+                        Weight::Regular,
+                    );
+                }
                 if entry.cloud_badge != CloudBadge::None {
                     draw_cloud_badge_pill(
                         canvas,
@@ -1330,7 +1409,11 @@ pub fn draw_view_icons(
     metrics: &ViewMetrics,
     icon_size_dip: u16,
     tab: &FileTab,
+    pane_idx: usize,
     hovered_row: Option<usize>,
+    cut_paths: &HashSet<String>,
+    mut inline_rename: Option<&mut InlineRenameState>,
+    show_extensions: bool,
     thumbs: &mut ThumbnailEngine,
     pal: &ResolvedShellPalette,
 ) {
@@ -1398,23 +1481,36 @@ pub fn draw_view_icons(
                 thumb_px,
                 thumb_px,
             );
+            let is_cut = is_cut_entry(entry, cut_paths);
             draw_entry_thumbnail_or_icon(canvas, frame_r, entry, req_px, thumbs, pal);
+            if is_cut {
+                canvas.fill(frame_r, pal.bg.alpha(0.45));
+            }
 
-            // Clean 2-line centered filename below thumbnail.
+            // Clean 2-line centered filename below thumbnail (or inline F2 rename box).
             let label_r = rect(
                 cell.x + 4.0,
                 frame_r.bottom() + 4.0,
                 (cell.w - 8.0).max(20.0),
                 (cell.bottom() - frame_r.bottom() - 6.0).max(16.0),
             );
-            canvas.text_raw(
-                label_r,
-                &entry.name,
-                11.5,
-                if entry.is_hidden { pal.muted } else { pal.text },
-                Align::Center,
-                if selected { Weight::Semibold } else { Weight::Regular },
-            );
+            if inline_rename
+                .as_deref()
+                .is_some_and(|rn| rn.pane_idx == pane_idx && rn.entry_idx == *e_idx)
+            {
+                if let Some(rn) = inline_rename.as_deref_mut() {
+                    draw_inline_rename_overlay(canvas, label_r, rn, pal);
+                }
+            } else {
+                canvas.text_raw(
+                    label_r,
+                    entry.display_name(show_extensions),
+                    11.5,
+                    dim_if_cut(if entry.is_hidden { pal.muted } else { pal.text }, is_cut),
+                    Align::Center,
+                    if selected { Weight::Semibold } else { Weight::Regular },
+                );
+            }
         }
     }
     canvas.pop_clip();
@@ -1428,7 +1524,11 @@ pub fn draw_view_tiles(
     list_rect: Rect,
     metrics: &ViewMetrics,
     tab: &FileTab,
+    pane_idx: usize,
     hovered_row: Option<usize>,
+    cut_paths: &HashSet<String>,
+    mut inline_rename: Option<&mut InlineRenameState>,
+    show_extensions: bool,
     thumbs: &mut ThumbnailEngine,
     pal: &ResolvedShellPalette,
 ) {
@@ -1490,18 +1590,32 @@ pub fn draw_view_tiles(
 
             // Left 56x56 DIP thumbnail slot.
             let thumb_r = rect(card.x + 6.0, card.y + (card.h - 52.0) * 0.5, 52.0, 52.0);
+            let is_cut = is_cut_entry(entry, cut_paths);
             draw_entry_thumbnail_or_icon(canvas, thumb_r, entry, 96, thumbs, pal);
+            if is_cut {
+                canvas.fill(thumb_r, pal.bg.alpha(0.45));
+            }
 
             let tx = thumb_r.right() + 10.0;
             let tw = (card.right() - tx - 8.0).max(24.0);
-            canvas.text_raw(
-                rect(tx, card.y + 7.0, tw, 18.0),
-                &entry.name,
-                12.5,
-                if entry.is_hidden { pal.muted } else { pal.text },
-                Align::Left,
-                Weight::Semibold,
-            );
+            let title_r = rect(tx, card.y + 7.0, tw, 22.0);
+            if inline_rename
+                .as_deref()
+                .is_some_and(|rn| rn.pane_idx == pane_idx && rn.entry_idx == *e_idx)
+            {
+                if let Some(rn) = inline_rename.as_deref_mut() {
+                    draw_inline_rename_overlay(canvas, title_r, rn, pal);
+                }
+            } else {
+                canvas.text_raw(
+                    rect(tx, card.y + 7.0, tw, 18.0),
+                    entry.display_name(show_extensions),
+                    12.5,
+                    dim_if_cut(if entry.is_hidden { pal.muted } else { pal.text }, is_cut),
+                    Align::Left,
+                    Weight::Semibold,
+                );
+            }
             let meta_line = if entry.is_dir {
                 match entry.folder_file_count {
                     Some(n) => format!("{} · {} files", entry.type_label, n),

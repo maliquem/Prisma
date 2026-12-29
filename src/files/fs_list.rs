@@ -217,6 +217,21 @@ impl FsEntry {
     pub fn is_cloud_only(&self) -> bool {
         self.cloud_badge.is_cloud_only()
     }
+
+    /// Returns the displayed filename respecting the WinRust `"File name extensions"` toggle.
+    /// Folders and dotfiles (e.g. `.gitignore`) always display their full name.
+    #[inline]
+    pub fn display_name(&self, show_extensions: bool) -> &str {
+        if show_extensions || self.is_dir || self.is_drive {
+            return &self.name;
+        }
+        if let Some(dot) = self.name.rfind('.') {
+            if dot > 0 {
+                return &self.name[..dot];
+            }
+        }
+        &self.name
+    }
 }
 
 /// Flattened virtualized display row (either a collapsible group header or an `FsEntry` index).
@@ -308,6 +323,9 @@ pub fn enumerate_directory(
     }
     if norm == VIRTUAL_RECYCLE_BIN {
         return Ok(enumerate_recycle_bin());
+    }
+    if let Some((arch_path, inner)) = crate::files::archive::parse_archive_uri(&norm) {
+        return crate::files::archive::enumerate_archive_dir(&arch_path, &inner);
     }
     if norm.len() >= 6 && norm[..6].eq_ignore_ascii_case("mtp://") {
         return crate::files::sidebar::enumerate_mtp_uri(&norm);
@@ -779,7 +797,10 @@ unsafe impl Send for DirWatcher {}
 impl DirWatcher {
     pub fn start(path: &str, hwnd: HWND, notify_msg: u32, pane_id: usize, tab_id: u64) -> Option<Self> {
         let norm = normalize_display_path(path);
-        if norm.starts_with("virtual://") {
+        if norm.starts_with("virtual://")
+            || crate::files::archive::is_archive_uri(&norm)
+            || crate::files::path_nav::parse_mtp_uri(&norm).is_some()
+        {
             return None;
         }
         let lp = crate::sys::mft::long_path_str(Path::new(&norm));

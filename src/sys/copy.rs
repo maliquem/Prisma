@@ -5,8 +5,8 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::{Relaxed, Release}};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Sha;
@@ -64,6 +64,8 @@ pub struct State {
     pub paused: AtomicBool,
     pub cancel: AtomicBool,
     pub verify: AtomicBool,
+    /// Optional BLAKE3 streaming verification (runs before move source deletion & before `DONE`).
+    pub verify_blake3: AtomicBool,
     pub policy: AtomicU8,
     pub phase: AtomicU8,
     /// Há um arquivo esperando a escolha de `policy`.
@@ -89,13 +91,55 @@ pub struct State {
     pub current: Mutex<String>,
     /// (arquivo, motivo). O motivo é a chave em português, traduzida ao desenhar.
     pub errors: Mutex<Vec<(String, String)>>,
+    /// Dedicated conflicting destination path (written strictly under `conflict_lock`, immune to multi-worker `current` updates).
+    pub conflict_path: Mutex<String>,
+    /// Monotonic sequence number of the active conflict prompt (guards against double-tap misapplication).
+    conflict_seq: AtomicU64,
+    /// `(resolved_seq, chosen_policy)` protected by `conflict_cv`.
+    conflict_reply: Mutex<(u64, u8)>,
+    conflict_cv: Condvar,
+    /// Exact `(src, actual_dst)` pairs produced by completed copies/moves (honoring `KEEP_BOTH` renames).
+    pub completed_pairs: Mutex<Vec<(PathBuf, PathBuf)>>,
     throttle: Mutex<ThrottleState>,
+    conflict_lock: Mutex<()>,
 }
 
 impl State {
     fn error(&self, path: &Path, why: impl Into<String>) {
         self.errors.lock().unwrap_or_else(|e| e.into_inner()).push((path.display().to_string(), why.into()));
         self.error_rev.fetch_add(1, Release);
+    }
+
+    /// Returns `Some((conflict_seq, destination_path))` when a worker is actively waiting on a conflict prompt.
+    pub fn current_conflict(&self) -> Option<(u64, String)> {
+        if !self.asking.load(Acquire) {
+            return None;
+        }
+        let seq = self.conflict_seq.load(Acquire);
+        let path = self.conflict_path.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if self.asking.load(Acquire) && seq > 0 {
+            Some((seq, path))
+        } else {
+            None
+        }
+    }
+
+    /// Atomically resolves conflict `seq` (ignoring stale/duplicate clicks) and wakes the waiting worker immediately via `Condvar`.
+    pub fn resolve_conflict_seq(&self, seq: u64, policy: u8, apply_to_all: bool) {
+        if apply_to_all {
+            self.policy.store(policy, Release);
+        }
+        let mut g = self.conflict_reply.lock().unwrap_or_else(|e| e.into_inner());
+        if self.conflict_seq.load(Acquire) == seq {
+            *g = (seq, policy);
+        }
+        self.conflict_cv.notify_all();
+    }
+
+    /// Wakes any worker waiting on a conflict prompt (e.g. after setting `cancel` or updating `policy`).
+    pub fn notify_conflict_waiters(&self) {
+        let _g = self.conflict_reply.lock().unwrap_or_else(|e| e.into_inner());
+        self.conflict_cv.notify_all();
     }
 }
 
@@ -1271,6 +1315,7 @@ pub fn run_to(pairs: &[(PathBuf, PathBuf)], mv: bool, st: &State, free: impl Fn(
             st.files.fetch_add(1, Relaxed);
             st.files_done.fetch_add(1, Relaxed);
             st.ok_files.fetch_add(1, Relaxed);
+            st.completed_pairs.lock().unwrap_or_else(|e| e.into_inner()).push((item.clone(), dst));
             continue;
         }
         groups.push((plan.len(), dest));
@@ -1358,6 +1403,7 @@ pub fn run_to(pairs: &[(PathBuf, PathBuf)], mv: bool, st: &State, free: impl Fn(
                         Done::Moved(dst) => {
                             st.ok_files.fetch_add(1, Relaxed);
                             st.ok_bytes.fetch_add(e.size, Relaxed);
+                            st.completed_pairs.lock().unwrap_or_else(|e| e.into_inner()).push((e.src.clone(), dst.clone()));
                             if st.write_manifest.load(Relaxed) {
                                 moved_manifest.lock().unwrap_or_else(|e| e.into_inner()).push((dst, e.root_dst.clone()));
                             }
@@ -1376,11 +1422,40 @@ pub fn run_to(pairs: &[(PathBuf, PathBuf)], mv: bool, st: &State, free: impl Fn(
     } else {
         vec![None; copied.len()]
     };
-    let good: Vec<bool> = if verify {
+    let mut good: Vec<bool> = if verify {
         verified.iter().map(Option::is_some).collect()
     } else {
         vec![!st.cancel.load(Relaxed); copied.len()]
     };
+    #[cfg(feature = "stream")]
+    if st.verify_blake3.load(Acquire) && !st.cancel.load(Relaxed) {
+        st.phase.store(VERIFYING, Release);
+        for (idx, (src, dst, ..)) in copied.iter().enumerate() {
+            if st.cancel.load(Relaxed) {
+                good[idx] = false;
+                continue;
+            }
+            if !good[idx] {
+                continue;
+            }
+            let ok = match (hash_file_blake3_copy(src, &st.cancel), hash_file_blake3_copy(dst, &st.cancel)) {
+                (Ok(h1), Ok(h2)) if h1 == h2 => true,
+                (Ok(_), Ok(_)) => {
+                    st.error(dst, "BLAKE3 mismatch");
+                    false
+                }
+                (Err(err), _) | (_, Err(err)) => {
+                    if !st.cancel.load(Relaxed) {
+                        st.error(dst, reason_for_path(dst, &err));
+                    }
+                    false
+                }
+            };
+            if !ok {
+                good[idx] = false;
+            }
+        }
+    }
     // Exporta `prisma-checksums.sha256` reaproveitando os hashes já calculados (zero releitura de disco).
     if verify && st.write_manifest.load(Relaxed) && !st.cancel.load(Relaxed) {
         let mut by_root: HashMap<PathBuf, Vec<(String, [u8; 32])>> = HashMap::new();
@@ -1428,6 +1503,14 @@ pub fn run_to(pairs: &[(PathBuf, PathBuf)], mv: bool, st: &State, free: impl Fn(
             }
         }
     }
+    {
+        let mut out = st.completed_pairs.lock().unwrap_or_else(|e| e.into_inner());
+        for ((src, dst, ..), ok) in copied.iter().zip(&good) {
+            if *ok {
+                out.push((src.clone(), dst.clone()));
+            }
+        }
+    }
     if mv {
         // Mover só apaga a origem do que chegou (e bateu, com a conferência ligada).
         for ((src, ..), _) in copied.iter().zip(&good).filter(|g| *g.1) {
@@ -1443,7 +1526,7 @@ pub fn run_to(pairs: &[(PathBuf, PathBuf)], mv: bool, st: &State, free: impl Fn(
         }
     }
     st.current.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    st.phase.store(if st.cancel.load(Relaxed) { CANCELED } else { DONE }, Relaxed);
+    st.phase.store(if st.cancel.load(Relaxed) { CANCELED } else { DONE }, Release);
 }
 
 /// Bytes que cada disco de destino precisa ter livres. Mover no mesmo disco só troca o nome e não
@@ -1510,6 +1593,25 @@ pub fn retry_policy(prev: u8) -> u8 {
     }
 }
 
+#[cfg(feature = "stream")]
+fn hash_file_blake3_copy(path: &Path, cancel: &AtomicBool) -> std::io::Result<[u8; 32]> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(long_path(path))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        if cancel.load(Relaxed) {
+            return Err(std::io::Error::from_raw_os_error(1223));
+        }
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(*hasher.finalize().as_bytes())
+}
+
 /// Espera enquanto pausado. False: cancelado.
 fn wait_pause(st: &State) -> bool {
     while st.paused.load(Relaxed) && !st.cancel.load(Relaxed) {
@@ -1534,16 +1636,41 @@ fn copy_file(
     let mut replace = false;
     if !e.new {
         if let Ok(dst_meta) = std::fs::symlink_metadata(long_path(&dst)) {
-            st.asking.store(st.policy.load(Relaxed) == ASK, Relaxed);
-            while st.policy.load(Relaxed) == ASK {
-                if st.cancel.load(Relaxed) {
-                    st.asking.store(false, Relaxed);
-                    return Done::Stop;
+            let mut chosen = st.policy.load(Acquire);
+            if chosen == ASK {
+                let _cg = st.conflict_lock.lock().unwrap_or_else(|e| e.into_inner());
+                chosen = st.policy.load(Acquire);
+                if chosen == ASK {
+                    let seq = st.conflict_seq.fetch_add(1, Release).wrapping_add(1).max(1);
+                    *st.conflict_path.lock().unwrap_or_else(|e| e.into_inner()) = dst.display().to_string();
+                    *st.current.lock().unwrap_or_else(|e| e.into_inner()) = dst.display().to_string();
+                    st.asking.store(true, Release);
+                    let mut reply_g = st.conflict_reply.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if st.cancel.load(Acquire) {
+                            st.asking.store(false, Release);
+                            return Done::Stop;
+                        }
+                        let global = st.policy.load(Acquire);
+                        if global != ASK {
+                            chosen = global;
+                            break;
+                        }
+                        if reply_g.0 == seq && reply_g.1 != ASK {
+                            chosen = reply_g.1;
+                            break;
+                        }
+                        let (next_g, _) = st
+                            .conflict_cv
+                            .wait_timeout(reply_g, Duration::from_millis(50))
+                            .unwrap_or_else(|e| e.into_inner());
+                        reply_g = next_g;
+                    }
+                    drop(reply_g);
+                    st.asking.store(false, Release);
                 }
-                std::thread::sleep(Duration::from_millis(50));
             }
-            st.asking.store(false, Relaxed);
-            match st.policy.load(Relaxed) {
+            match chosen {
                 SKIP => return Done::Skipped,
                 NEWER_OR_DIFF => {
                     if !dst_meta.is_dir() && should_skip_incremental(e.size, e.mtime, dst_meta.len(), dst_meta.last_write_time()) {

@@ -4,18 +4,16 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::Win32::Foundation::HWND;
 
 use crate::files::folder_size::FolderSizeEngine;
 use crate::files::fs_list::{
     build_display_rows, enumerate_directory, now_unix_secs, sort_entries, DisplayRow, DriveFsCache,
     FsEntry,
 };
+use crate::files::ops::{OperationsManager, TransferOptions};
 use crate::files::path_nav::{
     normalize_display_path, parent_path, resolve_nav_input, resolve_nav_input_with_base,
     title_for_path, AutocompleteState, D2dLineEditor, NavHistory, VIRTUAL_THIS_PC,
@@ -23,6 +21,7 @@ use crate::files::path_nav::{
 use crate::files::state::{
     FilesState, GroupBy, PaneMode, SortColumn, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO,
 };
+use crate::files::undo_rename::{BatchRenameModal, InlineRenameState, UndoJournal};
 
 /// Vertical drag distance (in DIPs) outside the tab bar that detaches a tab into a new window.
 pub const TAB_DETACH_THRESHOLD_DIP: f32 = 28.0;
@@ -32,120 +31,6 @@ pub enum CloseTabOutcome {
     Closed,
     CollapsedSecondaryPane,
     CloseWindow,
-}
-
-/// Non-blocking `F5` Copy / `F6` Move transfer backed by `crate::sys::copy::run_to`.
-pub struct TransferJob {
-    pub is_move: bool,
-    pub src_count: usize,
-    pub state: Arc<crate::sys::copy::State>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl TransferJob {
-    pub fn start(
-        sources: Vec<PathBuf>,
-        dst_dir: PathBuf,
-        is_move: bool,
-        notify_hwnd: HWND,
-        notify_msg: u32,
-    ) -> Option<Self> {
-        if sources.is_empty() {
-            return None;
-        }
-        let state = Arc::new(crate::sys::copy::State::default());
-        // Non-blocking conflict resolution for inline F5/F6 transfer pill + zero-hydration cloud guard.
-        state.policy.store(crate::sys::copy::KEEP_BOTH, Ordering::Relaxed);
-        state.skip_cloud.store(true, Ordering::Relaxed);
-
-        let pairs: Vec<(PathBuf, PathBuf)> = sources
-            .iter()
-            .cloned()
-            .map(|s| (s, dst_dir.clone()))
-            .collect();
-        let src_count = pairs.len();
-        let st_bg = Arc::clone(&state);
-        let hwnd_raw = notify_hwnd.0 as usize;
-
-        let handle = std::thread::Builder::new()
-            .name("prisma-files-xfer".into())
-            .spawn(move || {
-                crate::sys::copy::run_to(&pairs, is_move, &st_bg, crate::sys::copy::free_space);
-                if hwnd_raw != 0 && notify_msg != 0 {
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(hwnd_raw as *mut std::ffi::c_void)),
-                            notify_msg,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
-                }
-            })
-            .ok();
-
-        Some(Self {
-            is_move,
-            src_count,
-            state,
-            handle,
-        })
-    }
-
-    pub fn cancel_and_join(&mut self) {
-        self.cancel();
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
-
-    pub fn join_if_finished(&mut self) {
-        if self.is_finished() {
-            if let Some(h) = self.handle.take() {
-                let _ = h.join();
-            }
-        }
-    }
-
-    pub fn is_finished(&self) -> bool {
-        let p = self.state.phase.load(Ordering::Relaxed);
-        matches!(
-            p,
-            crate::sys::copy::DONE | crate::sys::copy::CANCELED | crate::sys::copy::NO_SPACE
-        )
-    }
-
-    pub fn is_paused(&self) -> bool {
-        self.state.paused.load(Ordering::Relaxed)
-    }
-
-    pub fn toggle_pause(&self) {
-        let cur = self.state.paused.load(Ordering::Relaxed);
-        self.state.paused.store(!cur, Ordering::Relaxed);
-    }
-
-    pub fn cancel(&self) {
-        self.state.cancel.store(true, Ordering::Relaxed);
-        self.state.paused.store(false, Ordering::Relaxed);
-    }
-
-    pub fn progress_fraction(&self) -> f32 {
-        let total = self.state.total.load(Ordering::Relaxed);
-        let done = self.state.done.load(Ordering::Relaxed);
-        if total > 0 {
-            (done as f64 / total as f64).clamp(0.0, 1.0) as f32
-        } else {
-            let files = self.state.files.load(Ordering::Relaxed);
-            let files_done = self.state.files_done.load(Ordering::Relaxed);
-            if files > 0 {
-                (files_done as f32 / files as f32).clamp(0.0, 1.0)
-            } else if self.is_finished() {
-                1.0
-            } else {
-                0.0
-            }
-        }
-    }
 }
 
 /// Interactive drag state for reordering or detaching tabs.
@@ -260,8 +145,10 @@ impl FileTab {
     ) {
         self.error = None;
         self.title = title_for_path(&self.path);
-        self.volume_indexed_0ms =
-            !self.path.starts_with("virtual://") && size_engine.is_volume_indexed(Path::new(&self.path));
+        let is_virtual = self.path.starts_with("virtual://")
+            || crate::files::archive::is_archive_uri(&self.path)
+            || crate::files::path_nav::parse_mtp_uri(&self.path).is_some();
+        self.volume_indexed_0ms = !is_virtual && size_engine.is_volume_indexed(Path::new(&self.path));
 
         let same_dir = self.last_loaded_path.eq_ignore_ascii_case(&self.path);
         let prev_selected: HashSet<PathBuf> = if same_dir {
@@ -287,7 +174,7 @@ impl FileTab {
 
         match enumerate_directory(&self.path, state.show_hidden, drivefs) {
             Ok(mut list) => {
-                if state.auto_folder_sizes && !self.path.starts_with("virtual://") {
+                if state.auto_folder_sizes && !is_virtual {
                     for entry in &mut list {
                         if entry.is_dir && !entry.is_drive {
                             if let Some(stats) = size_engine.lookup_instant(&entry.full_path) {
@@ -350,7 +237,10 @@ impl FileTab {
 
     /// Refreshes folder sizes on already-enumerated directory entries once a `PRX2` volume finishes loading.
     pub fn apply_indexed_folder_sizes(&mut self, size_engine: &mut FolderSizeEngine) -> bool {
-        if self.path.starts_with("virtual://") {
+        if self.path.starts_with("virtual://")
+            || crate::files::archive::is_archive_uri(&self.path)
+            || crate::files::path_nav::parse_mtp_uri(&self.path).is_some()
+        {
             return false;
         }
         self.volume_indexed_0ms = size_engine.is_volume_indexed(Path::new(&self.path));
@@ -863,7 +753,11 @@ pub struct FilesWorkspace {
     pub marquee: Option<MarqueeSelection>,
     pub breadcrumb_popover: Option<BreadcrumbPopover>,
     pub history_dropdown: Option<HistoryDropdown>,
-    pub active_transfer: Option<TransferJob>,
+    pub ops: OperationsManager,
+    pub cut_paths: HashSet<String>,
+    pub undo_journal: UndoJournal,
+    pub inline_rename: Option<InlineRenameState>,
+    pub batch_rename: Option<BatchRenameModal>,
     pub status_notice: Option<(String, Instant)>,
 }
 
@@ -875,7 +769,11 @@ impl FilesWorkspace {
         drivefs: Option<&DriveFsCache>,
         size_engine: &mut FolderSizeEngine,
     ) -> Self {
-        let (start_dir, select_name) = resolve_initial_target(initial_path, select);
+        let (start_dir, select_name) = if initial_path.is_none() && !state.start_folder.is_empty() {
+            (resolve_nav_input(&state.start_folder), None)
+        } else {
+            resolve_initial_target(initial_path, select)
+        };
         state.push_recent(&start_dir);
         let pane_mode = state.pane_mode;
         let split_ratio = state.dual_split_ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
@@ -907,7 +805,11 @@ impl FilesWorkspace {
             marquee: None,
             breadcrumb_popover: None,
             history_dropdown: None,
-            active_transfer: None,
+            ops: OperationsManager::default(),
+            cut_paths: HashSet::new(),
+            undo_journal: UndoJournal::default(),
+            inline_rename: None,
+            batch_rename: None,
             status_notice: None,
         };
         if ws.pane_mode == PaneMode::Miller {
@@ -1007,6 +909,7 @@ impl FilesWorkspace {
         drivefs: Option<&DriveFsCache>,
         size_engine: &mut FolderSizeEngine,
     ) {
+        self.inline_rename = None;
         let p_idx = pane_idx.min(self.panes.len().saturating_sub(1));
         let cur_base = self.panes[p_idx].active().path.clone();
         let resolved = resolve_nav_input_with_base(raw_target, Some(&cur_base));
@@ -1068,9 +971,19 @@ impl FilesWorkspace {
         let Some(parent) = parent_path(&cur) else {
             return false;
         };
-        let leaf = Path::new(&cur)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned());
+        let leaf = if let Some((arch_path, inner)) = crate::files::archive::parse_archive_uri(&cur) {
+            if inner.is_empty() {
+                arch_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            } else {
+                inner.rsplit('/').next().map(str::to_string)
+            }
+        } else {
+            Path::new(&cur)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        };
         self.panes[p_idx].active_mut().pending_select_name = leaf;
         self.navigate_pane(p_idx, &parent, true, drivefs, size_engine);
         if self.pane_mode == PaneMode::Miller {
@@ -1139,41 +1052,38 @@ impl FilesWorkspace {
         if self.pane_mode != PaneMode::DualPane || self.panes.len() < 2 {
             return Err("Dual-Pane (F3) required for F5/F6 transfer".into());
         }
-        if self
-            .active_transfer
-            .as_ref()
-            .is_some_and(|j| !j.is_finished())
-        {
-            return Err("Another transfer is already in progress".into());
-        }
         let src_pane = self.active_pane;
         let dst_pane = 1 - src_pane;
         let dst_path = self.panes[dst_pane].active().path.clone();
         if dst_path.starts_with("virtual://")
+            || crate::files::archive::is_archive_uri(&dst_path)
             || (dst_path.len() >= 6 && dst_path[..6].eq_ignore_ascii_case("mtp://"))
         {
             return Err("Destination pane does not accept direct file transfers".into());
         }
         let src_path = self.panes[src_pane].active().path.clone();
         if src_path.starts_with("virtual://")
+            || crate::files::archive::is_archive_uri(&src_path)
             || (src_path.len() >= 6 && src_path[..6].eq_ignore_ascii_case("mtp://"))
         {
-            return Err("Move/transfer from virtual or MTP source is not supported here".into());
+            return Err("Move/transfer from virtual, archive, or MTP source is not supported here".into());
         }
         let sources = self.panes[src_pane].active().selected_paths();
         if sources.is_empty() {
             return Err("Select one or more items first".into());
         }
-        let Some(job) = TransferJob::start(
+        self.ops.enqueue_transfer(
             sources,
             PathBuf::from(&dst_path),
-            is_move,
+            TransferOptions {
+                is_move,
+                verify_sha256: false,
+                verify_blake3: false,
+                initial_policy: crate::sys::copy::KEEP_BOTH,
+            },
             notify_hwnd,
             notify_msg,
-        ) else {
-            return Err("Nothing to transfer".into());
-        };
-        self.active_transfer = Some(job);
+        )?;
         Ok(())
     }
 
@@ -1342,12 +1252,13 @@ mod tests {
         ws.start_dual_pane_transfer(false, HWND::default(), 0).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
-            if ws.active_transfer.as_ref().is_some_and(TransferJob::is_finished) {
+            let done = ws.ops.reap_and_promote(HWND::default(), 0);
+            if !done.is_empty() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(ws.active_transfer.as_ref().unwrap().is_finished());
+        assert!(ws.ops.active.is_empty());
         assert_eq!(std::fs::read(sub_b.join("hello.txt")).unwrap(), b"hello world");
 
         // Switch pane via Tab & close secondary pane's last tab collapses back to Single.

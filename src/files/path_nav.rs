@@ -169,6 +169,16 @@ pub fn parent_path(path: &str) -> Option<String> {
     if p.starts_with("virtual://") {
         return Some(VIRTUAL_THIS_PC.to_string());
     }
+    if let Some((arch_path, inner)) = crate::files::archive::parse_archive_uri(&p) {
+        if inner.is_empty() {
+            let host = normalize_display_path(&arch_path.to_string_lossy());
+            return parent_path(&host);
+        }
+        return match inner.rfind('/') {
+            Some(pos) => Some(crate::files::archive::format_archive_uri(&arch_path, &inner[..pos])),
+            None => Some(crate::files::archive::format_archive_uri(&arch_path, "")),
+        };
+    }
     if let Some((dev, obj)) = parse_mtp_uri(&p) {
         if obj.eq_ignore_ascii_case("DEVICE") {
             return Some(VIRTUAL_THIS_PC.to_string());
@@ -221,6 +231,10 @@ pub fn normalize_display_path(raw: &str) -> String {
     }
     if trimmed.to_ascii_lowercase().starts_with("virtual://") {
         return trimmed.to_ascii_lowercase();
+    }
+    if let Some((arch_path, inner)) = crate::files::archive::parse_archive_uri(trimmed) {
+        let norm_arch = normalize_display_path(&arch_path.to_string_lossy());
+        return crate::files::archive::format_archive_uri(Path::new(&norm_arch), &inner);
     }
     if let Some((dev, obj)) = parse_mtp_uri(trimmed) {
         return format_mtp_uri(&dev, &obj);
@@ -281,6 +295,19 @@ pub fn title_for_path(path: &str) -> String {
     if p == VIRTUAL_RECYCLE_BIN {
         return "Recycle Bin".to_string();
     }
+    if let Some((arch_path, inner)) = crate::files::archive::parse_archive_uri(&p) {
+        if inner.is_empty() {
+            return arch_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Archive".to_string());
+        }
+        return inner
+            .rsplit('/')
+            .find(|s| !s.is_empty())
+            .unwrap_or("Archive")
+            .to_string();
+    }
     if let Some((dev, obj)) = parse_mtp_uri(&p) {
         return if obj.eq_ignore_ascii_case("DEVICE") {
             let short = dev.rsplit('#').nth(1).unwrap_or(&dev);
@@ -335,6 +362,35 @@ pub fn parse_breadcrumbs(path: &str) -> Vec<BreadcrumbSegment> {
                 has_chevron: false,
             },
         ];
+    }
+    if let Some((arch_path, inner)) = crate::files::archive::parse_archive_uri(&norm) {
+        let arch_str = normalize_display_path(&arch_path.to_string_lossy());
+        let parent_dir = parent_path(&arch_str).unwrap_or_else(|| VIRTUAL_THIS_PC.to_string());
+        let mut segs = parse_breadcrumbs(&parent_dir);
+        let arch_label = arch_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| arch_str.clone());
+        segs.push(BreadcrumbSegment {
+            label: arch_label,
+            path: crate::files::archive::format_archive_uri(Path::new(&arch_str), ""),
+            has_chevron: true,
+        });
+        if !inner.is_empty() {
+            let mut acc = String::new();
+            for part in inner.split('/').filter(|s| !s.is_empty()) {
+                if !acc.is_empty() {
+                    acc.push('/');
+                }
+                acc.push_str(part);
+                segs.push(BreadcrumbSegment {
+                    label: part.to_string(),
+                    path: crate::files::archive::format_archive_uri(Path::new(&arch_str), &acc),
+                    has_chevron: true,
+                });
+            }
+        }
+        return segs;
     }
     if let Some((dev, obj)) = parse_mtp_uri(&norm) {
         let mut segs = vec![
@@ -538,6 +594,7 @@ pub fn resolve_nav_input_with_base(raw: &str, base_dir: Option<&str>) -> String 
         return resolved;
     }
     if expanded.to_ascii_lowercase().starts_with("virtual://")
+        || crate::files::archive::is_archive_uri(&expanded)
         || parse_mtp_uri(&expanded).is_some()
     {
         return normalize_display_path(&expanded);
@@ -591,6 +648,18 @@ pub fn list_sibling_subfolders(parent_path: &str, max_items: usize) -> Vec<(Stri
         }
         drives.truncate(max_items);
         return drives;
+    }
+    if let Some((arch_path, inner)) = crate::files::archive::parse_archive_uri(&norm) {
+        let mut dirs: Vec<(String, String)> =
+            crate::files::archive::enumerate_archive_dir(&arch_path, &inner)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|e| e.is_dir)
+                .map(|e| (e.name, e.full_path.to_string_lossy().into_owned()))
+                .collect();
+        dirs.sort_by(|a, b| crate::files::fs_list::natural_cmp(&a.0, &b.0));
+        dirs.truncate(max_items);
+        return dirs;
     }
     if norm.starts_with("virtual://") || parse_mtp_uri(&norm).is_some() {
         return Vec::new();
@@ -1228,6 +1297,24 @@ mod tests {
         assert_eq!(unc_segs.len(), 3);
         assert_eq!(unc_segs[1].path, r"\\nas\media");
         assert_eq!(unc_segs[2].path, r"\\nas\media\video");
+
+        // Archive virtual URI navigation & Breadcrumb segments.
+        let arch_deep = r"archive://C:\Downloads\pack.zip|src/ui";
+        assert_eq!(parent_path(arch_deep), Some(r"archive://C:\Downloads\pack.zip|src".into()));
+        assert_eq!(
+            parent_path(r"archive://C:\Downloads\pack.zip|src"),
+            Some(r"archive://C:\Downloads\pack.zip|".into())
+        );
+        assert_eq!(
+            parent_path(r"archive://C:\Downloads\pack.zip|"),
+            Some(r"C:\Downloads".into())
+        );
+        let arch_segs = parse_breadcrumbs(arch_deep);
+        assert_eq!(arch_segs.len(), 6);
+        assert_eq!(arch_segs[3].label, "pack.zip");
+        assert_eq!(arch_segs[3].path, r"archive://C:\Downloads\pack.zip|");
+        assert_eq!(arch_segs[4].label, "src");
+        assert_eq!(arch_segs[5].label, "ui");
     }
 
     #[test]

@@ -5,14 +5,21 @@
 //! - Interactive Breadcrumb + pure Direct2D `Ctrl+L` inline address bar (`%ENV%`, `shell:*`, `Tab` autocomplete)
 //! - Zero-hydration `cfapi` badges + `0 ms` MFT+USN folder sizes + debounced `ReadDirectoryChangesW` watcher
 
+pub mod archive;
+pub mod context_menu;
 pub mod folder_size;
 pub mod fs_list;
+pub mod ops;
 pub mod path_nav;
+pub mod properties;
 pub mod qa;
+pub mod quickview;
+pub mod shell_hooks;
 pub mod sidebar;
 pub mod state;
 pub mod tabs_panes;
 pub mod thumbs;
+pub mod undo_rename;
 pub mod views;
 
 pub use qa::{run_files_qa_capture, run_files_smoke_test};
@@ -47,9 +54,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F3, VK_F4, VK_F5,
-    VK_F6, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB,
-    VK_UP,
+    VIRTUAL_KEY, VK_APPS, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F10,
+    VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN,
+    VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 use windows::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
@@ -64,9 +71,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SIZE_MINIMIZED, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_MAXIMIZE,
     SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_ACTIVATE, WM_CANCELMODE, WM_CAPTURECHANGED,
     WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN,
-    WM_TIMER, WM_USER, WM_XBUTTONDOWN, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_LAYERED,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST,
+    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZE,
+    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WM_USER, WM_XBUTTONDOWN, WNDCLASSW, WS_CLIPCHILDREN,
+    WS_EX_LAYERED,
     WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     XBUTTON1, XBUTTON2,
 };
@@ -91,7 +99,7 @@ use self::state::{
 };
 use self::tabs_panes::{
     BreadcrumbPopover, CloseTabOutcome, FilePane, FileTab, FilesWorkspace, HistoryDropdown,
-    MarqueeSelection, TabDragState, TransferJob,
+    MarqueeSelection, TabDragState,
 };
 use self::thumbs::ThumbnailEngine;
 use self::views::{
@@ -122,10 +130,19 @@ const WM_FILES_DRIVEFS_READY: u32 = WM_USER + 404;
 const WM_FILES_SIDEBAR_READY: u32 = WM_USER + 405;
 const WM_FILES_THUMB_READY: u32 = WM_USER + 406;
 const WM_FILES_ASYNC_ACTION_DONE: u32 = WM_USER + 407;
+const WM_FILES_QUICKVIEW_READY: u32 = WM_USER + 408;
+const WM_FILES_CTX_EXT_READY: u32 = WM_USER + 409;
+const WM_FILES_PROPS_READY: u32 = WM_USER + 410;
+const WM_FILES_CLASSIC_MENU: u32 = WM_USER + 411;
 
 const TIMER_ANIM_ID: usize = 1;
 const TIMER_XFER_ID: usize = 2;
 const TIMER_NOTICE_ID: usize = 3;
+const TIMER_HOVER_PREVIEW_ID: usize = 4;
+const TIMER_PAD_ID: usize = 5;
+
+static PADS_WATCHER_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 const RESIZE_BORDER_DIP: f32 = 6.0;
 const TAB_BAR_H: f32 = 38.0;
@@ -589,6 +606,15 @@ pub(crate) enum HoverTarget {
     XferCancel,
     Popover(usize),
     Autocomplete(usize),
+    ConflictModal(ops::ConflictAction),
+    BatchRename(undo_rename::BatchRenameHit),
+    OpsBannerPrimary,
+    OpsBannerSecondary,
+    DialogSyncBtn,
+    QuickView(quickview::QvHit),
+    RightDragMenuItem(shell_hooks::RightDragAction),
+    Properties(properties::PropertiesHit),
+    Treemap(properties::TreemapHit),
 }
 
 impl HoverTarget {
@@ -692,6 +718,72 @@ impl HoverTarget {
                 h.u8(25);
                 h.usize(i);
             }
+            HoverTarget::ConflictModal(act) => {
+                h.u8(35);
+                h.u8(act as u8);
+            }
+            HoverTarget::BatchRename(hit) => {
+                h.u8(36);
+                match hit {
+                    undo_rename::BatchRenameHit::CaseMode(i) => {
+                        h.u8(99);
+                        h.usize(i);
+                    }
+                    other => h.u8(match other {
+                        undo_rename::BatchRenameHit::SearchInput => 1,
+                        undo_rename::BatchRenameHit::ReplaceInput => 2,
+                        undo_rename::BatchRenameHit::ModePlain => 3,
+                        undo_rename::BatchRenameHit::ModeRegex => 4,
+                        undo_rename::BatchRenameHit::ScopeStem => 5,
+                        undo_rename::BatchRenameHit::ScopeFull => 6,
+                        undo_rename::BatchRenameHit::CounterDec => 7,
+                        undo_rename::BatchRenameHit::CounterInc => 8,
+                        undo_rename::BatchRenameHit::Apply => 9,
+                        undo_rename::BatchRenameHit::Cancel => 10,
+                        undo_rename::BatchRenameHit::CaseMode(_) => 0,
+                    }),
+                }
+            }
+            HoverTarget::OpsBannerPrimary => h.u8(37),
+            HoverTarget::OpsBannerSecondary => h.u8(38),
+            HoverTarget::DialogSyncBtn => h.u8(39),
+            HoverTarget::QuickView(hit) => {
+                h.u8(40);
+                h.u8(hit as u8);
+            }
+            HoverTarget::RightDragMenuItem(act) => {
+                h.u8(41);
+                h.u8(act as u8);
+            }
+            HoverTarget::Properties(hit) => {
+                h.u8(42);
+                h.u8(match hit {
+                    properties::PropertiesHit::None => 0,
+                    properties::PropertiesHit::Close => 1,
+                    properties::PropertiesHit::Tab(t) => 10 + t as u8,
+                    properties::PropertiesHit::NameInput => 2,
+                    properties::PropertiesHit::ApplyRename => 3,
+                    properties::PropertiesHit::ToggleReadOnly => 4,
+                    properties::PropertiesHit::ToggleHidden => 5,
+                    properties::PropertiesHit::CopyHash(a) => 20 + a as u8,
+                    properties::PropertiesHit::RecomputeHashes => 6,
+                    properties::PropertiesHit::RefreshLocksmith => 7,
+                    properties::PropertiesHit::EndProcess(i) => 40 + (i as u8).min(20),
+                });
+            }
+            HoverTarget::Treemap(hit) => {
+                h.u8(43);
+                match hit {
+                    properties::TreemapHit::None => h.u8(0),
+                    properties::TreemapHit::Close => h.u8(1),
+                    properties::TreemapHit::Back => h.u8(2),
+                    properties::TreemapHit::OpenInNewTab => h.u8(3),
+                    properties::TreemapHit::Cell(i) => {
+                        h.u8(4);
+                        h.usize(i);
+                    }
+                }
+            }
         }
     }
 }
@@ -765,6 +857,7 @@ pub(crate) struct FilesLayout {
     btn_dual: Rect,
     btn_miller: Rect,
     btn_single_win: Rect,
+    btn_dialog_sync: Rect,
     nav_bar_rect: Rect,
     btn_back: Rect,
     btn_fwd: Rect,
@@ -835,6 +928,10 @@ struct FilesHost {
     smb_pin_editor: Option<D2dLineEditor>,
     bitlocker_prompt: Option<(char, D2dLineEditor)>,
     recycle_confirm_empty: bool,
+    taskbar_progress: ops::TaskbarProgress,
+    async_undo_queue: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<undo_rename::UndoEntry>>>,
+    async_redo_queue: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<undo_rename::UndoEntry>>>,
+    async_nav_queue: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
     workspace: FilesWorkspace,
     watchers: Vec<Option<DirWatcher>>,
     layout: FilesLayout,
@@ -851,10 +948,33 @@ struct FilesHost {
     anim_timer_on: bool,
     xfer_timer_on: bool,
     notice_timer_on: bool,
+    hover_preview_timer_on: bool,
+    pad_timer_ms: u32,
+    quickview: quickview::QuickViewEngine,
+    right_drag: Option<shell_hooks::RightDragState>,
+    right_drag_menu: Option<shell_hooks::RightDragMenu>,
+    gamepad_nav: shell_hooks::GamepadNavigator,
+    ctx_services: context_menu::ContextMenuServices,
+    context_menu: Option<context_menu::Direct2DContextMenu>,
+    properties_overlay: Option<properties::PropertiesOverlay>,
+    treemap_overlay: Option<properties::TreemapOverlay>,
 }
 
 thread_local! {
     static FILES_HOST: RefCell<Option<FilesHost>> = const { RefCell::new(None) };
+    static PENDING_CLASSIC_MENU_PATHS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+}
+
+fn queue_classic_windows_context_menu(hwnd: HWND, paths: Vec<PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    PENDING_CLASSIC_MENU_PATHS.with(|cell| {
+        *cell.borrow_mut() = paths;
+    });
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_FILES_CLASSIC_MENU, WPARAM(0), LPARAM(0));
+    }
 }
 
 fn with_files_host_reentrant_safe(hwnd: HWND, f: impl FnOnce(&mut FilesHost)) {
@@ -880,6 +1000,17 @@ impl FilesHost {
     fn mark_layout_dirty(&mut self) {
         self.layout_rev = self.layout_rev.wrapping_add(1);
         self.frame_rev = self.frame_rev.wrapping_add(1);
+    }
+
+    fn has_modal_overlay(&self) -> bool {
+        self.context_menu.is_some()
+            || self.right_drag_menu.is_some()
+            || self.properties_overlay.is_some()
+            || self.treemap_overlay.is_some()
+            || self.quickview.is_modal()
+            || self.workspace.ops.asking_job().is_some()
+            || self.workspace.batch_rename.is_some()
+            || self.workspace.inline_rename.is_some()
     }
 
     fn request_close(&self) {
@@ -933,6 +1064,7 @@ impl FilesHost {
         self.sidebar_resizing = false;
         self.col_resizing = None;
         self.folder_drag_to_sidebar = None;
+        self.right_drag = None;
         self.workspace.active_tab_mut().address_editor.dragging = false;
     }
 
@@ -1030,6 +1162,7 @@ impl FilesHost {
 
     fn trim_vram(&mut self) {
         self.thumbs.clear_gpu_bitmaps();
+        self.quickview.clear_gpu_bitmaps();
         if let Some(ref mut surf) = self.surface {
             surf.trim_gpu();
         }
@@ -1082,11 +1215,70 @@ impl FilesHost {
             h.f32(mq.cur_x);
             h.f32(mq.cur_y);
         }
-        if let Some(ref job) = self.workspace.active_transfer {
+        if let Some(ref job) = self.workspace.ops.primary_active() {
             h.u8(job.state.phase.load(Ordering::Relaxed));
             h.bool(job.is_paused());
+            h.bool(job.is_asking());
             h.u64(job.state.done.load(Ordering::Relaxed));
             h.u32(job.state.files_done.load(Ordering::Relaxed));
+        }
+        h.usize(self.workspace.ops.active.len());
+        h.usize(self.workspace.ops.pending_queue.len());
+        h.bool(self.workspace.ops.conflict_apply_all);
+        h.bool(self.workspace.ops.pending_delete_confirm.is_some());
+        if let Some(ref er) = self.workspace.ops.active_erase {
+            h.u8(er.state.phase.load(Ordering::Relaxed));
+            h.u64(er.state.done.load(Ordering::Relaxed));
+        }
+        h.bool(self.workspace.inline_rename.is_some());
+        h.bool(self.workspace.batch_rename.is_some());
+        h.usize(self.workspace.cut_paths.len());
+        h.bool(self.quickview.is_open());
+        h.bool(self.quickview.is_modal());
+        h.bool(self.quickview.zoom_1_to_1);
+        h.bool(self.quickview.is_audio_playing());
+        h.f32(self.quickview.scroll_y);
+        h.bool(self.right_drag.as_ref().is_some_and(shell_hooks::RightDragState::is_dragging));
+        if let Some(shell_hooks::RightDragState::Dragging { cur_x, cur_y, .. }) = self.right_drag {
+            h.f32(cur_x);
+            h.f32(cur_y);
+        }
+        h.bool(self.right_drag_menu.is_some());
+        h.bool(self.gamepad_nav.legend_visible());
+        h.bool(self.gamepad_nav.sidebar_focused);
+        h.usize(self.gamepad_nav.sidebar_focus_idx);
+        if let Some(ref cm) = self.context_menu {
+            h.bool(true);
+            h.usize(cm.levels.len());
+            for lv in &cm.levels {
+                h.usize(lv.entries.len());
+                h.usize(lv.hovered_idx.unwrap_or(usize::MAX));
+                h.f32(lv.scroll_y);
+            }
+        } else {
+            h.bool(false);
+        }
+        if let Some(ref prop) = self.properties_overlay {
+            h.bool(true);
+            h.u8(prop.active_tab as u8);
+            h.u64(prop.revision.load(Ordering::Relaxed));
+            h.u32(prop.hash_progress_pct.load(Ordering::Relaxed));
+            h.str(&prop.name_editor.text);
+            h.bool(prop.general.readonly);
+            h.bool(prop.general.hidden);
+            h.f32(prop.scroll_y);
+        } else {
+            h.bool(false);
+        }
+        if let Some(ref tm) = self.treemap_overlay {
+            h.bool(true);
+            h.str(&tm.root_dir.to_string_lossy());
+            h.usize(tm.items.len());
+            h.u64(tm.total_bytes);
+            h.usize(tm.hovered_cell.unwrap_or(usize::MAX));
+            h.bool(tm.scanning_async);
+        } else {
+            h.bool(false);
         }
         h.finish()
     }
@@ -1112,6 +1304,79 @@ impl FilesHost {
     /// Zero-allocation hover hit-test against the cached `self.layout`.
     fn hit_test_hover(&self, x: f32, y: f32) -> HoverTarget {
         let l = &self.layout;
+        // Highest overlay priority: Context Menu > Right-Button Drag Menu > Properties > Treemap > Conflict Modal > Batch Rename > QuickView Modal.
+        if self.context_menu.is_some() {
+            return HoverTarget::None;
+        }
+        if let Some(ref menu) = self.right_drag_menu {
+            if let Some(act) = menu.hit_test(l.width_dip, l.height_dip, x, y) {
+                return HoverTarget::RightDragMenuItem(act);
+            }
+            return HoverTarget::None;
+        }
+        if let Some(ref prop) = self.properties_overlay {
+            return HoverTarget::Properties(prop.hit_test(l.width_dip, l.height_dip, x, y));
+        }
+        if let Some(ref tm) = self.treemap_overlay {
+            let panel = tm.panel_rect(l.width_dip, l.height_dip);
+            if !panel.contains(x, y) {
+                return HoverTarget::None;
+            }
+            if rect(panel.right() - 36.0, panel.y + 10.0, 26.0, 26.0).contains(x, y) {
+                return HoverTarget::Treemap(properties::TreemapHit::Close);
+            }
+            if rect(panel.right() - 160.0, panel.y + 11.0, 116.0, 24.0).contains(x, y) {
+                return HoverTarget::Treemap(properties::TreemapHit::OpenInNewTab);
+            }
+            if rect(panel.x + 14.0, panel.y + 11.0, 56.0, 24.0).contains(x, y) {
+                return HoverTarget::Treemap(properties::TreemapHit::Back);
+            }
+            for (i, c) in tm.cells.iter().enumerate() {
+                if c.rect.contains(x, y) {
+                    return HoverTarget::Treemap(properties::TreemapHit::Cell(i));
+                }
+            }
+            return HoverTarget::None;
+        }
+        // Modal priority matches `draw_files_frame`: Conflict Modal > Batch Rename Studio.
+        if self.workspace.ops.asking_job().is_some() {
+            let cl = ops::compute_conflict_modal_layout(l.width_dip, l.height_dip);
+            if let Some(act) = ops::hit_test_conflict_modal(&cl, x, y) {
+                return HoverTarget::ConflictModal(act);
+            }
+            return HoverTarget::None;
+        }
+        if self.workspace.batch_rename.is_some() {
+            let bl = undo_rename::compute_batch_rename_layout(l.width_dip, l.height_dip);
+            if let Some(hit) = undo_rename::hit_test_batch_rename(&bl, x, y) {
+                return HoverTarget::BatchRename(hit);
+            }
+            return HoverTarget::None;
+        }
+        if self.quickview.is_modal() {
+            if let Some(hit) = self.quickview.hit_test(x, y) {
+                return HoverTarget::QuickView(hit);
+            }
+            return HoverTarget::None;
+        }
+        if self.workspace.ops.pending_delete_confirm.is_some()
+            || self.workspace.ops.active_erase.is_some()
+        {
+            let bl = ops::compute_ops_banner_layout(l.content_rect);
+            let has_primary = self.workspace.ops.pending_delete_confirm.is_some()
+                || self
+                    .workspace
+                    .ops
+                    .active_erase
+                    .as_ref()
+                    .is_some_and(ops::ProtectedEraseJob::needs_admin);
+            if has_primary && bl.primary_btn.contains(x, y) {
+                return HoverTarget::OpsBannerPrimary;
+            }
+            if bl.secondary_btn.contains(x, y) {
+                return HoverTarget::OpsBannerSecondary;
+            }
+        }
         if self.workspace.active_tab().address_editing
             && self.workspace.active_tab().autocomplete.open
             && l.autocomplete_rect.contains(x, y)
@@ -1144,6 +1409,9 @@ impl FilesHost {
         }
         if l.btn_single_win.contains(x, y) {
             return HoverTarget::SingleWinBtn;
+        }
+        if l.btn_dialog_sync.contains(x, y) {
+            return HoverTarget::DialogSyncBtn;
         }
         for pl in &l.pane_layouts {
             if pl.new_tab_rect.contains(x, y) {
@@ -1201,7 +1469,7 @@ impl FilesHost {
                 }
             }
         }
-        if self.workspace.active_transfer.is_some() {
+        if self.workspace.ops.primary_active().is_some() {
             if l.xfer_pause_rect.contains(x, y) {
                 return HoverTarget::XferPause;
             }
@@ -1337,6 +1605,13 @@ impl FilesHost {
         let recycle_confirm = self.recycle_confirm_empty;
         let hover = self.hover_target;
         let maximized = self.maximized;
+        let quickview = &mut self.quickview;
+        let right_drag = self.right_drag.as_ref();
+        let right_drag_menu = self.right_drag_menu.as_ref();
+        let gamepad_nav = &self.gamepad_nav;
+        let ctx_menu = self.context_menu.as_ref();
+        let props_ov = self.properties_overlay.as_ref();
+        let mut treemap_ov = self.treemap_overlay.as_mut();
 
         if let Some(ref mut surf) = self.surface {
             surf.resize(w_px, h_px, dpi);
@@ -1356,6 +1631,27 @@ impl FilesHost {
                     hover,
                     maximized,
                 );
+                draw_files_phase3b_overlays(
+                    canvas,
+                    ctx,
+                    layout,
+                    workspace,
+                    quickview,
+                    right_drag,
+                    right_drag_menu,
+                    gamepad_nav,
+                    hover,
+                    &palette,
+                );
+                draw_files_phase3c_overlays(
+                    canvas,
+                    ctx,
+                    treemap_ov.as_deref_mut(),
+                    props_ov,
+                    ctx_menu,
+                    hover,
+                    &palette,
+                );
             });
         }
     }
@@ -1370,10 +1666,15 @@ impl FilesHost {
         else {
             return;
         };
+        self.activate_entry_object(pane_idx, &entry);
+    }
+
+    fn activate_entry_object(&mut self, pane_idx: usize, entry: &FsEntry) {
         let path_str = entry.full_path.to_string_lossy().to_string();
         if entry.is_dir {
             let target = normalize_display_path(&path_str);
             self.recycle_confirm_empty = false;
+            self.workspace.inline_rename = None;
             self.workspace.navigate_pane(
                 pane_idx,
                 &target,
@@ -1388,6 +1689,90 @@ impl FilesHost {
             }
             self.sync_watchers();
             self.mark_layout_dirty();
+        } else if let Some((arch_path, inner_rel)) = archive::parse_archive_uri(&path_str) {
+            // File inside virtual archive -> extract safely to per-session restrictive-DACL temp dir & open.
+            let name = entry.name.clone();
+            let hwnd_raw = self.hwnd.0 as usize;
+            let slot = std::sync::Arc::clone(&self.sidebar.async_action_notice);
+            self.set_notice_timed(format!("Extracting {name} for preview…"));
+            let _ = std::thread::Builder::new()
+                .name("prisma-files-arch-open".into())
+                .spawn(move || {
+                    let msg = match archive::extract_single_entry_to_preview(&arch_path, &inner_rel) {
+                        Ok(extracted) => {
+                            launch_path_shell_execute(&extracted);
+                            format!("Opened {name}")
+                        }
+                        Err(e) => format!("Archive extract failed: {e}"),
+                    };
+                    if let Ok(mut g) = slot.lock() {
+                        *g = Some(msg);
+                    }
+                    if hwnd_raw != 0 {
+                        // SAFETY: `PostMessageW` is thread-safe and ignores closed HWNDs.
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(hwnd_raw as *mut c_void)),
+                                WM_FILES_ASYNC_ACTION_DONE,
+                                WPARAM(6),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                });
+        } else if archive::is_supported_archive_path(&entry.full_path)
+            && !(archive::is_zip_path(&entry.full_path)
+                && self.workspace.state.open_zip_with_default_app)
+        {
+            // Enter virtual archive folder inline (`archive://<path>|`).
+            let uri = archive::format_archive_uri(&entry.full_path, "");
+            self.recycle_confirm_empty = false;
+            self.workspace.inline_rename = None;
+            self.workspace.navigate_pane(
+                pane_idx,
+                &uri,
+                true,
+                Some(&self.drivefs),
+                &mut self.size_engine,
+            );
+            self.sync_watchers();
+            self.mark_layout_dirty();
+        } else if archive::is_mountable_disk_image(&entry.full_path) {
+            // Mount `.iso`/`.vhdx`/`.vhd` off-thread via `virtdisk.dll` / `Mount-DiskImage` and navigate to drive.
+            let img_path = entry.full_path.clone();
+            let img_name = entry.name.clone();
+            let hwnd_raw = self.hwnd.0 as usize;
+            let notice_slot = std::sync::Arc::clone(&self.sidebar.async_action_notice);
+            let nav_queue = std::sync::Arc::clone(&self.async_nav_queue);
+            self.set_notice_timed(format!("Mounting {img_name}…"));
+            let _ = std::thread::Builder::new()
+                .name("prisma-files-mount".into())
+                .spawn(move || {
+                    let msg = match archive::mount_disk_image(&img_path) {
+                        Ok(Some(drive_root)) => {
+                            if let Ok(mut g) = nav_queue.lock() {
+                                g.push_back(drive_root.clone());
+                            }
+                            format!("Mounted {img_name} at {drive_root}")
+                        }
+                        Ok(None) => format!("Mounted {img_name}"),
+                        Err(e) => format!("Mount failed: {e}"),
+                    };
+                    if let Ok(mut g) = notice_slot.lock() {
+                        *g = Some(msg);
+                    }
+                    if hwnd_raw != 0 {
+                        // SAFETY: `PostMessageW` is thread-safe and ignores closed HWNDs.
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(hwnd_raw as *mut c_void)),
+                                WM_FILES_ASYNC_ACTION_DONE,
+                                WPARAM(7),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                });
         } else if path_str.len() >= 6 && path_str[..6].eq_ignore_ascii_case("mtp://") {
             let safe_name = sanitize_mtp_filename(&entry.name);
             let dst = std::env::temp_dir()
@@ -1435,6 +1820,247 @@ impl FilesHost {
         // Never swallow Alt+F4 (window close) or Alt+Space (system menu).
         if alt && (vk == VK_F4 || vk == VIRTUAL_KEY(0x20)) {
             return false;
+        }
+
+        // 0. Pure-Direct2D Cascading Context Menu keyboard navigation (highest priority).
+        if self.context_menu.is_some() {
+            let w = self.layout.width_dip;
+            let h = self.layout.height_dip;
+            let (consumed, close, action) = self
+                .context_menu
+                .as_mut()
+                .map(|m| m.on_key(vk.0, w, h))
+                .unwrap_or((false, false, None));
+            if close {
+                let ctx_opt = self.context_menu.take().map(|m| m.ctx);
+                if let (Some(act), Some(ctx)) = (action, ctx_opt) {
+                    self.execute_context_menu_action(act, ctx);
+                }
+            }
+            if consumed {
+                self.mark_dirty();
+                return true;
+            }
+        }
+
+        // 0a. Multi-Tab Properties Overlay focus.
+        if self.properties_overlay.is_some() {
+            if vk == VK_ESCAPE {
+                self.properties_overlay = None;
+                self.mark_dirty();
+                return true;
+            }
+            if vk == VK_TAB {
+                if let Some(ref mut prop) = self.properties_overlay {
+                    let cur = properties::PropertiesTab::ALL
+                        .iter()
+                        .position(|&t| t == prop.active_tab)
+                        .unwrap_or(0);
+                    let next = if shift {
+                        (cur + properties::PropertiesTab::ALL.len() - 1)
+                            % properties::PropertiesTab::ALL.len()
+                    } else {
+                        (cur + 1) % properties::PropertiesTab::ALL.len()
+                    };
+                    prop.active_tab = properties::PropertiesTab::ALL[next];
+                    prop.scroll_y = 0.0;
+                }
+                self.mark_dirty();
+                return true;
+            }
+            if vk == VK_RETURN {
+                let is_general = self
+                    .properties_overlay
+                    .as_ref()
+                    .is_some_and(|p| p.active_tab == properties::PropertiesTab::General);
+                if is_general {
+                    let res = self.properties_overlay.as_mut().map(|p| p.apply_rename());
+                    if let Some(Ok(Some(entry))) = res {
+                        self.workspace.undo_journal.push(entry);
+                        self.reload_all_panes();
+                    }
+                    self.mark_dirty();
+                }
+                return true;
+            }
+            if self
+                .properties_overlay
+                .as_ref()
+                .is_some_and(|p| p.active_tab == properties::PropertiesTab::General)
+            {
+                let hwnd = self.hwnd;
+                if let Some(ref mut prop) = self.properties_overlay {
+                    if handle_line_editor_nav_keys(hwnd, &mut prop.name_editor, vk, ctrl, shift) {
+                        self.mark_dirty();
+                    }
+                }
+                return true;
+            }
+            return true;
+        }
+
+        // 0b. 0 ms MFT Treemap Overlay focus.
+        if self.treemap_overlay.is_some() {
+            if vk == VK_ESCAPE {
+                self.treemap_overlay = None;
+                self.mark_dirty();
+                return true;
+            }
+            if vk == VK_BACK {
+                let hwnd = self.hwnd;
+                if let Some(ref mut tm) = self.treemap_overlay {
+                    if tm.go_back(&mut self.size_engine, hwnd, WM_FILES_PROPS_READY) {
+                        self.mark_dirty();
+                    }
+                }
+                return true;
+            }
+            return true;
+        }
+
+        // 0. Right-Button Drag Menu dismissal on Escape.
+        if self.right_drag_menu.is_some() {
+            if vk == VK_ESCAPE {
+                self.right_drag_menu = None;
+                self.mark_dirty();
+                return true;
+            }
+            return true;
+        }
+
+        // 0a. Conflict Resolution Modal (highest priority, matching `draw_files_frame`).
+        if self.workspace.ops.asking_job().is_some() {
+            let act = match vk {
+                VK_ESCAPE => Some(ops::ConflictAction::Cancel),
+                v if v.0 == b'R' as u16 => Some(ops::ConflictAction::Replace),
+                v if v.0 == b'S' as u16 => Some(ops::ConflictAction::Skip),
+                v if v.0 == b'K' as u16 => Some(ops::ConflictAction::KeepBoth),
+                v if v.0 == b'N' as u16 => Some(ops::ConflictAction::NewerOrDiff),
+                v if v.0 == b'A' as u16 => Some(ops::ConflictAction::ToggleApplyAll),
+                _ => None,
+            };
+            if let Some(a) = act {
+                self.handle_conflict_action(a);
+            }
+            return true;
+        }
+
+        // 0b. Batch Rename Studio Modal focus.
+        if self.workspace.batch_rename.is_some() {
+            if vk == VK_ESCAPE {
+                self.workspace.batch_rename = None;
+                self.mark_dirty();
+                return true;
+            }
+            if vk == VK_TAB {
+                if let Some(ref mut modal) = self.workspace.batch_rename {
+                    modal.toggle_focus();
+                }
+                self.mark_dirty();
+                return true;
+            }
+            if vk == VK_RETURN {
+                self.commit_batch_rename();
+                return true;
+            }
+            if let Some(ref mut modal) = self.workspace.batch_rename {
+                if handle_line_editor_nav_keys(self.hwnd, modal.active_editor_mut(), vk, ctrl, shift)
+                {
+                    modal.recompute_preview();
+                    self.mark_dirty();
+                }
+            }
+            return true;
+        }
+
+        // 0c. Inline Delete Confirmation banner keyboard handling (`Enter` confirms, `Esc` cancels).
+        if self.workspace.ops.pending_delete_confirm.is_some() {
+            if vk == VK_ESCAPE {
+                self.workspace.ops.pending_delete_confirm = None;
+                self.mark_layout_dirty();
+                return true;
+            }
+            if vk == VK_RETURN {
+                if let Some(confirm) = self.workspace.ops.pending_delete_confirm.take() {
+                    self.execute_confirmed_delete(confirm);
+                }
+                self.mark_layout_dirty();
+                return true;
+            }
+        }
+
+        // 0d. Single-item F2 inline rename focus.
+        if self.workspace.inline_rename.is_some() {
+            if vk == VK_ESCAPE {
+                self.workspace.inline_rename = None;
+                self.mark_dirty();
+                return true;
+            }
+            if vk == VK_RETURN {
+                self.commit_inline_rename();
+                return true;
+            }
+            if let Some(ref mut rn) = self.workspace.inline_rename {
+                if handle_line_editor_nav_keys(self.hwnd, &mut rn.editor, vk, ctrl, shift) {
+                    rn.revalidate();
+                    self.mark_dirty();
+                }
+            }
+            return true;
+        }
+
+        // 0e. Full QuickView Modal keyboard handling (`Space`/`Esc` close, arrows cross-update, PgUp/PgDn scroll).
+        if self.quickview.is_modal() {
+            if vk == VK_ESCAPE || (vk == VK_SPACE && !ctrl && !alt) {
+                self.quickview.close();
+                self.mark_dirty();
+                return true;
+            }
+            if vk == VK_PRIOR {
+                if self.quickview.scroll_by(-240.0) {
+                    self.mark_dirty();
+                }
+                return true;
+            }
+            if vk == VK_NEXT {
+                if self.quickview.scroll_by(240.0) {
+                    self.mark_dirty();
+                }
+                return true;
+            }
+            if !ctrl && !alt && vk == VIRTUAL_KEY(b'Z' as u16) {
+                if matches!(self.quickview.content, quickview::QuickViewContent::Image { .. }) {
+                    self.quickview.zoom_1_to_1 = !self.quickview.zoom_1_to_1;
+                    self.mark_dirty();
+                }
+                return true;
+            }
+            if vk == VK_RETURN {
+                if matches!(self.quickview.content, quickview::QuickViewContent::Archive(_)) {
+                    let target = self.quickview.target_path.clone();
+                    self.quickview.close();
+                    self.open_archive_path_inline(&target);
+                } else if !self.quickview.target_is_cloud_only {
+                    let target = self.quickview.target_path.clone();
+                    self.quickview.close();
+                    launch_path_shell_execute(&target);
+                }
+                self.mark_dirty();
+                return true;
+            }
+            if matches!(vk, VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT) {
+                let dir = match vk {
+                    VK_LEFT => 0,
+                    VK_UP => 1,
+                    VK_RIGHT => 2,
+                    _ => 3,
+                };
+                if self.step_active_pane_selection_dir(dir, false) {
+                    self.refresh_quickview_from_active_selection();
+                }
+                return true;
+            }
+            return true;
         }
 
         // 0. Inline SMB share pin or BitLocker masked unlock prompt inside sidebar.
@@ -1553,6 +2179,7 @@ impl FilesHost {
             return true;
         }
         if ctrl && !alt && vk == VK_TAB {
+            self.workspace.inline_rename = None;
             let pane = self.workspace.active_pane_mut();
             if shift {
                 pane.prev_tab();
@@ -1579,6 +2206,7 @@ impl FilesHost {
             }
         }
         if ctrl && !shift && !alt && (b'1' as u16..=b'9' as u16).contains(&vk.0) {
+            self.workspace.inline_rename = None;
             let idx = (vk.0 - b'1' as u16) as usize;
             self.workspace.active_pane_mut().select_tab(idx);
             self.workspace.sync_miller(Some(&self.drivefs));
@@ -1616,8 +2244,44 @@ impl FilesHost {
             self.mark_layout_dirty();
             return true;
         }
+        if ctrl && shift && !alt && vk == VIRTUAL_KEY(b'R' as u16) {
+            self.start_batch_rename_for_active_pane();
+            return true;
+        }
         if ctrl && !alt && vk == VIRTUAL_KEY(b'R' as u16) {
             self.refresh_active_pane();
+            return true;
+        }
+        if ctrl && !shift && !alt && vk == VIRTUAL_KEY(b'C' as u16) {
+            self.copy_or_cut_selected(false);
+            return true;
+        }
+        if ctrl && !shift && !alt && vk == VIRTUAL_KEY(b'X' as u16) {
+            self.copy_or_cut_selected(true);
+            return true;
+        }
+        if ctrl && alt && !shift && vk == VIRTUAL_KEY(b'V' as u16) {
+            self.paste_shortcuts_into_active();
+            return true;
+        }
+        if ctrl && !alt && vk == VIRTUAL_KEY(b'V' as u16) {
+            self.paste_into_active(shift);
+            return true;
+        }
+        if ctrl && shift && !alt && vk == VIRTUAL_KEY(b'Z' as u16) {
+            self.run_redo();
+            return true;
+        }
+        if ctrl && !shift && !alt && vk == VIRTUAL_KEY(b'Z' as u16) {
+            self.run_undo();
+            return true;
+        }
+        if ctrl && !shift && !alt && vk == VIRTUAL_KEY(b'Y' as u16) {
+            self.run_redo();
+            return true;
+        }
+        if ctrl && !alt && vk == VIRTUAL_KEY(b'G' as u16) {
+            self.sync_active_folder_to_file_dialog();
             return true;
         }
         if ctrl && !alt && vk == VIRTUAL_KEY(b'A' as u16) {
@@ -1641,6 +2305,19 @@ impl FilesHost {
             }
             return true;
         }
+        if alt && !ctrl && vk == VK_RETURN {
+            self.open_properties_for_active(properties::PropertiesTab::General);
+            return true;
+        }
+        if ctrl && shift && !alt && vk == VIRTUAL_KEY(b'N' as u16) {
+            self.create_new_item_and_rename(None);
+            return true;
+        }
+        if (shift && !ctrl && !alt && vk == VK_F10) || (!ctrl && !alt && vk == VK_APPS) {
+            let (ax, ay) = self.keyboard_context_menu_anchor();
+            self.open_context_menu_at(ax, ay, false);
+            return true;
+        }
         if alt && !ctrl && vk == VK_UP {
             let p = self.workspace.active_pane;
             if self.workspace.go_up(p, Some(&self.drivefs), &mut self.size_engine) {
@@ -1656,6 +2333,14 @@ impl FilesHost {
         }
 
         match vk {
+            VK_F2 if !ctrl => {
+                self.start_rename_action();
+                true
+            }
+            VK_DELETE if !ctrl => {
+                self.start_delete_action(shift);
+                true
+            }
             VK_F3 if !ctrl => {
                 self.workspace
                     .toggle_dual_pane(Some(&self.drivefs), &mut self.size_engine);
@@ -1969,6 +2654,10 @@ impl FilesHost {
                 }
                 false
             }
+            VK_SPACE if !ctrl => {
+                self.toggle_quickview_for_active_selection();
+                true
+            }
             VK_RETURN => {
                 let p = self.workspace.active_pane;
                 if let Some(idx) = self.workspace.panes[p].active().focused_entry {
@@ -2071,6 +2760,35 @@ impl FilesHost {
         if ch.is_control() {
             return;
         }
+        if self.context_menu.is_some() || self.treemap_overlay.is_some() {
+            return;
+        }
+        if let Some(ref mut prop) = self.properties_overlay {
+            if prop.active_tab == properties::PropertiesTab::General {
+                prop.name_editor.insert_char(ch);
+                prop.name_error = None;
+                self.mark_dirty();
+            }
+            return;
+        }
+        if self.right_drag_menu.is_some() || self.quickview.is_modal() {
+            return;
+        }
+        if self.workspace.ops.asking_job().is_some() {
+            return;
+        }
+        if let Some(ref mut modal) = self.workspace.batch_rename {
+            modal.active_editor_mut().insert_char(ch);
+            modal.recompute_preview();
+            self.mark_dirty();
+            return;
+        }
+        if let Some(ref mut rn) = self.workspace.inline_rename {
+            rn.editor.insert_char(ch);
+            rn.revalidate();
+            self.mark_dirty();
+            return;
+        }
         if let Some(ref mut ed) = self.smb_pin_editor {
             ed.insert_char(ch);
             self.mark_dirty();
@@ -2127,6 +2845,494 @@ impl FilesHost {
         self.mark_dirty();
     }
 
+    fn reload_all_panes(&mut self) {
+        for p_idx in 0..self.workspace.panes.len() {
+            let path = self.workspace.panes[p_idx].active().path.clone();
+            self.size_engine.invalidate_under(&path);
+            self.workspace.panes[p_idx].active_mut().reload(
+                p_idx,
+                &self.workspace.state,
+                Some(&self.drivefs),
+                &mut self.size_engine,
+            );
+        }
+        self.workspace.sync_miller(Some(&self.drivefs));
+        self.mark_layout_dirty();
+    }
+
+    fn active_real_dir(&self) -> Option<PathBuf> {
+        let p = &self.workspace.active_tab().path;
+        if p.starts_with("virtual://")
+            || archive::is_archive_uri(p)
+            || path_nav::parse_mtp_uri(p).is_some()
+        {
+            None
+        } else {
+            Some(PathBuf::from(p))
+        }
+    }
+
+    fn copy_or_cut_selected(&mut self, is_cut: bool) {
+        if self.active_real_dir().is_none() {
+            return;
+        }
+        let paths = self.workspace.active_tab().selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        if ops::clipboard_set_files(self.hwnd, &paths, is_cut) {
+            self.workspace.cut_paths.clear();
+            if is_cut {
+                for p in &paths {
+                    self.workspace.cut_paths.insert(
+                        normalize_display_path(&p.to_string_lossy()).to_ascii_lowercase(),
+                    );
+                }
+                self.set_notice_timed(format!("Cut {} item(s)", paths.len()));
+            } else {
+                self.set_notice_timed(format!("Copied {} item(s)", paths.len()));
+            }
+            self.mark_dirty();
+        }
+    }
+
+    fn paste_into_active(&mut self, verified_sha256: bool) {
+        let Some(dst_dir) = self.active_real_dir() else {
+            self.set_notice_timed("Cannot paste into a virtual location");
+            return;
+        };
+        if let Some((sources, is_cut)) = ops::clipboard_get_files(self.hwnd) {
+            let opts = ops::TransferOptions {
+                is_move: is_cut,
+                verify_sha256: verified_sha256,
+                verify_blake3: verified_sha256 && cfg!(feature = "stream"),
+                initial_policy: crate::sys::copy::ASK,
+            };
+            match self.workspace.ops.enqueue_transfer(
+                sources,
+                dst_dir,
+                opts,
+                self.hwnd,
+                WM_FILES_XFER_DONE,
+            ) {
+                Ok((_id, queued)) => {
+                    if is_cut {
+                        self.workspace.cut_paths.clear();
+                    }
+                    self.ensure_xfer_timer(true);
+                    self.sync_taskbar_progress();
+                    let label = if queued {
+                        "Queued on HDD (preventing head thrashing)…"
+                    } else if is_cut {
+                        "Moving clipboard items…"
+                    } else if verified_sha256 {
+                        "Pasting verified (SHA-256)…"
+                    } else {
+                        "Copying clipboard items…"
+                    };
+                    self.set_notice_timed(label);
+                }
+                Err(e) => self.set_notice_timed(e),
+            }
+            self.mark_layout_dirty();
+        } else if ops::clipboard_has_image() {
+            match ops::paste_clipboard_image_as_png(self.hwnd, &dst_dir) {
+                Ok(png_path) => {
+                    let name = png_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "Clipboard.png".into());
+                    self.workspace.undo_journal.push(undo_rename::UndoEntry::CreateItem {
+                        path: png_path,
+                        is_dir: false,
+                    });
+                    self.reload_all_panes();
+                    self.set_notice_timed(format!("Saved clipboard image as {name}"));
+                }
+                Err(e) => self.set_notice_timed(e),
+            }
+        }
+    }
+
+    fn paste_shortcuts_into_active(&mut self) {
+        let Some(dst_dir) = self.active_real_dir() else {
+            self.set_notice_timed("Cannot paste shortcuts into a virtual location");
+            return;
+        };
+        let Some((sources, _)) = ops::clipboard_get_files(self.hwnd) else {
+            self.set_notice_timed("No files on clipboard to create shortcuts");
+            return;
+        };
+        match ops::paste_shortcuts(&sources, &dst_dir) {
+            Ok(created) => {
+                let n = created.len();
+                self.workspace
+                    .undo_journal
+                    .push(undo_rename::UndoEntry::CopyItems { created });
+                self.reload_all_panes();
+                self.set_notice_timed(format!("Created {n} shortcut(s)"));
+            }
+            Err(e) => self.set_notice_timed(e),
+        }
+    }
+
+    fn run_undo(&mut self) {
+        let Some(entry) = self.workspace.undo_journal.pop_undo() else {
+            self.set_notice_timed("Nothing to undo");
+            return;
+        };
+        if entry.is_potentially_slow() {
+            let hwnd_raw = self.hwnd.0 as usize;
+            let notice_slot = std::sync::Arc::clone(&self.sidebar.async_action_notice);
+            let redo_queue = std::sync::Arc::clone(&self.async_redo_queue);
+            let undo_queue = std::sync::Arc::clone(&self.async_undo_queue);
+            self.set_notice_timed(format!("{}…", entry.undo_label()));
+            let _ = std::thread::Builder::new()
+                .name("prisma-files-undo".into())
+                .spawn(move || {
+                    let msg = match undo_rename::execute_undo(&entry) {
+                        Ok((m, redo_opt)) => {
+                            if let Some(re) = redo_opt {
+                                if let Ok(mut g) = redo_queue.lock() {
+                                    g.push_back(re);
+                                }
+                            }
+                            m
+                        }
+                        Err(e) => {
+                            if let Ok(mut g) = undo_queue.lock() {
+                                g.push_back(entry);
+                            }
+                            e
+                        }
+                    };
+                    if let Ok(mut g) = notice_slot.lock() {
+                        *g = Some(msg);
+                    }
+                    if hwnd_raw != 0 {
+                        // SAFETY: `PostMessageW` is thread-safe and ignores closed HWNDs.
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(hwnd_raw as *mut c_void)),
+                                WM_FILES_ASYNC_ACTION_DONE,
+                                WPARAM(12),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                });
+            return;
+        }
+        match undo_rename::execute_undo(&entry) {
+            Ok((msg, redo_opt)) => {
+                if let Some(re) = redo_opt {
+                    self.workspace.undo_journal.push_redo_raw(re);
+                }
+                self.reload_all_panes();
+                self.set_notice_timed(msg);
+            }
+            Err(e) => {
+                self.workspace.undo_journal.push_undo_raw(entry);
+                self.set_notice_timed(e);
+            }
+        }
+    }
+
+    fn run_redo(&mut self) {
+        let Some(entry) = self.workspace.undo_journal.pop_redo() else {
+            self.set_notice_timed("Nothing to redo");
+            return;
+        };
+        if entry.is_potentially_slow() {
+            let hwnd_raw = self.hwnd.0 as usize;
+            let notice_slot = std::sync::Arc::clone(&self.sidebar.async_action_notice);
+            let redo_queue = std::sync::Arc::clone(&self.async_redo_queue);
+            let undo_queue = std::sync::Arc::clone(&self.async_undo_queue);
+            self.set_notice_timed(format!("{}…", entry.redo_label()));
+            let _ = std::thread::Builder::new()
+                .name("prisma-files-redo".into())
+                .spawn(move || {
+                    let msg = match undo_rename::execute_redo(&entry) {
+                        Ok((m, undo_opt)) => {
+                            if let Some(ue) = undo_opt {
+                                if let Ok(mut g) = undo_queue.lock() {
+                                    g.push_back(ue);
+                                }
+                            }
+                            m
+                        }
+                        Err(e) => {
+                            if let Ok(mut g) = redo_queue.lock() {
+                                g.push_back(entry);
+                            }
+                            e
+                        }
+                    };
+                    if let Ok(mut g) = notice_slot.lock() {
+                        *g = Some(msg);
+                    }
+                    if hwnd_raw != 0 {
+                        // SAFETY: `PostMessageW` is thread-safe and ignores closed HWNDs.
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(hwnd_raw as *mut c_void)),
+                                WM_FILES_ASYNC_ACTION_DONE,
+                                WPARAM(13),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                });
+            return;
+        }
+        match undo_rename::execute_redo(&entry) {
+            Ok((msg, undo_opt)) => {
+                if let Some(ue) = undo_opt {
+                    self.workspace.undo_journal.push_undo_raw(ue);
+                }
+                self.reload_all_panes();
+                self.set_notice_timed(msg);
+            }
+            Err(e) => {
+                self.workspace.undo_journal.push_redo_raw(entry);
+                self.set_notice_timed(e);
+            }
+        }
+    }
+
+    fn start_rename_action(&mut self) {
+        if self.active_real_dir().is_none() {
+            return;
+        }
+        let p = self.workspace.active_pane;
+        let tab = self.workspace.panes[p].active();
+        let mut idxs: Vec<usize> = tab.selected.iter().copied().collect();
+        idxs.sort_unstable();
+        if idxs.is_empty() {
+            if let Some(f) = tab.focused_entry {
+                idxs.push(f);
+            }
+        }
+        if idxs.len() == 1 {
+            let e_idx = idxs[0];
+            if let Some(entry) = tab.entries.get(e_idx) {
+                self.workspace.inline_rename = Some(undo_rename::InlineRenameState::start(
+                    p,
+                    e_idx,
+                    entry.full_path.clone(),
+                    entry.name.clone(),
+                    entry.is_dir,
+                ));
+                self.mark_dirty();
+            }
+        } else if idxs.len() >= 2 {
+            let items: Vec<(PathBuf, bool)> = idxs
+                .into_iter()
+                .filter_map(|i| tab.entries.get(i).map(|e| (e.full_path.clone(), e.is_dir)))
+                .collect();
+            self.workspace.batch_rename = Some(undo_rename::BatchRenameModal::open(items));
+            self.mark_dirty();
+        }
+    }
+
+    fn start_batch_rename_for_active_pane(&mut self) {
+        if self.active_real_dir().is_none() {
+            return;
+        }
+        let tab = self.workspace.active_tab();
+        let mut idxs: Vec<usize> = tab.selected.iter().copied().collect();
+        idxs.sort_unstable();
+        let items: Vec<(PathBuf, bool)> = if idxs.len() >= 2 {
+            idxs.into_iter()
+                .filter_map(|i| tab.entries.get(i).map(|e| (e.full_path.clone(), e.is_dir)))
+                .collect()
+        } else {
+            tab.entries
+                .iter()
+                .map(|e| (e.full_path.clone(), e.is_dir))
+                .collect()
+        };
+        if items.is_empty() {
+            self.set_notice_timed("No items available to batch rename");
+            return;
+        }
+        self.workspace.inline_rename = None;
+        self.workspace.batch_rename = Some(undo_rename::BatchRenameModal::open(items));
+        self.mark_dirty();
+    }
+
+    fn commit_inline_rename(&mut self) {
+        let Some(ref mut rn) = self.workspace.inline_rename else {
+            return;
+        };
+        rn.revalidate();
+        if rn.validation_error.is_some() {
+            self.mark_dirty();
+            return;
+        }
+        match rn.commit() {
+            Ok(Some(entry)) => {
+                self.workspace.inline_rename = None;
+                self.workspace.undo_journal.push(entry);
+                self.reload_all_panes();
+                self.set_notice_timed("Renamed item");
+            }
+            Ok(None) => {
+                self.workspace.inline_rename = None;
+                self.mark_dirty();
+            }
+            Err(e) => {
+                // Keep inline editor open on failure so the user does not lose their typed text!
+                self.set_notice_timed(e);
+                self.mark_dirty();
+            }
+        }
+    }
+
+    fn commit_batch_rename(&mut self) {
+        let Some(modal) = self.workspace.batch_rename.as_ref() else {
+            return;
+        };
+        match modal.apply() {
+            Ok(entry) => {
+                let count = match &entry {
+                    undo_rename::UndoEntry::RenameBatch { pairs } => pairs.len(),
+                    _ => 0,
+                };
+                self.workspace.batch_rename = None;
+                self.workspace.undo_journal.push(entry);
+                self.reload_all_panes();
+                self.set_notice_timed(format!("Batch renamed {count} item(s)"));
+            }
+            Err(e) => {
+                self.set_notice_timed(e);
+                self.mark_dirty();
+            }
+        }
+    }
+
+    fn start_delete_action(&mut self, permanent: bool) {
+        if self.active_real_dir().is_none() {
+            return;
+        }
+        let selected = self.workspace.active_tab().selected_paths();
+        if selected.is_empty() {
+            return;
+        }
+        // UNC shares and removable drives lack `$Recycle.Bin`: never silently permanently delete them!
+        let all_support_recycle = selected.iter().all(|p| ops::supports_recycle_bin(p));
+        let force_permanent = permanent || !all_support_recycle;
+        if force_permanent {
+            let (allowed, refused) = ops::ProtectedEraseJob::partition_protected(&selected);
+            if allowed.is_empty() {
+                self.set_notice_timed("Protected system path(s) cannot be erased");
+                return;
+            }
+            self.workspace.ops.pending_delete_confirm = Some(ops::DeleteConfirmState {
+                permanent: true,
+                allowed,
+                refused,
+            });
+            self.mark_layout_dirty();
+        } else if self.workspace.state.confirm_recycle_delete {
+            self.workspace.ops.pending_delete_confirm = Some(ops::DeleteConfirmState {
+                permanent: false,
+                allowed: selected,
+                refused: Vec::new(),
+            });
+            self.mark_layout_dirty();
+        } else {
+            self.execute_confirmed_delete(ops::DeleteConfirmState {
+                permanent: false,
+                allowed: selected,
+                refused: Vec::new(),
+            });
+        }
+    }
+
+    fn execute_confirmed_delete(&mut self, confirm: ops::DeleteConfirmState) {
+        if confirm.permanent {
+            if self
+                .workspace
+                .ops
+                .active_erase
+                .as_ref()
+                .is_some_and(|e| !e.is_finished())
+            {
+                self.set_notice_timed("Wait for the active Protected Delete to finish first");
+                return;
+            }
+            if let Some(ref mut prev) = self.workspace.ops.active_erase {
+                prev.join_if_finished();
+            }
+            match ops::ProtectedEraseJob::start(
+                confirm.allowed,
+                confirm.refused,
+                self.hwnd,
+                WM_FILES_ASYNC_ACTION_DONE,
+            ) {
+                Ok(job) => {
+                    self.workspace.ops.active_erase = Some(job);
+                    self.ensure_xfer_timer(true);
+                    self.sync_taskbar_progress();
+                    self.set_notice_timed("Starting Prisma Protected Delete…");
+                }
+                Err(e) => self.set_notice_timed(e),
+            }
+        } else {
+            ops::spawn_recycle_delete(
+                confirm.allowed,
+                self.hwnd,
+                WM_FILES_ASYNC_ACTION_DONE,
+                std::sync::Arc::clone(&self.sidebar.async_action_notice),
+                std::sync::Arc::clone(&self.async_undo_queue),
+            );
+            self.set_notice_timed("Moving to Recycle Bin…");
+        }
+        self.mark_layout_dirty();
+    }
+
+    fn handle_conflict_action(&mut self, act: ops::ConflictAction) {
+        match act {
+            ops::ConflictAction::ToggleApplyAll => {
+                self.workspace.ops.conflict_apply_all = !self.workspace.ops.conflict_apply_all;
+            }
+            ops::ConflictAction::Cancel => {
+                if let Some(job) = self.workspace.ops.asking_job() {
+                    job.cancel();
+                }
+            }
+            ops::ConflictAction::Replace
+            | ops::ConflictAction::Skip
+            | ops::ConflictAction::KeepBoth
+            | ops::ConflictAction::NewerOrDiff => {
+                let policy = match act {
+                    ops::ConflictAction::Replace => crate::sys::copy::REPLACE,
+                    ops::ConflictAction::Skip => crate::sys::copy::SKIP,
+                    ops::ConflictAction::KeepBoth => crate::sys::copy::KEEP_BOTH,
+                    ops::ConflictAction::NewerOrDiff => crate::sys::copy::NEWER_OR_DIFF,
+                    _ => crate::sys::copy::SKIP,
+                };
+                let apply_all = self.workspace.ops.conflict_apply_all;
+                if let Some(job) = self.workspace.ops.asking_job() {
+                    if let Some((seq, _)) = job.current_conflict() {
+                        job.resolve_conflict(seq, policy, apply_all);
+                    }
+                }
+            }
+        }
+        self.mark_dirty();
+    }
+
+    fn sync_taskbar_progress(&mut self) {
+        if let Some((done, total, paused, err)) = self.workspace.ops.aggregate_progress() {
+            self.taskbar_progress
+                .set_progress(self.hwnd, done, total, paused, err);
+        } else {
+            self.taskbar_progress.clear(self.hwnd);
+        }
+    }
+
     fn active_list_viewport_h(&self) -> f32 {
         self.layout
             .pane_layouts
@@ -2171,6 +3377,43 @@ impl FilesHost {
             if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
                 self.tracking_mouse_leave = true;
             }
+        }
+
+        // Context menu hover tracking (cascading submenu open & highlight).
+        if let Some(ref mut cm) = self.context_menu {
+            if cm.on_mouse_move(x, y, self.layout.width_dip, self.layout.height_dip) {
+                self.mark_dirty();
+                return true;
+            }
+            return false;
+        }
+
+        // Treemap hover tracking (cell tooltip pill).
+        if let Some(ref mut tm) = self.treemap_overlay {
+            let hit = tm.hit_test(self.layout.width_dip, self.layout.height_dip, x, y);
+            let next_h = HoverTarget::Treemap(hit);
+            if next_h != self.hover_target || tm.hovered_cell.is_some() {
+                self.hover_target = next_h;
+                self.mark_dirty();
+                return true;
+            }
+            return false;
+        }
+
+        // Right-button drag-and-drop tracking (> 6 DIP threshold -> ghost badge + live drop target).
+        if self.right_drag.is_some() {
+            let target = self.resolve_drop_target_at(x, y);
+            let moved = self
+                .right_drag
+                .as_mut()
+                .map(|drag| drag.update_move(x, y, target))
+                .unwrap_or(false);
+            if moved {
+                self.cancel_hover_preview();
+                self.mark_dirty();
+                return true;
+            }
+            return false;
         }
 
         // Sidebar width resize drag (180..=320 DIP persisted in files_state.json).
@@ -2316,6 +3559,7 @@ impl FilesHost {
         }
 
         let next_hover = self.hit_test_hover(x, y);
+        self.update_hover_preview_tracking(next_hover, x, y);
         if next_hover != self.hover_target {
             self.hover_target = next_hover;
             if let HoverTarget::Popover(idx) = next_hover {
@@ -2341,6 +3585,384 @@ impl FilesHost {
     fn handle_lbutton_down(&mut self, x: f32, y: f32) {
         let ctrl = is_key_down(VK_CONTROL);
         let shift = is_key_down(VK_SHIFT);
+        self.cancel_hover_preview();
+
+        // 0. Pure-Direct2D Cascading Context Menu click handling (highest priority).
+        if self.context_menu.is_some() {
+            let w = self.layout.width_dip;
+            let h = self.layout.height_dip;
+            let inside = self
+                .context_menu
+                .as_ref()
+                .is_some_and(|cm| cm.contains_point(x, y));
+            if !inside {
+                self.context_menu = None;
+                self.mark_dirty();
+                return;
+            }
+            let clicked = self
+                .context_menu
+                .as_mut()
+                .and_then(|cm| cm.on_click(x, y, w, h));
+            if let Some(act) = clicked {
+                if let Some(cm) = self.context_menu.take() {
+                    self.execute_context_menu_action(act, cm.ctx);
+                }
+            }
+            self.mark_dirty();
+            return;
+        }
+
+        // 0-props. Multi-Tab Properties Overlay click handling.
+        if self.properties_overlay.is_some() {
+            let hit = self
+                .properties_overlay
+                .as_ref()
+                .map_or(properties::PropertiesHit::None, |p| {
+                    p.hit_test(self.layout.width_dip, self.layout.height_dip, x, y)
+                });
+            let inside = self
+                .properties_overlay
+                .as_ref()
+                .is_some_and(|p| p.panel_rect(self.layout.width_dip, self.layout.height_dip).contains(x, y));
+            if !inside || hit == properties::PropertiesHit::Close {
+                self.properties_overlay = None;
+                self.mark_dirty();
+                return;
+            }
+            match hit {
+                properties::PropertiesHit::Tab(t) => {
+                    let clip = if t == properties::PropertiesTab::Hashes {
+                        Some(clipboard_get_text(self.hwnd).unwrap_or_default())
+                    } else {
+                        None
+                    };
+                    if let Some(ref mut p) = self.properties_overlay {
+                        p.active_tab = t;
+                        p.scroll_y = 0.0;
+                        if let Some(c) = clip {
+                            p.refresh_clipboard(c);
+                        }
+                    }
+                }
+                properties::PropertiesHit::NameInput => {
+                    let w = self.layout.width_dip;
+                    let h = self.layout.height_dip;
+                    if let Some(ref mut p) = self.properties_overlay {
+                        let panel = p.panel_rect(w, h);
+                        let rel_x = x - (panel.x + 16.0 + 8.0);
+                        p.name_editor.set_caret_from_x(rel_x, 12.0, Weight::Regular, shift);
+                    }
+                }
+                properties::PropertiesHit::ApplyRename => {
+                    let res = self.properties_overlay.as_mut().map(|p| p.apply_rename());
+                    if let Some(Ok(Some(entry))) = res {
+                        self.workspace.undo_journal.push(entry);
+                        self.reload_all_panes();
+                    }
+                }
+                properties::PropertiesHit::ToggleReadOnly => {
+                    if let Some(ref mut p) = self.properties_overlay {
+                        let next = !p.general.readonly;
+                        p.toggle_attr(Some(next), None);
+                    }
+                }
+                properties::PropertiesHit::ToggleHidden => {
+                    if let Some(ref mut p) = self.properties_overlay {
+                        let next = !p.general.hidden;
+                        p.toggle_attr(None, Some(next));
+                    }
+                    self.reload_all_panes();
+                }
+                properties::PropertiesHit::CopyHash(algo) => {
+                    let hwnd = self.hwnd;
+                    if let Some(ref mut p) = self.properties_overlay {
+                        p.copy_hash(hwnd, algo);
+                    }
+                }
+                properties::PropertiesHit::RecomputeHashes => {
+                    let hwnd = self.hwnd;
+                    if let Some(ref p) = self.properties_overlay {
+                        p.spawn_hash_worker(hwnd, WM_FILES_PROPS_READY);
+                    }
+                }
+                properties::PropertiesHit::RefreshLocksmith => {
+                    let hwnd = self.hwnd;
+                    if let Some(ref p) = self.properties_overlay {
+                        p.refresh_locksmith(hwnd, WM_FILES_PROPS_READY);
+                    }
+                }
+                properties::PropertiesHit::EndProcess(idx) => {
+                    let hwnd = self.hwnd;
+                    if let Some(ref mut p) = self.properties_overlay {
+                        p.end_locking_process(idx, hwnd, WM_FILES_PROPS_READY);
+                    }
+                }
+                _ => {}
+            }
+            self.mark_dirty();
+            return;
+        }
+
+        // 0-tm. 0 ms MFT Treemap Overlay click handling.
+        if self.treemap_overlay.is_some() {
+            let hit = self
+                .treemap_overlay
+                .as_mut()
+                .map_or(properties::TreemapHit::None, |tm| {
+                    tm.hit_test(self.layout.width_dip, self.layout.height_dip, x, y)
+                });
+            let inside = self
+                .treemap_overlay
+                .as_ref()
+                .is_some_and(|tm| tm.panel_rect(self.layout.width_dip, self.layout.height_dip).contains(x, y));
+            if !inside || hit == properties::TreemapHit::Close {
+                self.treemap_overlay = None;
+                self.mark_dirty();
+                return;
+            }
+            match hit {
+                properties::TreemapHit::Back => {
+                    let hwnd = self.hwnd;
+                    if let Some(ref mut tm) = self.treemap_overlay {
+                        tm.go_back(&mut self.size_engine, hwnd, WM_FILES_PROPS_READY);
+                    }
+                }
+                properties::TreemapHit::OpenInNewTab => {
+                    if let Some(dir) = self.treemap_overlay.as_ref().map(|tm| tm.root_dir.clone()) {
+                        self.treemap_overlay = None;
+                        let p = self.workspace.active_pane;
+                        let dir_s = dir.to_string_lossy().into_owned();
+                        self.workspace.open_new_tab(
+                            p,
+                            Some(&dir_s),
+                            None,
+                            Some(&self.drivefs),
+                            &mut self.size_engine,
+                        );
+                        self.sync_watchers();
+                        self.mark_layout_dirty();
+                    }
+                }
+                properties::TreemapHit::Cell(cell_idx) => {
+                    let hwnd = self.hwnd;
+                    if let Some(ref mut tm) = self.treemap_overlay {
+                        tm.drill_down(cell_idx, &mut self.size_engine, hwnd, WM_FILES_PROPS_READY);
+                    }
+                }
+                _ => {}
+            }
+            self.mark_dirty();
+            return;
+        }
+
+        // 0. Right-Button Drag Popup Menu click handling (highest priority).
+        if let Some(menu) = self.right_drag_menu.take() {
+            let act = menu.hit_test(self.layout.width_dip, self.layout.height_dip, x, y);
+            if let Some(act) = act {
+                self.execute_right_drag_action(act, menu.sources, menu.target_dir, &menu.target_label);
+            }
+            self.mark_dirty();
+            return;
+        }
+
+        // 0a. Conflict Resolution Modal captures all clicks while asking (highest priority).
+        if self.workspace.ops.asking_job().is_some() {
+            let cl = ops::compute_conflict_modal_layout(
+                self.layout.width_dip,
+                self.layout.height_dip,
+            );
+            if let Some(act) = ops::hit_test_conflict_modal(&cl, x, y) {
+                self.handle_conflict_action(act);
+            }
+            return;
+        }
+
+        // 0b. Batch Rename Studio Modal captures all clicks while open.
+        if self.workspace.batch_rename.is_some() {
+            let bl = undo_rename::compute_batch_rename_layout(
+                self.layout.width_dip,
+                self.layout.height_dip,
+            );
+            if let Some(hit) = undo_rename::hit_test_batch_rename(&bl, x, y) {
+                match hit {
+                    undo_rename::BatchRenameHit::SearchInput => {
+                        if let Some(ref mut m) = self.workspace.batch_rename {
+                            m.focus = undo_rename::BatchRenameFocus::Search;
+                            m.search.set_caret_from_x(
+                                x - (bl.search_rect.x + 8.0),
+                                12.0,
+                                Weight::Regular,
+                                shift,
+                            );
+                        }
+                    }
+                    undo_rename::BatchRenameHit::ReplaceInput => {
+                        if let Some(ref mut m) = self.workspace.batch_rename {
+                            m.focus = undo_rename::BatchRenameFocus::Replace;
+                            m.replace.set_caret_from_x(
+                                x - (bl.replace_rect.x + 8.0),
+                                12.0,
+                                Weight::Regular,
+                                shift,
+                            );
+                        }
+                    }
+                    undo_rename::BatchRenameHit::ModePlain => {
+                        if let Some(ref mut m) = self.workspace.batch_rename {
+                            m.use_regex = false;
+                            m.recompute_preview();
+                        }
+                    }
+                    undo_rename::BatchRenameHit::ModeRegex => {
+                        if let Some(ref mut m) = self.workspace.batch_rename {
+                            m.use_regex = true;
+                            m.recompute_preview();
+                        }
+                    }
+                    undo_rename::BatchRenameHit::CaseMode(idx) => {
+                        if let Some(ref mut m) = self.workspace.batch_rename {
+                            if let Some(&cm) = undo_rename::RenameCaseMode::ALL.get(idx) {
+                                m.case_mode = cm;
+                                m.recompute_preview();
+                            }
+                        }
+                    }
+                    undo_rename::BatchRenameHit::ScopeStem => {
+                        if let Some(ref mut m) = self.workspace.batch_rename {
+                            m.scope = undo_rename::RenameScope::StemOnly;
+                            m.recompute_preview();
+                        }
+                    }
+                    undo_rename::BatchRenameHit::ScopeFull => {
+                        if let Some(ref mut m) = self.workspace.batch_rename {
+                            m.scope = undo_rename::RenameScope::FullName;
+                            m.recompute_preview();
+                        }
+                    }
+                    undo_rename::BatchRenameHit::CounterDec => {
+                        if let Some(ref mut m) = self.workspace.batch_rename {
+                            m.start_counter = m.start_counter.saturating_sub(1);
+                            m.recompute_preview();
+                        }
+                    }
+                    undo_rename::BatchRenameHit::CounterInc => {
+                        if let Some(ref mut m) = self.workspace.batch_rename {
+                            m.start_counter = m.start_counter.saturating_add(1);
+                            m.recompute_preview();
+                        }
+                    }
+                    undo_rename::BatchRenameHit::Apply => {
+                        self.commit_batch_rename();
+                        return;
+                    }
+                    undo_rename::BatchRenameHit::Cancel => {
+                        self.workspace.batch_rename = None;
+                    }
+                }
+            } else if !bl.modal.contains(x, y) {
+                self.workspace.batch_rename = None;
+            }
+            self.mark_dirty();
+            return;
+        }
+
+        // 0c. Inline Delete Confirmation or Protected Erase Progress Banner clicks.
+        if self.workspace.ops.pending_delete_confirm.is_some()
+            || self.workspace.ops.active_erase.is_some()
+        {
+            let bl = ops::compute_ops_banner_layout(self.layout.content_rect);
+            if bl.banner.contains(x, y) {
+                if bl.primary_btn.contains(x, y) {
+                    if let Some(confirm) = self.workspace.ops.pending_delete_confirm.take() {
+                        self.execute_confirmed_delete(confirm);
+                    } else if let Some(ref mut er) = self.workspace.ops.active_erase {
+                        if er.needs_admin() {
+                            match er.handoff_to_uac() {
+                                Ok(()) => {
+                                    er.join_if_finished();
+                                    self.set_notice_timed("Elevated Protected Delete launched");
+                                    self.workspace.ops.active_erase = None;
+                                }
+                                Err(e) => self.set_notice_timed(e),
+                            }
+                        }
+                    }
+                    self.mark_layout_dirty();
+                    return;
+                }
+                if bl.secondary_btn.contains(x, y) {
+                    if self.workspace.ops.pending_delete_confirm.take().is_some() {
+                        self.mark_layout_dirty();
+                        return;
+                    }
+                    if let Some(ref mut er) = self.workspace.ops.active_erase {
+                        if er.is_finished() {
+                            er.join_if_finished();
+                            self.workspace.ops.active_erase = None;
+                        } else {
+                            er.cancel();
+                        }
+                        self.mark_layout_dirty();
+                        return;
+                    }
+                }
+                return;
+            }
+        }
+
+        // 0c. Full QuickView Modal click handling.
+        if self.quickview.is_modal() {
+            if let Some(hit) = self.quickview.hit_test(x, y) {
+                match hit {
+                    quickview::QvHit::CloseBtn | quickview::QvHit::Backdrop => {
+                        self.quickview.close();
+                    }
+                    quickview::QvHit::ZoomToggle => {
+                        self.quickview.zoom_1_to_1 = !self.quickview.zoom_1_to_1;
+                    }
+                    quickview::QvHit::AudioPlayStop => {
+                        self.quickview.toggle_audio_playback();
+                    }
+                    quickview::QvHit::OpenExternal | quickview::QvHit::CloudDownload => {
+                        let target = self.quickview.target_path.clone();
+                        self.quickview.close();
+                        launch_path_shell_execute(&target);
+                    }
+                    quickview::QvHit::ArchiveBrowse => {
+                        let target = self.quickview.target_path.clone();
+                        self.quickview.close();
+                        self.open_archive_path_inline(&target);
+                    }
+                    quickview::QvHit::ArchiveExtract => {
+                        let target = self.quickview.target_path.clone();
+                        self.quickview.close();
+                        self.extract_archive_here(&target);
+                    }
+                    quickview::QvHit::CardBody => {}
+                }
+                self.mark_dirty();
+            }
+            return;
+        }
+
+        // Clicking inside inline F2 rename box places caret; clicking outside commits cleanly and returns!
+        if let Some(ref mut rn) = self.workspace.inline_rename {
+            if rn.last_box_rect.w > 0.0 && rn.last_box_rect.contains(x, y) {
+                rn.editor.set_caret_from_x(
+                    x - (rn.last_box_rect.x + 8.0),
+                    12.0,
+                    Weight::Regular,
+                    shift,
+                );
+                self.mark_dirty();
+                return;
+            }
+        }
+        if self.workspace.inline_rename.is_some() {
+            self.commit_inline_rename();
+            return;
+        }
 
         // Unfocus Ctrl+F input whenever clicking outside it (so Backspace/Ctrl+A return to list).
         if !self.layout.filter_input_rect.contains(x, y) {
@@ -2400,6 +4022,10 @@ impl FilesHost {
             });
             self.save_state_now();
             self.mark_dirty();
+            return;
+        }
+        if self.layout.btn_dialog_sync.contains(x, y) {
+            self.sync_active_folder_to_file_dialog();
             return;
         }
 
@@ -2656,18 +4282,14 @@ impl FilesHost {
         }
 
         // 7. Transfer status bar buttons (Pause / Cancel).
-        if self.workspace.active_transfer.is_some() {
+        if let Some(job) = self.workspace.ops.primary_active() {
             if self.layout.xfer_pause_rect.contains(x, y) {
-                if let Some(ref job) = self.workspace.active_transfer {
-                    job.toggle_pause();
-                }
+                job.toggle_pause();
                 self.mark_dirty();
                 return;
             }
             if self.layout.xfer_cancel_rect.contains(x, y) {
-                if let Some(ref job) = self.workspace.active_transfer {
-                    job.cancel();
-                }
+                job.cancel();
                 self.mark_dirty();
                 return;
             }
@@ -2900,22 +4522,7 @@ impl FilesHost {
                 if row >= 0.0 {
                     if let Some(e) = self.workspace.miller.child_entries.get(row as usize).cloned()
                     {
-                        if e.is_dir {
-                            let target = normalize_display_path(&e.full_path.to_string_lossy());
-                            self.workspace.navigate_pane(
-                                0,
-                                &target,
-                                true,
-                                Some(&self.drivefs),
-                                &mut self.size_engine,
-                            );
-                            self.workspace.miller.trigger_slide(1.0);
-                            self.sync_miller_anim_timer();
-                            self.sync_watchers();
-                            self.mark_layout_dirty();
-                        } else {
-                            launch_path_shell_execute(&e.full_path);
-                        }
+                        self.activate_entry_object(0, &e);
                     }
                 }
                 return;
@@ -3169,6 +4776,9 @@ impl FilesHost {
     }
 
     fn handle_lbutton_dblclk(&mut self, x: f32, y: f32) {
+        if self.has_modal_overlay() {
+            return;
+        }
         if self.workspace.pane_mode == PaneMode::Miller {
             let col1 = self.layout.miller_col_rects[1];
             let body_y = col1.y + 28.0;
@@ -3232,6 +4842,9 @@ impl FilesHost {
     }
 
     fn handle_mbutton_down(&mut self, x: f32, y: f32) {
+        if self.has_modal_overlay() {
+            return;
+        }
         for pl in self.layout.pane_layouts.clone() {
             for (t_idx, tr) in pl.tab_rects.iter().enumerate() {
                 if tr.contains(x, y) {
@@ -3249,6 +4862,37 @@ impl FilesHost {
     }
 
     fn handle_mouse_wheel(&mut self, x: f32, y: f32, delta: i16) {
+        if let Some(ref mut cm) = self.context_menu {
+            if cm.on_mouse_wheel(x, y, delta) {
+                self.mark_dirty();
+            }
+            return;
+        }
+        if let Some(ref mut prop) = self.properties_overlay {
+            let step = -(delta as f32 / 120.0) * 28.0 * 2.0;
+            prop.scroll_by(step, self.layout.width_dip, self.layout.height_dip);
+            self.mark_dirty();
+            return;
+        }
+        if self.treemap_overlay.is_some() {
+            return;
+        }
+        if self.workspace.ops.asking_job().is_some() {
+            return;
+        }
+        if let Some(ref mut modal) = self.workspace.batch_rename {
+            let step = -(delta as f32 / 120.0) * 24.0 * 3.0;
+            modal.scroll_y = (modal.scroll_y + step).max(0.0);
+            self.mark_dirty();
+            return;
+        }
+        if self.quickview.is_modal() {
+            let step = -(delta as f32 / 120.0) * 54.0;
+            if self.quickview.scroll_by(step) {
+                self.mark_dirty();
+            }
+            return;
+        }
         // Ctrl+MouseWheel smooth icon-size zoom (48 -> 80 -> 128 DIP)!
         if is_key_down(VK_CONTROL) && delta != 0 {
             let next_sz = step_icon_size_dip(self.workspace.state.icon_size_dip, delta > 0);
@@ -3307,6 +4951,1654 @@ impl FilesHost {
                 self.mark_dirty();
                 return;
             }
+        }
+    }
+
+    fn toggle_quickview_for_active_selection(&mut self) {
+        self.cancel_hover_preview();
+        if self.quickview.is_modal() {
+            self.quickview.close();
+            self.mark_dirty();
+            return;
+        }
+        let p = self.workspace.active_pane;
+        let tab = self.workspace.panes[p].active();
+        let entry = tab
+            .focused_entry
+            .and_then(|i| tab.entries.get(i))
+            .or_else(|| tab.selected.iter().next().and_then(|&i| tab.entries.get(i)))
+            .cloned();
+        if let Some(e) = entry {
+            self.quickview.open_for_entry(&e, quickview::QuickViewMode::FullModal);
+            self.mark_dirty();
+        }
+    }
+
+    fn refresh_quickview_from_active_selection(&mut self) {
+        if !self.quickview.is_modal() {
+            return;
+        }
+        let p = self.workspace.active_pane;
+        let tab = self.workspace.panes[p].active();
+        let entry = tab
+            .focused_entry
+            .and_then(|i| tab.entries.get(i))
+            .or_else(|| tab.selected.iter().next().and_then(|&i| tab.entries.get(i)))
+            .cloned();
+        if let Some(e) = entry {
+            self.quickview.open_for_entry(&e, quickview::QuickViewMode::FullModal);
+            self.mark_dirty();
+        }
+    }
+
+    fn open_archive_path_inline(&mut self, archive_path: &Path) {
+        let uri = archive::format_archive_uri(archive_path, "");
+        let p = self.workspace.active_pane;
+        self.recycle_confirm_empty = false;
+        self.workspace.inline_rename = None;
+        self.workspace.navigate_pane(
+            p,
+            &uri,
+            true,
+            Some(&self.drivefs),
+            &mut self.size_engine,
+        );
+        self.sync_watchers();
+        self.mark_layout_dirty();
+    }
+
+    fn extract_archive_here(&mut self, archive_path: &Path) {
+        let Some(dst_dir) = archive_path.parent().map(Path::to_path_buf) else {
+            return;
+        };
+        let src = archive_path.to_path_buf();
+        let name = archive_path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "archive".to_string());
+        let hwnd_raw = self.hwnd.0 as usize;
+        let slot = std::sync::Arc::clone(&self.sidebar.async_action_notice);
+        self.set_notice_timed(format!("Extracting {name}…"));
+        let _ = std::thread::Builder::new()
+            .name("prisma-files-qv-extract".into())
+            .spawn(move || {
+                let msg = match archive::extract_archive_all(&src, &dst_dir) {
+                    Ok(n) => format!("Extracted {n} file(s) from {name}"),
+                    Err(e) => format!("Extract failed: {e}"),
+                };
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(msg);
+                }
+                if hwnd_raw != 0 {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(hwnd_raw as *mut c_void)),
+                            WM_FILES_ASYNC_ACTION_DONE,
+                            WPARAM(8),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            });
+    }
+
+    /// Unified 2D directional selection step (`0=Left, 1=Up, 2=Right, 3=Down`) reused by both
+    /// QuickView live arrow navigation and Gamepad D-Pad/Left-Stick navigation.
+    fn step_active_pane_selection_dir(&mut self, dir: u8, extend: bool) -> bool {
+        let p = self.workspace.active_pane;
+        if self.workspace.pane_mode == PaneMode::Miller {
+            let tab = self.workspace.panes[0].active_mut();
+            let delta = match dir {
+                1 => -1,
+                3 => 1,
+                _ => 0,
+            };
+            if delta != 0 {
+                let vh = (self.layout.miller_col_rects[1].h - 28.0).max(60.0);
+                tab.move_focus_by(delta, extend, LIST_ROW_H, vh);
+                self.workspace.sync_miller(Some(&self.drivefs));
+                self.mark_dirty();
+                return true;
+            }
+            return false;
+        }
+        if let Some(pl) = self.layout.pane_layouts.get(p).cloned() {
+            let tab = self.workspace.panes[p].active_mut();
+            let (dx, dy) = match dir {
+                0 => (-1, 0),
+                1 => (0, -1),
+                2 => (1, 0),
+                _ => (0, 1),
+            };
+            if pl.view_mode == ViewMode::Details {
+                let delta = if dy != 0 { dy } else { dx };
+                tab.move_focus_by(delta, extend, LIST_ROW_H, pl.list_rect.h);
+                self.mark_dirty();
+                return true;
+            } else if let Some(next_e) = step_selection_2d(tab, &pl.view_metrics, dx, dy) {
+                if extend {
+                    tab.select_range_to(next_e);
+                } else {
+                    tab.select_single(next_e);
+                }
+                ensure_entry_visible_in_view(tab, &pl.view_metrics, next_e, pl.list_rect.h);
+                self.mark_dirty();
+                return true;
+            }
+        }
+        false
+    }
+
+    fn cancel_hover_preview(&mut self) {
+        if self.hover_preview_timer_on {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_HOVER_PREVIEW_ID);
+            }
+            self.hover_preview_timer_on = false;
+        }
+        self.quickview.hover_candidate = None;
+        if self.quickview.close_hover_only() {
+            self.mark_dirty();
+        }
+    }
+
+    fn update_hover_preview_tracking(&mut self, next_hover: HoverTarget, x: f32, y: f32) {
+        if !self.workspace.state.preview_on_hover
+            || self.quickview.is_modal()
+            || self.right_drag.is_some()
+            || self.right_drag_menu.is_some()
+            || self.workspace.ops.asking_job().is_some()
+            || self.workspace.batch_rename.is_some()
+            || self.workspace.inline_rename.is_some()
+        {
+            self.cancel_hover_preview();
+            return;
+        }
+
+        let hovered_entry = match next_hover {
+            HoverTarget::ListRow(pane_idx, row_idx) => {
+                self.workspace.panes.get(pane_idx).and_then(|pane| {
+                    let tab = pane.active();
+                    match tab.display_rows.get(row_idx) {
+                        Some(DisplayRow::Entry(e_idx)) => {
+                            tab.entries.get(*e_idx).filter(|e| !e.is_dir).map(|e| (pane_idx, *e_idx, e.full_path.clone()))
+                        }
+                        _ => None,
+                    }
+                })
+            }
+            HoverTarget::MillerRow(1, row_idx) => {
+                let tab = self.workspace.panes[0].active();
+                let visible = tab.miller_entry_indices();
+                visible.get(row_idx).and_then(|&e_idx| {
+                    tab.entries
+                        .get(e_idx)
+                        .filter(|e| !e.is_dir)
+                        .map(|e| (0usize, e_idx, e.full_path.clone()))
+                })
+            }
+            _ => None,
+        };
+
+        let Some((pane_idx, entry_idx, path)) = hovered_entry else {
+            self.cancel_hover_preview();
+            return;
+        };
+
+        // Already showing HoverCard for this exact file -> keep alive smoothly.
+        if self.quickview.is_hover_card() && self.quickview.target_path == path {
+            return;
+        }
+        let same_candidate = self
+            .quickview
+            .hover_candidate
+            .as_ref()
+            .is_some_and(|c| c.path == path);
+        if !same_candidate {
+            self.quickview.close_hover_only();
+            self.quickview.hover_candidate = Some(quickview::HoverCandidate {
+                pane_idx,
+                entry_idx,
+                path,
+                anchor_x: x,
+                anchor_y: y,
+            });
+            unsafe {
+                let _ = SetTimer(
+                    Some(self.hwnd),
+                    TIMER_HOVER_PREVIEW_ID,
+                    quickview::HOVER_PREVIEW_DEBOUNCE_MS,
+                    None,
+                );
+            }
+            self.hover_preview_timer_on = true;
+        } else if let Some(ref mut c) = self.quickview.hover_candidate {
+            c.anchor_x = x;
+            c.anchor_y = y;
+        }
+    }
+
+    fn fire_hover_preview_timer(&mut self) {
+        if self.hover_preview_timer_on {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_HOVER_PREVIEW_ID);
+            }
+            self.hover_preview_timer_on = false;
+        }
+        if !self.workspace.state.preview_on_hover || self.quickview.is_modal() {
+            return;
+        }
+        let Some(cand) = self.quickview.hover_candidate.as_ref() else {
+            return;
+        };
+        let (pane_idx, entry_idx, ax, ay) = (cand.pane_idx, cand.entry_idx, cand.anchor_x, cand.anchor_y);
+        let entry = self
+            .workspace
+            .panes
+            .get(pane_idx)
+            .and_then(|p| p.active().entries.get(entry_idx))
+            .cloned();
+        if let Some(e) = entry {
+            self.quickview.open_for_entry(
+                &e,
+                quickview::QuickViewMode::HoverCard {
+                    anchor_x: ax,
+                    anchor_y: ay,
+                },
+            );
+            self.mark_dirty();
+        }
+    }
+
+    fn handle_rbutton_down(&mut self, x: f32, y: f32) {
+        self.cancel_hover_preview();
+        self.right_drag_menu = None;
+        self.context_menu = None;
+        if self.workspace.ops.asking_job().is_some()
+            || self.workspace.batch_rename.is_some()
+            || self.workspace.inline_rename.is_some()
+            || self.quickview.is_modal()
+            || self.properties_overlay.is_some()
+            || self.treemap_overlay.is_some()
+        {
+            return;
+        }
+
+        // Miller Columns mode: right-click hit-test inside active Col 1.
+        if self.workspace.pane_mode == PaneMode::Miller {
+            let col1 = self.layout.miller_col_rects[1];
+            let body_y = col1.y + 28.0;
+            if col1.contains(x, y) && y >= body_y {
+                self.workspace.active_pane = 0;
+                let tab_mut = self.workspace.panes[0].active_mut();
+                let row = ((y - body_y + tab_mut.scroll_y) / LIST_ROW_H).floor();
+                let visible = tab_mut.miller_entry_indices();
+                if row >= 0.0 {
+                    if let Some(&e_idx) = visible.get(row as usize) {
+                        if !tab_mut.selected.contains(&e_idx) {
+                            tab_mut.select_single(e_idx);
+                        }
+                        self.mark_dirty();
+                        return;
+                    }
+                }
+                tab_mut.selected.clear();
+                self.mark_dirty();
+                return;
+            }
+        }
+
+        // Check if right-pressing over a file/folder row in any pane.
+        for pl in self.layout.pane_layouts.clone() {
+            if !pl.list_rect.contains(x, y) {
+                continue;
+            }
+            let tab = self.workspace.panes[pl.pane_idx].active();
+            if let Some(ViewHit::Entry { entry_idx, .. }) = hit_test_view(
+                pl.list_rect,
+                &tab.display_rows,
+                &pl.view_metrics,
+                tab.scroll_y,
+                x,
+                y,
+            ) {
+                self.workspace.active_pane = pl.pane_idx;
+                let tab_mut = self.workspace.panes[pl.pane_idx].active_mut();
+                if !tab_mut.selected.contains(&entry_idx) {
+                    tab_mut.select_single(entry_idx);
+                }
+                let sources: Vec<PathBuf> = tab_mut
+                    .selected
+                    .iter()
+                    .filter_map(|&idx| tab_mut.entries.get(idx))
+                    .map(|e| e.full_path.clone())
+                    .filter(|p| {
+                        let s = p.to_string_lossy();
+                        !s.starts_with("virtual://")
+                            && !s.starts_with("archive://")
+                            && !s.starts_with("mtp://")
+                    })
+                    .collect();
+                if !sources.is_empty() {
+                    self.right_drag = Some(shell_hooks::RightDragState::Pending {
+                        pane_idx: pl.pane_idx,
+                        sources,
+                        start_x: x,
+                        start_y: y,
+                    });
+                    unsafe {
+                        SetCapture(self.hwnd);
+                    }
+                }
+                self.mark_dirty();
+                return;
+            }
+            // Right-clicked empty folder background inside pane -> select pane & clear selection.
+            self.workspace.active_pane = pl.pane_idx;
+            self.workspace.panes[pl.pane_idx].active_mut().selected.clear();
+            self.mark_dirty();
+            return;
+        }
+    }
+
+    fn handle_rbutton_up(&mut self, x: f32, y: f32) {
+        let shift = is_key_down(VK_SHIFT);
+        if let Some(drag) = self.right_drag.take() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            if let shell_hooks::RightDragState::Dragging {
+                sources,
+                target_dir: Some(target_dir),
+                target_label,
+                ..
+            } = drag
+            {
+                self.right_drag_menu = Some(shell_hooks::RightDragMenu {
+                    anchor_x: x,
+                    anchor_y: y,
+                    sources,
+                    target_dir,
+                    target_label,
+                });
+                self.mark_dirty();
+                return;
+            }
+        }
+        if self.workspace.ops.asking_job().is_some()
+            || self.workspace.batch_rename.is_some()
+            || self.workspace.inline_rename.is_some()
+            || self.quickview.is_modal()
+            || self.properties_overlay.is_some()
+            || self.treemap_overlay.is_some()
+        {
+            return;
+        }
+        // Only open file/folder context menu inside content area.
+        if self.layout.content_rect.contains(x, y) {
+            self.open_context_menu_at(x, y, !shift);
+        }
+    }
+
+    fn keyboard_context_menu_anchor(&self) -> (f32, f32) {
+        let p = self.workspace.active_pane;
+        if let Some(pl) = self.layout.pane_layouts.get(p) {
+            return (pl.list_rect.x + 120.0, pl.list_rect.y + 44.0);
+        }
+        (self.layout.width_dip * 0.4, self.layout.height_dip * 0.35)
+    }
+
+    fn build_context_menu_context(&self) -> context_menu::ContextMenuContext {
+        let tab = self.workspace.active_tab();
+        let real_dir = self.active_real_dir();
+        let target_dir = real_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(&tab.path));
+        let mut selected_paths = Vec::new();
+        let mut selected_is_dir = Vec::new();
+        let mut idxs: Vec<usize> = tab.selected.iter().copied().collect();
+        idxs.sort_unstable();
+        for idx in idxs {
+            if let Some(entry) = tab.entries.get(idx) {
+                selected_paths.push(entry.full_path.clone());
+                selected_is_dir.push(entry.is_dir);
+            }
+        }
+        context_menu::ContextMenuContext {
+            target_dir,
+            selected_paths,
+            selected_is_dir,
+            is_real_fs: real_dir.is_some(),
+            clipboard_has_files: ops::clipboard_has_files(),
+            clipboard_has_image: ops::clipboard_has_image(),
+            undo_label: self.workspace.undo_journal.next_undo_label(),
+            redo_label: self.workspace.undo_journal.next_redo_label(),
+        }
+    }
+
+    fn open_context_menu_at(&mut self, x: f32, y: f32, allow_classic_default: bool) {
+        let ctx = self.build_context_menu_context();
+        if allow_classic_default
+            && self.workspace.state.show_full_windows_menu_on_right_click
+            && ctx.is_real_fs
+        {
+            let classic_paths = if ctx.selected_paths.is_empty() {
+                vec![ctx.target_dir.clone()]
+            } else {
+                ctx.selected_paths.clone()
+            };
+            queue_classic_windows_context_menu(self.hwnd, classic_paths);
+            return;
+        }
+        let w = self.layout.width_dip.max(640.0);
+        let h = self.layout.height_dip.max(400.0);
+        if ctx.selected_paths.is_empty() {
+            let shell_new = self.ctx_services.shell_new_snapshot();
+            let tools = self.ctx_services.tools_snapshot();
+            self.context_menu = Some(context_menu::Direct2DContextMenu::build_background(
+                ctx,
+                &self.workspace.state,
+                &shell_new,
+                &tools,
+                x,
+                y,
+                w,
+                h,
+            ));
+        } else {
+            let first_ext = ctx
+                .selected_paths
+                .first()
+                .and_then(|p| p.extension())
+                .map(|e| format!(".{}", e.to_string_lossy()));
+            let cached_ow = first_ext
+                .as_deref()
+                .and_then(|ext| self.ctx_services.cached_open_with(ext));
+            let sendto = self.ctx_services.sendto_snapshot();
+            let ext_gen = if ctx.is_real_fs {
+                self.ctx_services
+                    .request_extensions_async(ctx.selected_paths.clone(), first_ext)
+            } else {
+                0
+            };
+            self.context_menu = Some(context_menu::Direct2DContextMenu::build_selection(
+                ctx,
+                cached_ow.as_deref(),
+                &sendto,
+                ext_gen,
+                x,
+                y,
+                w,
+                h,
+            ));
+        }
+        self.mark_dirty();
+    }
+
+    fn open_properties_for_active(&mut self, tab_kind: properties::PropertiesTab) {
+        let Some(real_dir) = self.active_real_dir() else {
+            self.set_notice_timed("Properties require a filesystem item or folder");
+            return;
+        };
+        let target = {
+            let tab = self.workspace.active_tab();
+            let sel = tab.selected_paths();
+            sel.into_iter().next().unwrap_or(real_dir)
+        };
+        let clip = clipboard_get_text(self.hwnd).unwrap_or_default();
+        self.context_menu = None;
+        self.treemap_overlay = None;
+        self.properties_overlay = Some(properties::PropertiesOverlay::open(
+            target,
+            tab_kind,
+            &mut self.size_engine,
+            clip,
+            self.hwnd,
+            WM_FILES_PROPS_READY,
+        ));
+        self.mark_dirty();
+    }
+
+    fn open_treemap_for_active(&mut self) {
+        let Some(real_dir) = self.active_real_dir() else {
+            self.set_notice_timed("Disk usage treemap requires a filesystem folder");
+            return;
+        };
+        self.context_menu = None;
+        self.properties_overlay = None;
+        self.treemap_overlay = Some(properties::TreemapOverlay::open(
+            real_dir,
+            &mut self.size_engine,
+            self.hwnd,
+            WM_FILES_PROPS_READY,
+        ));
+        self.mark_dirty();
+    }
+
+    fn create_new_item_and_rename(&mut self, template: Option<&context_menu::ShellNewTemplate>) {
+        let Some(dir) = self.active_real_dir() else {
+            self.set_notice_timed("Cannot create new items in a virtual location");
+            return;
+        };
+        match context_menu::create_shell_new_item(&dir, template) {
+            Ok((created, is_dir)) => {
+                self.workspace
+                    .undo_journal
+                    .push(undo_rename::UndoEntry::CreateItem {
+                        path: created.clone(),
+                        is_dir,
+                    });
+                self.reload_all_panes();
+                let p = self.workspace.active_pane;
+                let tab = self.workspace.panes[p].active_mut();
+                if let Some(idx) = tab.entries.iter().position(|e| e.full_path == created) {
+                    tab.select_single(idx);
+                    if let Some(entry) = tab.entries.get(idx) {
+                        self.workspace.inline_rename =
+                            Some(undo_rename::InlineRenameState::start(
+                                p,
+                                idx,
+                                entry.full_path.clone(),
+                                entry.name.clone(),
+                                entry.is_dir,
+                            ));
+                    }
+                }
+                self.mark_layout_dirty();
+            }
+            Err(e) => self.set_notice_timed(e),
+        }
+    }
+
+    fn execute_context_menu_action(
+        &mut self,
+        action: context_menu::ContextAction,
+        ctx: context_menu::ContextMenuContext,
+    ) {
+        use context_menu::{CompressTargetKind, ContextAction, QuickToggleKind, StartFolderChoice};
+        match action {
+            ContextAction::NewFolder => self.create_new_item_and_rename(None),
+            ContextAction::NewFromTemplate(tpl) => self.create_new_item_and_rename(Some(&tpl)),
+            ContextAction::Paste => self.paste_into_active(false),
+            ContextAction::PasteVerifiedSha256 => self.paste_into_active(true),
+            ContextAction::PasteShortcut => {
+                if let Some(dst_dir) = self.active_real_dir() {
+                    if let Some((sources, _)) = ops::clipboard_get_files(self.hwnd) {
+                        match ops::paste_shortcuts(&sources, &dst_dir) {
+                            Ok(created) => {
+                                let count = created.len();
+                                if !created.is_empty() {
+                                    self.workspace
+                                        .undo_journal
+                                        .push(undo_rename::UndoEntry::CopyItems { created });
+                                }
+                                self.reload_all_panes();
+                                self.set_notice_timed(format!("Created {count} shortcut(s)"));
+                            }
+                            Err(e) => self.set_notice_timed(e),
+                        }
+                    }
+                }
+            }
+            ContextAction::PasteClipboardImagePng => {
+                if let Some(dst_dir) = self.active_real_dir() {
+                    match ops::paste_clipboard_image_as_png(self.hwnd, &dst_dir) {
+                        Ok(png_path) => {
+                            let name = png_path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "Clipboard.png".into());
+                            self.workspace.undo_journal.push(
+                                undo_rename::UndoEntry::CreateItem {
+                                    path: png_path,
+                                    is_dir: false,
+                                },
+                            );
+                            self.reload_all_panes();
+                            self.set_notice_timed(format!("Saved clipboard image as {name}"));
+                        }
+                        Err(e) => self.set_notice_timed(e),
+                    }
+                }
+            }
+            ContextAction::Undo => self.run_undo(),
+            ContextAction::Redo => self.run_redo(),
+            ContextAction::LaunchTerminal(kind) => {
+                let dir = ctx
+                    .selected_paths
+                    .first()
+                    .and_then(|p| {
+                        if p.is_dir() {
+                            Some(p.clone())
+                        } else {
+                            p.parent().map(Path::to_path_buf)
+                        }
+                    })
+                    .unwrap_or_else(|| ctx.target_dir.clone());
+                let tools = self.ctx_services.tools_snapshot();
+                if let Err(e) = context_menu::launch_terminal_or_editor(&dir, kind, &tools) {
+                    self.set_notice_timed(e);
+                }
+            }
+            ContextAction::SetViewMode(mode) => self.set_view_mode(mode),
+            ContextAction::SetIconSize(sz) => {
+                self.workspace.state.icon_size_dip = sz;
+                self.set_view_mode(ViewMode::Icons);
+            }
+            ContextAction::SetSortColumn(col) => {
+                self.workspace.state.sort_column = col;
+                let st = self.workspace.state.clone();
+                for pane in &mut self.workspace.panes {
+                    pane.active_mut().resort(&st);
+                }
+                self.save_state_now();
+                self.mark_layout_dirty();
+            }
+            ContextAction::SetSortAscending(asc) => {
+                self.workspace.state.sort_ascending = asc;
+                let st = self.workspace.state.clone();
+                for pane in &mut self.workspace.panes {
+                    pane.active_mut().resort(&st);
+                }
+                self.save_state_now();
+                self.mark_layout_dirty();
+            }
+            ContextAction::SetGroupBy(gb) => {
+                self.workspace.state.group_by = gb;
+                for pane in &mut self.workspace.panes {
+                    pane.active_mut().rebuild_rows(gb);
+                }
+                self.save_state_now();
+                self.mark_layout_dirty();
+            }
+            ContextAction::QuickToggle(kind) => {
+                let st = &mut self.workspace.state;
+                match kind {
+                    QuickToggleKind::PreviewOnHover => st.preview_on_hover = !st.preview_on_hover,
+                    QuickToggleKind::HiddenItems => {
+                        st.show_hidden = !st.show_hidden;
+                        self.save_state_now();
+                        self.reload_all_panes();
+                        return;
+                    }
+                    QuickToggleKind::FileExtensions => {
+                        st.show_extensions = !st.show_extensions;
+                    }
+                    QuickToggleKind::SingleWindow => {
+                        st.open_folders_in_single_window = !st.open_folders_in_single_window;
+                    }
+                    QuickToggleKind::AutoFolderSizes => {
+                        st.auto_folder_sizes = !st.auto_folder_sizes;
+                        self.save_state_now();
+                        self.reload_all_panes();
+                        return;
+                    }
+                    QuickToggleKind::OpenZipWithDefaultApp => {
+                        st.open_zip_with_default_app = !st.open_zip_with_default_app;
+                    }
+                    QuickToggleKind::ConfirmRecycleDelete => {
+                        st.confirm_recycle_delete = !st.confirm_recycle_delete;
+                    }
+                    QuickToggleKind::FullWindowsMenuOnRightClick => {
+                        st.show_full_windows_menu_on_right_click =
+                            !st.show_full_windows_menu_on_right_click;
+                        if st.show_full_windows_menu_on_right_click {
+                            self.set_notice_timed(
+                                "Windows classic right-click enabled (Shift+Right-Click opens Prisma menu)",
+                            );
+                        }
+                    }
+                }
+                self.save_state_now();
+                self.mark_layout_dirty();
+            }
+            ContextAction::SetStartFolder(choice) => {
+                let target = match choice {
+                    StartFolderChoice::CurrentFolder => self.workspace.active_tab().path.clone(),
+                    StartFolderChoice::ThisPc => path_nav::VIRTUAL_THIS_PC.to_string(),
+                    StartFolderChoice::Downloads => "shell:Downloads".to_string(),
+                    StartFolderChoice::Desktop => "shell:Desktop".to_string(),
+                };
+                self.workspace.state.start_folder = target.clone();
+                self.save_state_now();
+                self.set_notice_timed(format!("Start folder set to {target}"));
+            }
+            ContextAction::CalculateFolderSizes => {
+                let p = self.workspace.active_pane;
+                let dirs: Vec<PathBuf> = self.workspace.panes[p]
+                    .active()
+                    .entries
+                    .iter()
+                    .filter(|e| e.is_dir)
+                    .map(|e| e.full_path.clone())
+                    .collect();
+                for d in dirs {
+                    self.size_engine.request_fallback(p, d);
+                }
+                self.set_notice_timed("Calculating folder sizes…");
+            }
+            ContextAction::Refresh => self.refresh_active_pane(),
+            ContextAction::OpenTreemap => self.open_treemap_for_active(),
+            ContextAction::Open => {
+                let p = self.workspace.active_pane;
+                let tab = self.workspace.panes[p].active();
+                let target_idx = tab
+                    .focused_entry
+                    .or_else(|| tab.selected.iter().next().copied());
+                if let Some(idx) = target_idx {
+                    self.open_or_activate_entry(p, idx);
+                }
+            }
+            ContextAction::OpenInNewTab => {
+                if let Some(first) = ctx.selected_paths.first() {
+                    let target = if archive::is_supported_archive_path(first) {
+                        archive::format_archive_uri(first, "")
+                    } else {
+                        first.to_string_lossy().into_owned()
+                    };
+                    let p = self.workspace.active_pane;
+                    self.workspace.open_new_tab(
+                        p,
+                        Some(&target),
+                        None,
+                        Some(&self.drivefs),
+                        &mut self.size_engine,
+                    );
+                    self.sync_watchers();
+                    self.mark_layout_dirty();
+                }
+            }
+            ContextAction::OpenInSecondaryPane => {
+                if let Some(first) = ctx.selected_paths.first() {
+                    if self.workspace.pane_mode != PaneMode::DualPane {
+                        self.workspace
+                            .toggle_dual_pane(Some(&self.drivefs), &mut self.size_engine);
+                    }
+                    let dst_pane = 1 - self.workspace.active_pane.min(1);
+                    let target = if archive::is_supported_archive_path(first) {
+                        archive::format_archive_uri(first, "")
+                    } else {
+                        first.to_string_lossy().into_owned()
+                    };
+                    self.workspace.navigate_pane(
+                        dst_pane,
+                        &target,
+                        true,
+                        Some(&self.drivefs),
+                        &mut self.size_engine,
+                    );
+                    self.sync_watchers();
+                    self.mark_layout_dirty();
+                }
+            }
+            ContextAction::OpenWithApp(prog) => {
+                if let Some(first) = ctx.selected_paths.first() {
+                    if let Err(e) = context_menu::launch_open_with_handler(&prog, first) {
+                        self.set_notice_timed(e);
+                    }
+                }
+            }
+            ContextAction::OpenWithChooseAnother => {
+                if let Some(first) = ctx.selected_paths.first() {
+                    let p = first.to_string_lossy().into_owned();
+                    if let Err(e) = context_menu::shell_execute_verb(&p, None, None, Some("openas"))
+                    {
+                        self.set_notice_timed(e);
+                    }
+                }
+            }
+            ContextAction::RunAsAdmin => {
+                if let Some(first) = ctx.selected_paths.first() {
+                    let p = first.to_string_lossy().into_owned();
+                    let dir = first.parent().map(|d| d.to_string_lossy().into_owned());
+                    if let Err(e) =
+                        context_menu::shell_execute_verb(&p, None, dir.as_deref(), Some("runas"))
+                    {
+                        self.set_notice_timed(e);
+                    }
+                }
+            }
+            ContextAction::SetAsDesktopBackground => {
+                if let Some(first) = ctx.selected_paths.first() {
+                    match context_menu::set_desktop_wallpaper(first) {
+                        Ok(()) => self.set_notice_timed("Desktop background updated"),
+                        Err(e) => self.set_notice_timed(e),
+                    }
+                }
+            }
+            ContextAction::MountVirtualDisk => {
+                if let Some(first) = ctx.selected_paths.first().cloned() {
+                    let name = first
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "disk image".into());
+                    let hwnd_raw = self.hwnd.0 as usize;
+                    let slot = std::sync::Arc::clone(&self.sidebar.async_action_notice);
+                    let nav_q = std::sync::Arc::clone(&self.async_nav_queue);
+                    self.set_notice_timed(format!("Mounting {name}…"));
+                    let _ = std::thread::Builder::new()
+                        .name("prisma-ctx-mount".into())
+                        .spawn(move || {
+                            let msg = match archive::mount_disk_image(&first) {
+                                Ok(Some(drive)) => {
+                                    if let Ok(mut g) = nav_q.lock() {
+                                        g.push_back(drive.clone());
+                                    }
+                                    format!("Mounted {name} at {drive}")
+                                }
+                                Ok(None) => format!("Mounted {name}"),
+                                Err(e) => format!("Mount failed: {e}"),
+                            };
+                            if let Ok(mut g) = slot.lock() {
+                                *g = Some(msg);
+                            }
+                            if hwnd_raw != 0 {
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        Some(HWND(hwnd_raw as *mut c_void)),
+                                        WM_FILES_ASYNC_ACTION_DONE,
+                                        WPARAM(10),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                        });
+                }
+            }
+            ContextAction::Cut => self.copy_or_cut_selected(true),
+            ContextAction::Copy => self.copy_or_cut_selected(false),
+            ContextAction::CopyAsPath => {
+                let text = ctx
+                    .selected_paths
+                    .iter()
+                    .map(|p| format!("\"{}\"", p.to_string_lossy()))
+                    .collect::<Vec<_>>()
+                    .join("\r\n");
+                if !text.is_empty() && clipboard_set_text(self.hwnd, &text) {
+                    self.set_notice_timed("Copied path(s) to clipboard");
+                }
+            }
+            ContextAction::CopyPosixWslPath => {
+                let text = ctx
+                    .selected_paths
+                    .iter()
+                    .map(|p| context_menu::to_posix_wsl_path(p))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !text.is_empty() && clipboard_set_text(self.hwnd, &text) {
+                    self.set_notice_timed("Copied POSIX / WSL path(s) to clipboard");
+                }
+            }
+            ContextAction::SharePrismaP2p => {
+                if let Some(first) = ctx.selected_paths.first() {
+                    let arg = format!("--share-file={}", first.to_string_lossy());
+                    match std::env::current_exe().and_then(|exe| {
+                        std::process::Command::new(exe).arg(&arg).spawn()
+                    }) {
+                        Ok(_) => self.set_notice_timed("Handed off to Prisma P2P Share"),
+                        Err(e) => self.set_notice_timed(format!("Prisma Share launch failed: {e}")),
+                    }
+                }
+            }
+            ContextAction::ShareWindowsNearby => {
+                if !ctx.selected_paths.is_empty() {
+                    if !context_menu::show_windows_share_sheet(self.hwnd, &ctx.selected_paths) {
+                        queue_classic_windows_context_menu(self.hwnd, ctx.selected_paths);
+                    }
+                }
+            }
+            ContextAction::CreateShortcut => {
+                if !ctx.selected_paths.is_empty() {
+                    match ops::paste_shortcuts(&ctx.selected_paths, &ctx.target_dir) {
+                        Ok(created) => {
+                            let n = created.len();
+                            if !created.is_empty() {
+                                self.workspace
+                                    .undo_journal
+                                    .push(undo_rename::UndoEntry::CopyItems { created });
+                            }
+                            self.reload_all_panes();
+                            self.set_notice_timed(format!("Created {n} shortcut(s)"));
+                        }
+                        Err(e) => self.set_notice_timed(e),
+                    }
+                }
+            }
+            ContextAction::SendToDesktopShortcut => {
+                let desktop = path_nav::resolve_shell_uri("shell:Desktop")
+                    .map(PathBuf::from)
+                    .or_else(|| std::env::var("USERPROFILE").ok().map(|u| PathBuf::from(u).join("Desktop")));
+                if let Some(desk_dir) = desktop {
+                    match ops::paste_shortcuts(&ctx.selected_paths, &desk_dir) {
+                        Ok(created) => {
+                            self.set_notice_timed(format!(
+                                "Sent {} shortcut(s) to Desktop",
+                                created.len()
+                            ));
+                        }
+                        Err(e) => self.set_notice_timed(e),
+                    }
+                }
+            }
+            ContextAction::SendToTarget(target_lnk) => {
+                let params = ctx
+                    .selected_paths
+                    .iter()
+                    .map(|p| format!("\"{}\"", p.to_string_lossy()))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let tgt = target_lnk.to_string_lossy().into_owned();
+                if let Err(e) = context_menu::shell_execute_verb(&tgt, Some(&params), None, None) {
+                    self.set_notice_timed(e);
+                }
+            }
+            ContextAction::CreateSymlink | ContextAction::CreateHardlink => {
+                let hard = matches!(action, ContextAction::CreateHardlink);
+                if let Some(first) = ctx.selected_paths.first() {
+                    match context_menu::create_fs_link(first, hard) {
+                        Ok((created, is_dir)) => {
+                            self.workspace
+                                .undo_journal
+                                .push(undo_rename::UndoEntry::CreateItem {
+                                    path: created,
+                                    is_dir,
+                                });
+                            self.reload_all_panes();
+                            self.set_notice_timed(if hard {
+                                "Created NTFS hardlink"
+                            } else {
+                                "Created symbolic link"
+                            });
+                        }
+                        Err(e) => self.set_notice_timed(e),
+                    }
+                }
+            }
+            ContextAction::Rename => self.start_rename_action(),
+            ContextAction::DeleteRecycle => self.start_delete_action(false),
+            ContextAction::DeletePrismaProtected => self.start_delete_action(true),
+            ContextAction::CompressTo(kind) => {
+                let sources = ctx.selected_paths.clone();
+                if sources.is_empty() {
+                    return;
+                }
+                let stem = if sources.len() == 1 {
+                    sources[0]
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "Archive".into())
+                } else {
+                    ctx.target_dir
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "Archive".into())
+                };
+                let ext = match kind {
+                    CompressTargetKind::Zip => ".zip",
+                    CompressTargetKind::SevenZip => ".7z",
+                    CompressTargetKind::TarGz => ".tar.gz",
+                };
+                let dst = context_menu::next_collision_safe_path(&ctx.target_dir, &stem, ext);
+                let hwnd_raw = self.hwnd.0 as usize;
+                let slot = std::sync::Arc::clone(&self.sidebar.async_action_notice);
+                let dst_name = dst
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "archive".into());
+                self.set_notice_timed(format!("Compressing to {dst_name}…"));
+                let _ = std::thread::Builder::new()
+                    .name("prisma-ctx-compress".into())
+                    .spawn(move || {
+                        let res = match kind {
+                            CompressTargetKind::Zip => {
+                                archive::create_zip_multicore(&sources, &dst).map(|_| ())
+                            }
+                            CompressTargetKind::SevenZip => {
+                                archive::create_7z_archive(&sources, &dst)
+                            }
+                            CompressTargetKind::TarGz => {
+                                archive::create_tar_archive(&sources, &dst, true).map(|_| ())
+                            }
+                        };
+                        let msg = match res {
+                            Ok(()) => format!("Created {dst_name}"),
+                            Err(e) => format!("Compression failed: {e}"),
+                        };
+                        if let Ok(mut g) = slot.lock() {
+                            *g = Some(msg);
+                        }
+                        if hwnd_raw != 0 {
+                            unsafe {
+                                let _ = PostMessageW(
+                                    Some(HWND(hwnd_raw as *mut c_void)),
+                                    WM_FILES_ASYNC_ACTION_DONE,
+                                    WPARAM(11),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    });
+            }
+            ContextAction::ExtractHere | ContextAction::ExtractToStem => {
+                let to_stem = matches!(action, ContextAction::ExtractToStem);
+                if let Some(arch) = ctx
+                    .selected_paths
+                    .iter()
+                    .find(|p| archive::is_supported_archive_path(p))
+                    .cloned()
+                {
+                    let dst = if to_stem {
+                        let stem = arch
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "Extracted".into());
+                        ctx.target_dir.join(stem)
+                    } else {
+                        ctx.target_dir.clone()
+                    };
+                    let hwnd_raw = self.hwnd.0 as usize;
+                    let slot = std::sync::Arc::clone(&self.sidebar.async_action_notice);
+                    self.set_notice_timed("Extracting archive…");
+                    let _ = std::thread::Builder::new()
+                        .name("prisma-ctx-extract".into())
+                        .spawn(move || {
+                            let msg = match archive::extract_archive_all(&arch, &dst) {
+                                Ok(n) => format!("Extracted {n} item(s)"),
+                                Err(e) => format!("Extract failed: {e}"),
+                            };
+                            if let Ok(mut g) = slot.lock() {
+                                *g = Some(msg);
+                            }
+                            if hwnd_raw != 0 {
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        Some(HWND(hwnd_raw as *mut c_void)),
+                                        WM_FILES_ASYNC_ACTION_DONE,
+                                        WPARAM(12),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                        });
+                }
+            }
+            ContextAction::ComputeHash(algo) => {
+                if let Some(first) = ctx.selected_paths.first().cloned() {
+                    let prev_clip = clipboard_get_text(self.hwnd).unwrap_or_default();
+                    let hwnd_raw = self.hwnd.0 as usize;
+                    let slot = std::sync::Arc::clone(&self.sidebar.async_action_notice);
+                    self.set_notice_timed(format!("Computing {}…", algo.label()));
+                    let _ = std::thread::Builder::new()
+                        .name("prisma-ctx-hash".into())
+                        .spawn(move || {
+                            let cancel = std::sync::atomic::AtomicBool::new(false);
+                            let pct = std::sync::atomic::AtomicU32::new(0);
+                            let msg = match properties::compute_file_hashes_sync(
+                                &first, &cancel, &pct,
+                            ) {
+                                Ok(digests) => {
+                                    let clip_cmp =
+                                        properties::match_clipboard_hash(&prev_clip, &digests);
+                                    let hex = match algo {
+                                        properties::HashAlgo::Sha256 => &digests.sha256,
+                                        properties::HashAlgo::Blake3 => &digests.blake3,
+                                        properties::HashAlgo::Md5 => &digests.md5,
+                                    };
+                                    let _ = clipboard_set_text(HWND::default(), hex);
+                                    let short = &hex[..hex.len().min(16)];
+                                    match clip_cmp {
+                                        properties::ClipboardHashMatch::Matched(m)
+                                            if m == algo =>
+                                        {
+                                            format!(
+                                                "{} ({short}…) — Matches Clipboard ✓",
+                                                algo.label()
+                                            )
+                                        }
+                                        properties::ClipboardHashMatch::Mismatch => format!(
+                                            "{} ({short}…) copied — Mismatch vs Clipboard ✕",
+                                            algo.label()
+                                        ),
+                                        _ => format!("{} copied: {short}…", algo.label()),
+                                    }
+                                }
+                                Err(e) => format!("Checksum failed: {e}"),
+                            };
+                            if let Ok(mut g) = slot.lock() {
+                                *g = Some(msg);
+                            }
+                            if hwnd_raw != 0 {
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        Some(HWND(hwnd_raw as *mut c_void)),
+                                        WM_FILES_ASYNC_ACTION_DONE,
+                                        WPARAM(13),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                        });
+                }
+            }
+            ContextAction::VerifySignature => {
+                self.open_properties_for_active(properties::PropertiesTab::Hashes);
+            }
+            ContextAction::PrismaAddToDriveBackup => {
+                if let Some(first) = ctx.selected_paths.first() {
+                    let arg = format!("--backup-drive={}", first.to_string_lossy());
+                    match std::env::current_exe().and_then(|exe| {
+                        std::process::Command::new(exe).arg(&arg).spawn()
+                    }) {
+                        Ok(_) => self.set_notice_timed("Handed off to Prisma Google Drive Backup"),
+                        Err(e) => self.set_notice_timed(format!("Backup handoff failed: {e}")),
+                    }
+                }
+            }
+            ContextAction::PrismaCloudPinLocal | ContextAction::PrismaCloudFreeSpace => {
+                let pin_local = matches!(action, ContextAction::PrismaCloudPinLocal);
+                let paths = ctx.selected_paths.clone();
+                let hwnd_raw = self.hwnd.0 as usize;
+                let slot = std::sync::Arc::clone(&self.sidebar.async_action_notice);
+                self.set_notice_timed(if pin_local {
+                    "Pinning cloud item(s) locally…"
+                } else {
+                    "Freeing up local cloud space…"
+                });
+                let _ = std::thread::Builder::new()
+                    .name("prisma-ctx-cfapi".into())
+                    .spawn(move || {
+                        let msg = match context_menu::cfapi_set_cloud_state(&paths, pin_local) {
+                            Ok(n) => {
+                                if pin_local {
+                                    format!("Pinned {n} cloud item(s) on this device")
+                                } else {
+                                    format!("Freed local space for {n} cloud item(s)")
+                                }
+                            }
+                            Err(e) => format!("Cloud state: {e}"),
+                        };
+                        if let Ok(mut g) = slot.lock() {
+                            *g = Some(msg);
+                        }
+                        if hwnd_raw != 0 {
+                            unsafe {
+                                let _ = PostMessageW(
+                                    Some(HWND(hwnd_raw as *mut c_void)),
+                                    WM_FILES_ASYNC_ACTION_DONE,
+                                    WPARAM(14),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    });
+            }
+            ContextAction::PrismaFileLocksmith => {
+                self.open_properties_for_active(properties::PropertiesTab::VersionsLocksmith);
+            }
+            ContextAction::PrismaLinkExeToGameProfile => {
+                if let Some(first) = ctx.selected_paths.first() {
+                    match context_menu::link_exe_to_prisma_game_profile(first) {
+                        Ok(msg) => self.set_notice_timed(msg),
+                        Err(e) => self.set_notice_timed(e),
+                    }
+                }
+            }
+            ContextAction::InvokeShellExtension {
+                generation,
+                cmd_offset,
+            } => {
+                self.ctx_services
+                    .invoke_extension_async(generation, cmd_offset, self.hwnd);
+            }
+            ContextAction::Properties => {
+                self.open_properties_for_active(properties::PropertiesTab::General);
+            }
+            ContextAction::ShowMoreOptions => {
+                let paths = if ctx.selected_paths.is_empty() {
+                    vec![ctx.target_dir]
+                } else {
+                    ctx.selected_paths
+                };
+                queue_classic_windows_context_menu(self.hwnd, paths);
+            }
+        }
+    }
+
+    fn resolve_drop_target_at(&self, x: f32, y: f32) -> Option<(PathBuf, String)> {
+        // 1. Sidebar folder or drive node.
+        if self.layout.sidebar_rect.contains(x, y) {
+            for row in &self.layout.sidebar_rows {
+                if row.bounds.contains(x, y) {
+                    if let Some(ref p) = row.node.target_path {
+                        let pb = PathBuf::from(p);
+                        if pb.is_dir() {
+                            return Some((pb, row.node.label.clone()));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Pane tab pill -> drop into that tab's directory.
+        for pl in &self.layout.pane_layouts {
+            for (t_idx, tr) in pl.tab_rects.iter().enumerate() {
+                if tr.contains(x, y) {
+                    if let Some(tab) = self.workspace.panes[pl.pane_idx].tabs.get(t_idx) {
+                        let pb = PathBuf::from(&tab.path);
+                        if pb.is_dir() {
+                            return Some((pb, tab.title.clone()));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Folder row/card inside a pane OR empty space in a pane.
+        for pl in &self.layout.pane_layouts {
+            if pl.list_rect.contains(x, y) {
+                let tab = self.workspace.panes[pl.pane_idx].active();
+                if let Some(ViewHit::Entry { entry_idx, .. }) = hit_test_view(
+                    pl.list_rect,
+                    &tab.display_rows,
+                    &pl.view_metrics,
+                    tab.scroll_y,
+                    x,
+                    y,
+                ) {
+                    if let Some(entry) = tab.entries.get(entry_idx) {
+                        if entry.is_dir && entry.full_path.is_dir() {
+                            return Some((entry.full_path.clone(), entry.name.clone()));
+                        }
+                    }
+                }
+                let pane_dir = PathBuf::from(&tab.path);
+                if pane_dir.is_dir() {
+                    return Some((pane_dir, tab.title.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    fn execute_right_drag_action(
+        &mut self,
+        act: shell_hooks::RightDragAction,
+        sources: Vec<PathBuf>,
+        target_dir: PathBuf,
+        target_label: &str,
+    ) {
+        match act {
+            shell_hooks::RightDragAction::Cancel => {}
+            shell_hooks::RightDragAction::CopyHere => {
+                let opts = ops::TransferOptions {
+                    is_move: false,
+                    ..Default::default()
+                };
+                match self
+                    .workspace
+                    .ops
+                    .enqueue_transfer(sources, target_dir, opts, self.hwnd, WM_FILES_XFER_DONE)
+                {
+                    Ok(_) => {
+                        self.ensure_xfer_timer(true);
+                        self.set_notice_timed(format!("Copying into {target_label}…"));
+                        self.mark_layout_dirty();
+                    }
+                    Err(e) => self.set_notice_timed(e),
+                }
+            }
+            shell_hooks::RightDragAction::MoveHere => {
+                let opts = ops::TransferOptions {
+                    is_move: true,
+                    ..Default::default()
+                };
+                match self
+                    .workspace
+                    .ops
+                    .enqueue_transfer(sources, target_dir, opts, self.hwnd, WM_FILES_XFER_DONE)
+                {
+                    Ok(_) => {
+                        self.ensure_xfer_timer(true);
+                        self.set_notice_timed(format!("Moving into {target_label}…"));
+                        self.mark_layout_dirty();
+                    }
+                    Err(e) => self.set_notice_timed(e),
+                }
+            }
+            shell_hooks::RightDragAction::CreateShortcutHere => {
+                match ops::paste_shortcuts(&sources, &target_dir) {
+                    Ok(created) => {
+                        let count = created.len();
+                        self.workspace
+                            .undo_journal
+                            .push(undo_rename::UndoEntry::CopyItems { created });
+                        self.set_notice_timed(format!("Created {count} shortcut(s) in {target_label}"));
+                        self.reload_all_panes();
+                    }
+                    Err(e) => self.set_notice_timed(e),
+                }
+            }
+            shell_hooks::RightDragAction::CreateSymlinkHere => {
+                match shell_hooks::create_symlinks(&sources, &target_dir) {
+                    Ok(created) => {
+                        let count = created.len();
+                        self.workspace
+                            .undo_journal
+                            .push(undo_rename::UndoEntry::CopyItems { created });
+                        self.set_notice_timed(format!(
+                            "Created {count} symbolic link(s) in {target_label}"
+                        ));
+                        self.reload_all_panes();
+                    }
+                    Err(e) => self.set_notice_timed(e),
+                }
+            }
+        }
+    }
+
+    fn sync_active_folder_to_file_dialog(&mut self) {
+        let cur_path = self.workspace.active_tab().path.clone();
+        let target_dir = PathBuf::from(&cur_path);
+        if !target_dir.is_dir() {
+            self.set_notice_timed("Navigate to a real folder before syncing to Open/Save dialog");
+            self.mark_dirty();
+            return;
+        }
+        let dialogs = shell_hooks::find_open_file_dialogs();
+        let Some(first) = dialogs.into_iter().next() else {
+            self.set_notice_timed("No open Windows Open/Save dialog found");
+            self.mark_dirty();
+            return;
+        };
+        let dlg_hwnd_raw = first.hwnd.0 as usize;
+        let dlg_title = first.title.clone();
+        let hwnd_raw = self.hwnd.0 as usize;
+        let slot = std::sync::Arc::clone(&self.sidebar.async_action_notice);
+        self.set_notice_timed(format!("Syncing folder to \"{dlg_title}\"…"));
+        let _ = std::thread::Builder::new()
+            .name("prisma-files-dialog-sync".into())
+            .spawn(move || {
+                let msg = match shell_hooks::sync_path_to_file_dialog(
+                    HWND(dlg_hwnd_raw as *mut c_void),
+                    &target_dir,
+                ) {
+                    Ok(title) => format!("Synced folder to \"{title}\""),
+                    Err(e) => format!("Dialog sync failed: {e}"),
+                };
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(msg);
+                }
+                if hwnd_raw != 0 {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(hwnd_raw as *mut c_void)),
+                            WM_FILES_ASYNC_ACTION_DONE,
+                            WPARAM(9),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            });
+    }
+
+    fn sync_pad_timer(&mut self) {
+        let desired_ms = if !self.window_active {
+            0
+        } else if !crate::sys::pads::local_list().is_empty() {
+            16
+        } else {
+            500
+        };
+        if desired_ms == self.pad_timer_ms {
+            return;
+        }
+        if self.pad_timer_ms != 0 {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_PAD_ID);
+            }
+        }
+        if desired_ms != 0 {
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_PAD_ID, desired_ms, None);
+            }
+        }
+        self.pad_timer_ms = desired_ms;
+    }
+
+    fn poll_and_dispatch_gamepad(&mut self) {
+        if !self.window_active {
+            return;
+        }
+        // Drain pending pads events so the queue never grows unbounded.
+        let _ = crate::sys::pads::take_events();
+        self.sync_pad_timer();
+
+        let events = self.gamepad_nav.poll_connected(std::time::Instant::now());
+        if events.is_empty() {
+            return;
+        }
+        for ev in events {
+            self.handle_gamepad_event(ev);
+        }
+        self.mark_dirty();
+    }
+
+    fn handle_gamepad_event(&mut self, ev: shell_hooks::GamepadEvent) {
+        use crate::sys::nav::Cmd;
+        match ev {
+            shell_hooks::GamepadEvent::Nav(Cmd::Wake) => {
+                self.mark_dirty();
+            }
+            shell_hooks::GamepadEvent::ToggleQuickView => {
+                self.toggle_quickview_for_active_selection();
+            }
+            shell_hooks::GamepadEvent::ContextMenu => {
+                if self.context_menu.is_some() {
+                    self.context_menu = None;
+                } else {
+                    let (ax, ay) = self.keyboard_context_menu_anchor();
+                    self.open_context_menu_at(ax, ay, false);
+                }
+                self.mark_dirty();
+            }
+            shell_hooks::GamepadEvent::ScrollY(dy) => {
+                if self.quickview.is_modal() {
+                    let _ = self.quickview.scroll_by(dy);
+                } else if self.gamepad_nav.sidebar_focused {
+                    let max_s = (self.layout.sidebar_content_h - self.layout.sidebar_rect.h).max(0.0);
+                    self.sidebar_scroll_y = (self.sidebar_scroll_y + dy).clamp(0.0, max_s);
+                } else {
+                    let p = self.workspace.active_pane;
+                    if let Some(pl) = self.layout.pane_layouts.get(p) {
+                        let max_s = (pl.view_metrics.total_height - pl.list_rect.h).max(0.0);
+                        let tab = self.workspace.panes[p].active_mut();
+                        tab.scroll_y = (tab.scroll_y + dy).clamp(0.0, max_s);
+                        self.thumbs.begin_viewport_pass();
+                    }
+                }
+            }
+            shell_hooks::GamepadEvent::Nav(Cmd::Move(dir)) => {
+                if self.context_menu.is_some() {
+                    let vk_code = match dir {
+                        0 => 0x25u16, // Left
+                        1 => 0x26u16, // Up
+                        2 => 0x27u16, // Right
+                        _ => 0x28u16, // Down
+                    };
+                    let w = self.layout.width_dip;
+                    let h = self.layout.height_dip;
+                    if let Some(ref mut cm) = self.context_menu {
+                        let _ = cm.on_key(vk_code, w, h);
+                    }
+                } else if let Some(ref mut prop) = self.properties_overlay {
+                    if dir == 0 || dir == 2 {
+                        let cur = properties::PropertiesTab::ALL
+                            .iter()
+                            .position(|&t| t == prop.active_tab)
+                            .unwrap_or(0);
+                        let n = properties::PropertiesTab::ALL.len();
+                        let next = if dir == 0 { (cur + n - 1) % n } else { (cur + 1) % n };
+                        prop.active_tab = properties::PropertiesTab::ALL[next];
+                        prop.scroll_y = 0.0;
+                    }
+                } else if self.gamepad_nav.sidebar_focused {
+                    let count = self.layout.sidebar_rows.len();
+                    if count > 0 {
+                        match dir {
+                            1 => {
+                                self.gamepad_nav.sidebar_focus_idx =
+                                    self.gamepad_nav.sidebar_focus_idx.saturating_sub(1);
+                            }
+                            3 => {
+                                self.gamepad_nav.sidebar_focus_idx =
+                                    (self.gamepad_nav.sidebar_focus_idx + 1).min(count - 1);
+                            }
+                            2 => {
+                                self.gamepad_nav.sidebar_focused = false;
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if self.step_active_pane_selection_dir(dir, false) {
+                    self.refresh_quickview_from_active_selection();
+                }
+            }
+            shell_hooks::GamepadEvent::Nav(Cmd::Ok) => {
+                if self.context_menu.is_some() {
+                    let w = self.layout.width_dip;
+                    let h = self.layout.height_dip;
+                    let (_, close, act) = self
+                        .context_menu
+                        .as_mut()
+                        .map(|m| m.on_key(0x0D, w, h))
+                        .unwrap_or((false, false, None));
+                    if close {
+                        let ctx_opt = self.context_menu.take().map(|m| m.ctx);
+                        if let (Some(action), Some(ctx)) = (act, ctx_opt) {
+                            self.execute_context_menu_action(action, ctx);
+                        }
+                    }
+                } else if self.workspace.ops.pending_delete_confirm.is_some() {
+                    if let Some(confirm) = self.workspace.ops.pending_delete_confirm.take() {
+                        self.execute_confirmed_delete(confirm);
+                    }
+                    self.mark_layout_dirty();
+                } else if self.quickview.is_modal() {
+                    if matches!(self.quickview.content, quickview::QuickViewContent::Archive(_)) {
+                        let target = self.quickview.target_path.clone();
+                        self.quickview.close();
+                        self.open_archive_path_inline(&target);
+                    } else if !self.quickview.target_is_cloud_only {
+                        let target = self.quickview.target_path.clone();
+                        self.quickview.close();
+                        launch_path_shell_execute(&target);
+                    }
+                } else if self.gamepad_nav.sidebar_focused {
+                    if let Some(row) = self
+                        .layout
+                        .sidebar_rows
+                        .get(self.gamepad_nav.sidebar_focus_idx)
+                    {
+                        if let Some(ref target) = row.node.target_path {
+                            let target_c = target.clone();
+                            let p = self.workspace.active_pane;
+                            self.workspace.navigate_pane(
+                                p,
+                                &target_c,
+                                true,
+                                Some(&self.drivefs),
+                                &mut self.size_engine,
+                            );
+                            self.sync_watchers();
+                            self.gamepad_nav.sidebar_focused = false;
+                            self.mark_layout_dirty();
+                        }
+                    }
+                } else {
+                    let p = self.workspace.active_pane;
+                    if let Some(idx) = self.workspace.panes[p].active().focused_entry {
+                        self.open_or_activate_entry(p, idx);
+                    }
+                }
+            }
+            shell_hooks::GamepadEvent::Nav(Cmd::Back) => {
+                if self.context_menu.is_some() {
+                    let w = self.layout.width_dip;
+                    let h = self.layout.height_dip;
+                    let (_, close, _) = self
+                        .context_menu
+                        .as_mut()
+                        .map(|m| m.on_key(0x1B, w, h))
+                        .unwrap_or((false, true, None));
+                    if close {
+                        self.context_menu = None;
+                    }
+                } else if self.properties_overlay.is_some() {
+                    self.properties_overlay = None;
+                } else if self.treemap_overlay.is_some() {
+                    self.treemap_overlay = None;
+                } else if self.right_drag_menu.is_some() {
+                    self.right_drag_menu = None;
+                } else if self.quickview.is_open() {
+                    self.quickview.close();
+                } else if self.workspace.ops.asking_job().is_some() {
+                    self.handle_conflict_action(ops::ConflictAction::Cancel);
+                } else if self.workspace.batch_rename.is_some() {
+                    self.workspace.batch_rename = None;
+                } else if self.workspace.ops.pending_delete_confirm.is_some() {
+                    self.workspace.ops.pending_delete_confirm = None;
+                    self.mark_layout_dirty();
+                } else if self.gamepad_nav.sidebar_focused {
+                    self.gamepad_nav.sidebar_focused = false;
+                } else {
+                    let p = self.workspace.active_pane;
+                    if self.workspace.go_back(p, Some(&self.drivefs), &mut self.size_engine) {
+                        self.sync_watchers();
+                        self.mark_layout_dirty();
+                    }
+                }
+            }
+            shell_hooks::GamepadEvent::Nav(Cmd::Page(delta)) => {
+                // Cycle focus between Sidebar <-> Pane 1 <-> Pane 2 (DualPane).
+                let dual = self.workspace.pane_mode == PaneMode::DualPane;
+                if delta > 0 {
+                    if self.gamepad_nav.sidebar_focused {
+                        self.gamepad_nav.sidebar_focused = false;
+                        self.workspace.active_pane = 0;
+                    } else if dual && self.workspace.active_pane == 0 {
+                        self.workspace.active_pane = 1;
+                    } else if self.workspace.state.sidebar_visible {
+                        self.gamepad_nav.sidebar_focused = true;
+                    } else {
+                        self.workspace.active_pane = 0;
+                    }
+                } else if self.gamepad_nav.sidebar_focused {
+                    self.gamepad_nav.sidebar_focused = false;
+                    self.workspace.active_pane = if dual { 1 } else { 0 };
+                } else if dual && self.workspace.active_pane == 1 {
+                    self.workspace.active_pane = 0;
+                } else if self.workspace.state.sidebar_visible {
+                    self.gamepad_nav.sidebar_focused = true;
+                } else if dual {
+                    self.workspace.active_pane = 1;
+                }
+                self.mark_layout_dirty();
+            }
+            shell_hooks::GamepadEvent::Nav(Cmd::Tab(delta)) => {
+                let p = self.workspace.active_pane;
+                let pane = &mut self.workspace.panes[p];
+                if pane.tabs.len() > 1 {
+                    let n = pane.tabs.len();
+                    pane.active_tab = if delta > 0 {
+                        (pane.active_tab + 1) % n
+                    } else {
+                        (pane.active_tab + n - 1) % n
+                    };
+                    self.sync_watchers();
+                    self.mark_layout_dirty();
+                }
+            }
+            shell_hooks::GamepadEvent::Nav(Cmd::Hide) => {}
         }
     }
 
@@ -3401,10 +6693,15 @@ pub(crate) fn compute_layout_for_frame(
     rx -= dual_w;
     l.btn_dual = rect(rx, pill_y, dual_w, pill_h);
 
+    rx -= 6.0;
+    let sync_w = 58.0;
+    rx -= sync_w;
+    l.btn_dialog_sync = rect(rx, pill_y, sync_w, pill_h);
+
     // Primary pane tab strip strictly bounded to `tabs_start_x .. max_tabs_right`.
     let tabs_start_x = 42.0;
     let plus_w = 26.0;
-    let max_tabs_right = (l.btn_dual.x - 8.0).max(tabs_start_x + 48.0);
+    let max_tabs_right = (l.btn_dialog_sync.x - 8.0).max(tabs_start_x + 48.0);
     let avail_for_tabs = (max_tabs_right - tabs_start_x - plus_w - 4.0).max(32.0);
     let p0_tabs = ws.panes[0].tabs.len().max(1);
     let tab_w = (avail_for_tabs / p0_tabs as f32).min(196.0).max(24.0);
@@ -3429,7 +6726,7 @@ pub(crate) fn compute_layout_for_frame(
     let p0_new_tab = rect(tx.min(max_tabs_right - plus_w), 8.0, plus_w, 24.0);
     let p0_strip_clip = rect(tabs_start_x, 0.0, (max_tabs_right - tabs_start_x).max(0.0), TAB_BAR_H);
     let drag_x = p0_new_tab.right() + 4.0;
-    l.caption_drag_rect = rect(drag_x, 0.0, (l.btn_dual.x - drag_x - 4.0).max(0.0), TAB_BAR_H);
+    l.caption_drag_rect = rect(drag_x, 0.0, (l.btn_dialog_sync.x - drag_x - 4.0).max(0.0), TAB_BAR_H);
 
     // Row 2: Navigation + Breadcrumb / Ctrl+L bar + Filter + GroupBy + 4-View Segmented Pill.
     l.nav_bar_rect = rect(0.0, TAB_BAR_H, w, NAV_BAR_H);
@@ -3547,19 +6844,33 @@ pub(crate) fn compute_layout_for_frame(
 
     l.content_rect = rect(sidebar_w, content_top, (w - sidebar_w).max(120.0), content_h);
 
-    if ws.active_transfer.is_some() {
+    if ws.ops.primary_active().is_some() {
         let by = l.status_bar_rect.y + 3.0;
         let bh = STATUS_BAR_H - 6.0;
         l.xfer_cancel_rect = rect(w - 64.0, by, 56.0, bh);
         l.xfer_pause_rect = rect(l.xfer_cancel_rect.x - 62.0, by, 58.0, bh);
     }
 
+    // Inset pane area when the inline Delete Confirmation or Protected Erase Progress banner is visible
+    // so the banner never overlaps Details column headers, DualPane tabs, or row 0!
+    let banner_inset = if ws.ops.pending_delete_confirm.is_some() || ws.ops.active_erase.is_some() {
+        44.0f32
+    } else {
+        0.0f32
+    };
+    let pane_area = rect(
+        l.content_rect.x,
+        l.content_rect.y + banner_inset,
+        l.content_rect.w,
+        (l.content_rect.h - banner_inset).max(40.0),
+    );
+
     // Pane layouts (Single, DualPane, Miller).
     match ws.pane_mode {
         PaneMode::Single => {
             let mut pl = build_pane_layout(
                 0,
-                l.content_rect,
+                pane_area,
                 false,
                 &ws.panes[0],
                 &ws.state,
@@ -3573,16 +6884,16 @@ pub(crate) fn compute_layout_for_frame(
             l.pane_layouts.push(pl);
         }
         PaneMode::DualPane => {
-            let min_pane = 140.0f32.min((l.content_rect.w - SPLITTER_W) * 0.45);
-            let left_w = ((l.content_rect.w - SPLITTER_W) * ws.split_ratio)
-                .clamp(min_pane, (l.content_rect.w - SPLITTER_W - min_pane).max(min_pane));
-            let r0 = rect(l.content_rect.x, l.content_rect.y, left_w, l.content_rect.h);
-            l.splitter_rect = rect(r0.right(), l.content_rect.y, SPLITTER_W, l.content_rect.h);
+            let min_pane = 140.0f32.min((pane_area.w - SPLITTER_W) * 0.45);
+            let left_w = ((pane_area.w - SPLITTER_W) * ws.split_ratio)
+                .clamp(min_pane, (pane_area.w - SPLITTER_W - min_pane).max(min_pane));
+            let r0 = rect(pane_area.x, pane_area.y, left_w, pane_area.h);
+            l.splitter_rect = rect(r0.right(), pane_area.y, SPLITTER_W, pane_area.h);
             let r1 = rect(
                 l.splitter_rect.right(),
-                l.content_rect.y,
-                (l.content_rect.right() - l.splitter_rect.right()).max(100.0),
-                l.content_rect.h,
+                pane_area.y,
+                (pane_area.right() - l.splitter_rect.right()).max(100.0),
+                pane_area.h,
             );
             let mut pl0 = build_pane_layout(
                 0,
@@ -3612,13 +6923,13 @@ pub(crate) fn compute_layout_for_frame(
             }
         }
         PaneMode::Miller => {
-            let cw = l.content_rect.w / 3.0;
+            let cw = pane_area.w / 3.0;
             for i in 0..3 {
                 l.miller_col_rects[i] = rect(
-                    l.content_rect.x + i as f32 * cw,
-                    l.content_rect.y,
+                    pane_area.x + i as f32 * cw,
+                    pane_area.y,
                     cw,
-                    l.content_rect.h,
+                    pane_area.h,
                 );
             }
             let mut pl0 = build_pane_layout(
@@ -3967,6 +7278,14 @@ pub(crate) fn draw_files_frame(
 
     draw_pill_btn(
         canvas,
+        layout.btn_dialog_sync,
+        "Dialog",
+        false,
+        hover == HoverTarget::DialogSyncBtn,
+        pal,
+    );
+    draw_pill_btn(
+        canvas,
         layout.btn_dual,
         "F3 Dual",
         ws.pane_mode == PaneMode::DualPane,
@@ -4184,6 +7503,8 @@ pub(crate) fn draw_files_frame(
                         &ws.state,
                         snap,
                         thumbs,
+                        &ws.cut_paths,
+                        ws.inline_rename.as_mut(),
                         recycle_confirm,
                         is_active_pane && ws.pane_mode == PaneMode::DualPane,
                         pal,
@@ -4212,6 +7533,29 @@ pub(crate) fn draw_files_frame(
 
     // 5. Bottom Status Bar + Non-Blocking F5/F6 Transfer Pill.
     draw_status_bar(canvas, layout, ws, pal, hover);
+
+    // 5b. Inline Delete Confirmation / Protected Erase Progress Banner (top of content area).
+    if let Some(ref confirm) = ws.ops.pending_delete_confirm {
+        let bl = ops::compute_ops_banner_layout(layout.content_rect);
+        ops::draw_delete_confirm_banner(
+            canvas,
+            &bl,
+            confirm,
+            hover == HoverTarget::OpsBannerPrimary,
+            hover == HoverTarget::OpsBannerSecondary,
+            pal,
+        );
+    } else if let Some(ref er) = ws.ops.active_erase {
+        let bl = ops::compute_ops_banner_layout(layout.content_rect);
+        ops::draw_erase_progress_banner(
+            canvas,
+            &bl,
+            er,
+            hover == HoverTarget::OpsBannerPrimary,
+            hover == HoverTarget::OpsBannerSecondary,
+            pal,
+        );
+    }
 
     // 6. Floating Popovers (drawn on top of all content).
     if let Some(ref pop) = ws.breadcrumb_popover {
@@ -4268,6 +7612,137 @@ pub(crate) fn draw_files_frame(
                 Weight::Semibold,
             );
         }
+    }
+
+    // 7. Interactive Modals (Conflict Resolution Modal > Batch Rename Studio Modal).
+    if let Some(job) = ws.ops.asking_job() {
+        if let Some((_seq, conflict_path)) = job.current_conflict() {
+            let cl = ops::compute_conflict_modal_layout(ctx.width_dip, ctx.height_dip);
+            let hov_act = match hover {
+                HoverTarget::ConflictModal(a) => Some(a),
+                _ => None,
+            };
+            ops::draw_conflict_modal(
+                canvas,
+                ctx.width_dip,
+                ctx.height_dip,
+                &cl,
+                &conflict_path,
+                ws.ops.conflict_apply_all,
+                hov_act,
+                pal,
+            );
+        }
+    } else if let Some(ref mut modal) = ws.batch_rename {
+        let bl = undo_rename::compute_batch_rename_layout(ctx.width_dip, ctx.height_dip);
+        let hov_hit = match hover {
+            HoverTarget::BatchRename(h) => Some(h),
+            _ => None,
+        };
+        undo_rename::draw_batch_rename_modal(
+            canvas,
+            ctx.width_dip,
+            ctx.height_dip,
+            &bl,
+            modal,
+            hov_hit,
+            pal,
+        );
+    }
+}
+
+/// Phase 3B Overlay Renderer: subtle matte gamepad legend pill in status bar, QuickView HoverCard
+/// & Full Modal, Right-Button Drag ghost badge, and Right-Button Drag popup menu.
+#[allow(clippy::too_many_arguments)]
+fn draw_files_phase3b_overlays(
+    canvas: &Canvas,
+    ctx: &ShellFrameCtx,
+    layout: &FilesLayout,
+    ws: &FilesWorkspace,
+    quickview: &mut quickview::QuickViewEngine,
+    right_drag: Option<&shell_hooks::RightDragState>,
+    right_drag_menu: Option<&shell_hooks::RightDragMenu>,
+    gamepad_nav: &shell_hooks::GamepadNavigator,
+    hover: HoverTarget,
+    pal: &ResolvedShellPalette,
+) {
+    // 1. Subtle matte controller focus ring in sidebar + status bar legend pill on `Cmd::Wake`.
+    if gamepad_nav.sidebar_focused && ws.state.sidebar_visible {
+        if let Some(row) = layout.sidebar_rows.get(gamepad_nav.sidebar_focus_idx) {
+            if row.bounds.bottom() >= layout.sidebar_rect.y
+                && row.bounds.y <= layout.sidebar_rect.bottom()
+            {
+                canvas.round_line(row.bounds.inset(1.0), 5.0, pal.accent.alpha(0.85), 1.5);
+            }
+        }
+    }
+    if gamepad_nav.legend_visible() && ws.ops.primary_active().is_none() {
+        let sb = layout.status_bar_rect;
+        let legend = gamepad_nav.legend_text();
+        let lw = (measure_raw(legend, 10.5, Weight::Semibold) + 18.0).min((sb.w * 0.56).max(160.0));
+        let pill = rect(sb.right() - lw - 10.0, sb.y + 3.0, lw, sb.h - 6.0);
+        canvas.round(pill, 5.0, pal.card.alpha(0.90));
+        canvas.round_line(pill, 5.0, pal.accent.alpha(0.45), 1.0);
+        canvas.text_raw(
+            pill.inset_xy(8.0, 0.0),
+            legend,
+            10.5,
+            pal.text2,
+            Align::Center,
+            Weight::Semibold,
+        );
+    }
+
+    // 2. QuickView (HoverCard or Full Space Modal).
+    if quickview.is_open() {
+        let hov_qv = match hover {
+            HoverTarget::QuickView(hit) => Some(hit),
+            _ => None,
+        };
+        quickview.draw(canvas, ctx.width_dip, ctx.height_dip, pal, hov_qv);
+    }
+
+    // 3. Right-Button Drag ghost badge.
+    if let Some(drag) = right_drag {
+        shell_hooks::draw_right_drag_ghost(canvas, drag, pal);
+    }
+
+    // 4. Right-Button Drag popup menu (topmost).
+    if let Some(menu) = right_drag_menu {
+        let hov_act = match hover {
+            HoverTarget::RightDragMenuItem(act) => Some(act),
+            _ => None,
+        };
+        shell_hooks::draw_right_drag_menu(canvas, menu, ctx.width_dip, ctx.height_dip, hov_act, pal);
+    }
+}
+
+/// Renders Phase 3C overlays (`0 ms` Treemap, Multi-Tab Properties, `< 4 ms` Cascading Context Menu).
+pub(crate) fn draw_files_phase3c_overlays(
+    canvas: &Canvas,
+    ctx: &ShellFrameCtx,
+    treemap: Option<&mut properties::TreemapOverlay>,
+    props: Option<&properties::PropertiesOverlay>,
+    context_menu: Option<&context_menu::Direct2DContextMenu>,
+    hover: HoverTarget,
+    pal: &ResolvedShellPalette,
+) {
+    if let Some(tm) = treemap {
+        let hov = match hover {
+            HoverTarget::Treemap(h) => h,
+            _ => properties::TreemapHit::None,
+        };
+        tm.draw(canvas, ctx.width_dip, ctx.height_dip, pal, hov);
+    }
+    if let Some(prop) = props {
+        let hov = match hover {
+            HoverTarget::Properties(h) => h,
+            _ => properties::PropertiesHit::None,
+        };
+        prop.draw(canvas, ctx.width_dip, ctx.height_dip, pal, hov);
+    }
+    if let Some(cm) = context_menu {
+        cm.draw(canvas, pal);
     }
 }
 
@@ -4453,6 +7928,8 @@ fn draw_pane_content(
     state: &FilesState,
     snap: &SidebarSnapshot,
     thumbs: &mut ThumbnailEngine,
+    cut_paths: &std::collections::HashSet<String>,
+    inline_rename: Option<&mut undo_rename::InlineRenameState>,
     recycle_confirm: bool,
     highlight_active_border: bool,
     pal: &ResolvedShellPalette,
@@ -4536,20 +8013,37 @@ fn draw_pane_content(
                 &pl.col_rects,
                 &pl.col_visible,
                 tab,
+                pl.pane_idx,
                 hov_row,
+                cut_paths,
+                inline_rename,
+                state.show_extensions,
                 thumbs,
                 pal,
             ),
-            ViewMode::List => {
-                draw_view_list(canvas, pl.list_rect, &pl.view_metrics, tab, hov_row, pal)
-            }
+            ViewMode::List => draw_view_list(
+                canvas,
+                pl.list_rect,
+                &pl.view_metrics,
+                tab,
+                pl.pane_idx,
+                hov_row,
+                cut_paths,
+                inline_rename,
+                state.show_extensions,
+                pal,
+            ),
             ViewMode::Icons => draw_view_icons(
                 canvas,
                 pl.list_rect,
                 &pl.view_metrics,
                 state.icon_size_dip,
                 tab,
+                pl.pane_idx,
                 hov_row,
+                cut_paths,
+                inline_rename,
+                state.show_extensions,
                 thumbs,
                 pal,
             ),
@@ -4558,7 +8052,11 @@ fn draw_pane_content(
                 pl.list_rect,
                 &pl.view_metrics,
                 tab,
+                pl.pane_idx,
                 hov_row,
+                cut_paths,
+                inline_rename,
+                state.show_extensions,
                 thumbs,
                 pal,
             ),
@@ -4601,7 +8099,7 @@ fn draw_pane_content(
 fn draw_miller_columns(
     canvas: &Canvas,
     layout: &FilesLayout,
-    ws: &FilesWorkspace,
+    ws: &mut FilesWorkspace,
     pal: &ResolvedShellPalette,
     hover: HoverTarget,
 ) {
@@ -4641,6 +8139,7 @@ fn draw_miller_columns(
         }
     }
 
+    let show_ext = ws.state.show_extensions;
     // Clip each column strictly to its stationary bounds before applying slide X offset!
     draw_miller_list_col(
         canvas,
@@ -4649,6 +8148,7 @@ fn draw_miller_columns(
         slide * 0.35,
         &ws.miller.parent_entries,
         ws.miller.parent_scroll_y,
+        show_ext,
         |e| normalize_display_path(&e.full_path.to_string_lossy()).eq_ignore_ascii_case(&tab.path),
         pal,
         hover,
@@ -4671,21 +8171,33 @@ fn draw_miller_columns(
         );
         let sel = tab.selected.contains(&e_idx) || tab.focused_entry == Some(e_idx);
         let hov = hover == HoverTarget::MillerRow(1, row_idx);
+        let is_cut = views::is_cut_entry(entry, &ws.cut_paths);
         if sel {
             canvas.round(r, 5.0, pal.accent_pill_bg);
         } else if hov {
             canvas.round(r, 5.0, pal.card_hover.alpha(0.7));
         }
         let (ic, col) = entry_matte_icon(entry, pal);
-        draw_matte_icon(canvas, ic, r.x + 6.0, y + 6.0, 15.0, col);
-        canvas.text_raw(
-            rect(r.x + 26.0, y, (r.w - 42.0).max(20.0), LIST_ROW_H),
-            &entry.name,
-            12.0,
-            if sel { pal.accent } else { pal.text },
-            Align::Left,
-            if entry.is_dir { Weight::Semibold } else { Weight::Regular },
-        );
+        draw_matte_icon(canvas, ic, r.x + 6.0, y + 6.0, 15.0, views::dim_if_cut(col, is_cut));
+        let lbl_r = rect(r.x + 26.0, y, (r.w - 42.0).max(20.0), LIST_ROW_H);
+        if ws
+            .inline_rename
+            .as_ref()
+            .is_some_and(|rn| rn.pane_idx == 0 && rn.entry_idx == e_idx)
+        {
+            if let Some(ref mut rn) = ws.inline_rename {
+                views::draw_inline_rename_overlay(canvas, lbl_r, rn, pal);
+            }
+        } else {
+            canvas.text_raw(
+                lbl_r,
+                entry.display_name(show_ext),
+                12.0,
+                views::dim_if_cut(if sel { pal.accent } else { pal.text }, is_cut),
+                Align::Left,
+                if entry.is_dir { Weight::Semibold } else { Weight::Regular },
+            );
+        }
         if entry.is_dir {
             canvas.text_raw(
                 rect(r.right() - 16.0, y, 14.0, LIST_ROW_H),
@@ -4709,6 +8221,7 @@ fn draw_miller_columns(
             slide,
             &ws.miller.child_entries,
             ws.miller.child_scroll_y,
+            show_ext,
             |_| false,
             pal,
             hover,
@@ -4754,6 +8267,7 @@ fn draw_miller_columns(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn draw_miller_list_col(
     canvas: &Canvas,
     col_idx: usize,
@@ -4761,6 +8275,7 @@ fn draw_miller_list_col(
     slide_x: f32,
     entries: &[FsEntry],
     scroll_y: f32,
+    show_extensions: bool,
     is_selected: impl Fn(&FsEntry) -> bool,
     pal: &ResolvedShellPalette,
     hover: HoverTarget,
@@ -4782,7 +8297,7 @@ fn draw_miller_list_col(
         draw_matte_icon(canvas, ic, r.x + 6.0, y + 6.0, 15.0, col);
         canvas.text_raw(
             rect(r.x + 26.0, y, (r.w - 42.0).max(20.0), LIST_ROW_H),
-            &entry.name,
+            entry.display_name(show_extensions),
             12.0,
             if sel { pal.accent } else { pal.text },
             Align::Left,
@@ -4833,8 +8348,13 @@ fn draw_status_bar(
             left_text.push_str(msg);
         }
     }
+    let left_max_w = if ws.ops.primary_active().is_some() {
+        (layout.xfer_pause_rect.x - 260.0).max(120.0)
+    } else {
+        (sb.w - 24.0).max(160.0)
+    };
     canvas.text_raw(
-        rect(12.0, sb.y, (sb.w * 0.58).max(160.0), sb.h),
+        rect(12.0, sb.y, left_max_w, sb.h),
         &left_text,
         11.0,
         pal.text2,
@@ -4842,15 +8362,17 @@ fn draw_status_bar(
         Weight::Regular,
     );
 
-    if let Some(ref job) = ws.active_transfer {
+    if let Some(job) = ws.ops.primary_active() {
         let frac = job.progress_fraction();
         let pct = (frac * 100.0).round() as u32;
         let op = if job.is_move { "Move" } else { "Copy" };
         let done_f = job.state.files_done.load(Ordering::Relaxed);
         let tot_f = job.state.files.load(Ordering::Relaxed).max(job.src_count as u32);
-        let pill_w = 210.0;
+        let queued_n = ws.ops.pending_queue.len();
+        let extra_active = ws.ops.active.len().saturating_sub(1);
+        let pill_w = 236.0;
         let pill_r = rect(
-            (layout.xfer_pause_rect.x - pill_w - 8.0).max(sb.w * 0.52),
+            (layout.xfer_pause_rect.x - pill_w - 8.0).max(sb.w * 0.50),
             sb.y + 3.0,
             pill_w,
             sb.h - 6.0,
@@ -4864,7 +8386,10 @@ fn draw_status_bar(
             );
         }
         canvas.round_line(pill_r, 5.0, pal.accent.alpha(0.55), 1.0);
-        let label = format!("{op} {pct}% ({done_f}/{tot_f})");
+        let mut label = format!("{op} {pct}% ({done_f}/{tot_f})");
+        if queued_n > 0 || extra_active > 0 {
+            label.push_str(&format!(" +{}/{}q", extra_active, queued_n));
+        }
         canvas.text_raw(
             pill_r.inset_xy(8.0, 0.0),
             &label,
@@ -5043,6 +8568,17 @@ unsafe extern "system" fn files_wnd_proc(
             let active = (wparam.0 & 0xFFFF) != 0;
             with_files_host_reentrant_safe(hwnd, |h| {
                 h.window_active = active;
+                crate::sys::pads::set_live(active);
+                if !active {
+                    h.cancel_hover_preview();
+                    h.context_menu = None;
+                    h.right_drag_menu = None;
+                    h.gamepad_nav.reset_inputs();
+                } else if let Some(ref mut prop) = h.properties_overlay {
+                    let clip = clipboard_get_text(hwnd).unwrap_or_default();
+                    prop.refresh_clipboard(clip);
+                }
+                h.sync_pad_timer();
                 h.mark_dirty();
                 h.paint();
             });
@@ -5104,6 +8640,7 @@ unsafe extern "system" fn files_wnd_proc(
         WM_MOUSELEAVE_MSG => {
             with_files_host_reentrant_safe(hwnd, |h| {
                 h.tracking_mouse_leave = false;
+                h.cancel_hover_preview();
                 if h.hover_target != HoverTarget::None {
                     h.hover_target = HoverTarget::None;
                     h.mark_dirty();
@@ -5151,9 +8688,28 @@ unsafe extern "system" fn files_wnd_proc(
             });
             LRESULT(0)
         }
+        WM_RBUTTONDOWN => {
+            with_files_host_reentrant_safe(hwnd, |h| {
+                let (x, y) = h.dip_point_from_lparam(lparam);
+                h.handle_rbutton_down(x, y);
+                h.paint();
+            });
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            with_files_host_reentrant_safe(hwnd, |h| {
+                let (x, y) = h.dip_point_from_lparam(lparam);
+                h.handle_rbutton_up(x, y);
+                h.paint();
+            });
+            LRESULT(0)
+        }
         WM_XBUTTONDOWN => {
             let xbtn = ((wparam.0 >> 16) & 0xFFFF) as u16;
             with_files_host_reentrant_safe(hwnd, |h| {
+                if h.has_modal_overlay() {
+                    return;
+                }
                 let p = h.workspace.active_pane;
                 let changed = if xbtn == XBUTTON1 {
                     h.workspace.go_back(p, Some(&h.drivefs), &mut h.size_engine)
@@ -5214,6 +8770,13 @@ unsafe extern "system" fn files_wnd_proc(
             with_files_host_reentrant_safe(hwnd, |h| {
                 if let Some(pane) = h.workspace.panes.get_mut(pane_idx) {
                     if pane.active().id == tab_id {
+                        if h.workspace
+                            .inline_rename
+                            .as_ref()
+                            .is_some_and(|rn| rn.pane_idx == pane_idx)
+                        {
+                            h.workspace.inline_rename = None;
+                        }
                         let path = pane.active().path.clone();
                         h.size_engine.invalidate_under(&path);
                         pane.active_mut().reload(
@@ -5309,70 +8872,167 @@ unsafe extern "system" fn files_wnd_proc(
             });
             LRESULT(0)
         }
+        WM_FILES_QUICKVIEW_READY => {
+            with_files_host_reentrant_safe(hwnd, |h| {
+                let updated = h.quickview.drain_ready();
+                // lparam == 1 signals audio playback ended; always repaint Play/Stop pill!
+                if updated || lparam.0 == 1 {
+                    h.mark_dirty();
+                    h.paint();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_FILES_CTX_EXT_READY => {
+            with_files_host_reentrant_safe(hwnd, |h| {
+                if let Some(msg) = h.ctx_services.take_invoke_notice() {
+                    h.set_notice_timed(msg);
+                }
+                let gen = wparam.0 as u64;
+                if gen > 0 {
+                    if let Some(items) = h.ctx_services.take_ready_extensions(gen) {
+                        let open_with_apps = h
+                            .context_menu
+                            .as_ref()
+                            .and_then(|cm| cm.ctx.selected_paths.first())
+                            .and_then(|p| p.extension())
+                            .map(|e| format!(".{}", e.to_string_lossy()))
+                            .and_then(|ext| h.ctx_services.cached_open_with(&ext));
+                        let w = h.layout.width_dip;
+                        let hi = h.layout.height_dip;
+                        if let Some(ref mut cm) = h.context_menu {
+                            if cm.apply_async_extensions(
+                                gen,
+                                &items,
+                                open_with_apps.as_deref(),
+                                w,
+                                hi,
+                            ) {
+                                h.mark_dirty();
+                                h.paint();
+                            }
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_FILES_PROPS_READY => {
+            with_files_host_reentrant_safe(hwnd, |h| {
+                if let Some(ref mut tm) = h.treemap_overlay {
+                    let _ = tm.drain_async_updates();
+                }
+                h.mark_dirty();
+                h.paint();
+            });
+            LRESULT(0)
+        }
+        WM_FILES_CLASSIC_MENU => {
+            // Run blocking Win32 `TrackPopupMenuEx` OUTSIDE `with_files_host_reentrant_safe` so
+            // re-entrant `WM_PAINT`/`WM_SIZE`/`WM_TIMER`/`WM_DESTROY` never see `FILES_HOST == None`!
+            let paths = PENDING_CLASSIC_MENU_PATHS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+            if !paths.is_empty() {
+                if let Err(e) = context_menu::open_classic_windows_context_menu(hwnd, &paths) {
+                    with_files_host_reentrant_safe(hwnd, |h| {
+                        h.set_notice_timed(e);
+                        h.paint();
+                    });
+                }
+            }
+            LRESULT(0)
+        }
+        x if x == crate::sys::pads::WM_PADS => {
+            with_files_host_reentrant_safe(hwnd, |h| {
+                h.poll_and_dispatch_gamepad();
+                h.paint();
+            });
+            LRESULT(0)
+        }
         WM_FILES_ASYNC_ACTION_DONE => {
             with_files_host_reentrant_safe(hwnd, |h| {
                 if let Some(msg) = h.sidebar.take_action_notice() {
                     h.set_notice_timed(msg);
                 }
-                // Refresh recycle bin / drives after restore, empty, or BitLocker unlock.
+                if let Ok(mut g) = h.async_undo_queue.lock() {
+                    while let Some(entry) = g.pop_front() {
+                        if wparam.0 == 10 {
+                            // Fresh async Recycle Bin delete: clear stale redo stack.
+                            h.workspace.undo_journal.push(entry);
+                        } else {
+                            // Undo/Redo worker rollback or inverse push: preserve redo stack.
+                            h.workspace.undo_journal.push_undo_raw(entry);
+                        }
+                    }
+                }
+                if let Ok(mut g) = h.async_redo_queue.lock() {
+                    while let Some(entry) = g.pop_front() {
+                        h.workspace.undo_journal.push_redo_raw(entry);
+                    }
+                }
+                let nav_targets: Vec<String> = h
+                    .async_nav_queue
+                    .lock()
+                    .map(|mut g| g.drain(..).collect())
+                    .unwrap_or_default();
+                for target_drive in nav_targets {
+                    let p = h.workspace.active_pane;
+                    h.workspace.navigate_pane(
+                        p,
+                        &target_drive,
+                        true,
+                        Some(&h.drivefs),
+                        &mut h.size_engine,
+                    );
+                    h.sync_watchers();
+                }
+                if let Some(ref mut er) = h.workspace.ops.active_erase {
+                    er.join_if_finished();
+                }
+                // Refresh recycle bin / drives and all panes after delete, erase, restore, mount, or unlock.
                 h.sidebar.trigger_refresh(
                     hwnd,
                     WM_FILES_SIDEBAR_READY,
                     h.workspace.state.pinned_smb_shares.clone(),
                 );
-                for p_idx in 0..h.workspace.panes.len() {
-                    let p = h.workspace.panes[p_idx].active().path.clone();
-                    if is_recycle_bin_path(&p) || is_this_pc_path(&p) {
-                        h.workspace.panes[p_idx].active_mut().reload(
-                            p_idx,
-                            &h.workspace.state,
-                            Some(&h.drivefs),
-                            &mut h.size_engine,
-                        );
-                    }
+                h.reload_all_panes();
+                h.sync_taskbar_progress();
+                if !h.workspace.ops.has_running_work() {
+                    h.ensure_xfer_timer(false);
                 }
-                h.mark_layout_dirty();
                 h.paint();
             });
             LRESULT(0)
         }
         WM_FILES_XFER_DONE => {
             with_files_host_reentrant_safe(hwnd, |h| {
-                h.ensure_xfer_timer(false);
-                if let Some(mut job) = h.workspace.active_transfer.take() {
-                    job.join_if_finished();
-                    let phase = job.state.phase.load(Ordering::Relaxed);
-                    let ok = job.state.ok_files.load(Ordering::Relaxed);
-                    let cloud_skipped = job.state.cloud_skipped.load(Ordering::Relaxed);
-                    let err_count = job
-                        .state
-                        .errors
-                        .lock()
-                        .map_or(0, |e| e.len());
-                    let msg = match phase {
+                let completed = h.workspace.ops.reap_and_promote(hwnd, WM_FILES_XFER_DONE);
+                for sum in completed {
+                    if let Some(entry) = sum.undo_entry {
+                        h.workspace.undo_journal.push(entry);
+                    }
+                    let msg = match sum.phase {
                         crate::sys::copy::CANCELED => "Transfer canceled".to_string(),
                         crate::sys::copy::NO_SPACE => {
                             "Transfer stopped: not enough disk space".to_string()
                         }
-                        _ if err_count > 0 || cloud_skipped > 0 => format!(
-                            "Transfer done: {ok} ok, {err_count} errors, {cloud_skipped} cloud skipped"
+                        _ if sum.err_count > 0 || sum.cloud_skipped > 0 => format!(
+                            "Transfer done: {} ok, {} errors, {} cloud skipped",
+                            sum.ok_files, sum.err_count, sum.cloud_skipped
                         ),
-                        _ => format!("Transfer complete ({ok} files)"),
+                        _ => format!(
+                            "{} complete ({} files)",
+                            if sum.is_move { "Move" } else { "Copy" },
+                            sum.ok_files
+                        ),
                     };
                     h.set_notice_timed(msg);
-                    for p_idx in 0..h.workspace.panes.len() {
-                        let path = h.workspace.panes[p_idx].active().path.clone();
-                        h.size_engine.invalidate_under(&path);
-                        h.workspace.panes[p_idx].active_mut().reload(
-                            p_idx,
-                            &h.workspace.state,
-                            Some(&h.drivefs),
-                            &mut h.size_engine,
-                        );
-                    }
-                    h.mark_layout_dirty();
-                    h.paint();
                 }
+                if !h.workspace.ops.has_running_work() {
+                    h.ensure_xfer_timer(false);
+                }
+                h.sync_taskbar_progress();
+                h.reload_all_panes();
+                h.paint();
             });
             LRESULT(0)
         }
@@ -5385,12 +9045,18 @@ unsafe extern "system" fn files_wnd_proc(
                     h.mark_dirty();
                     h.paint();
                 } else if wparam.0 == TIMER_XFER_ID {
-                    let done = h
-                        .workspace
-                        .active_transfer
-                        .as_ref()
-                        .is_none_or(TransferJob::is_finished);
-                    if done {
+                    // Fallback reap in case a WM_FILES_XFER_DONE wakeup raced with thread teardown.
+                    let reaped = h.workspace.ops.reap_and_promote(hwnd, WM_FILES_XFER_DONE);
+                    if !reaped.is_empty() {
+                        for sum in reaped {
+                            if let Some(entry) = sum.undo_entry {
+                                h.workspace.undo_journal.push(entry);
+                            }
+                        }
+                        h.reload_all_panes();
+                    }
+                    h.sync_taskbar_progress();
+                    if !h.workspace.ops.has_running_work() {
                         h.ensure_xfer_timer(false);
                     }
                     h.mark_dirty();
@@ -5400,6 +9066,12 @@ unsafe extern "system" fn files_wnd_proc(
                     h.notice_timer_on = false;
                     h.workspace.status_notice = None;
                     h.mark_dirty();
+                    h.paint();
+                } else if wparam.0 == TIMER_HOVER_PREVIEW_ID {
+                    h.fire_hover_preview_timer();
+                    h.paint();
+                } else if wparam.0 == TIMER_PAD_ID {
+                    h.poll_and_dispatch_gamepad();
                     h.paint();
                 }
             });
@@ -5425,9 +9097,16 @@ unsafe extern "system" fn files_wnd_proc(
                     let _ = KillTimer(Some(hwnd), TIMER_NOTICE_ID);
                     h.notice_timer_on = false;
                 }
-                if let Some(ref mut job) = h.workspace.active_transfer {
-                    job.cancel_and_join();
+                h.cancel_hover_preview();
+                if h.pad_timer_ms != 0 {
+                    let _ = KillTimer(Some(hwnd), TIMER_PAD_ID);
+                    h.pad_timer_ms = 0;
                 }
+                crate::sys::pads::set_live(false);
+                h.quickview.close();
+                h.workspace.ops.cancel_and_join_all();
+                h.taskbar_progress.clear(hwnd);
+                archive::cleanup_session_preview_dir();
                 h.save_state_now();
                 if let Some(ref bus) = h.single_inst {
                     bus.unregister_host(hwnd);
@@ -5443,12 +9122,16 @@ unsafe extern "system" fn files_wnd_proc(
 }
 
 /// Main entrypoint for `prisma.exe --files [path] [--select]` routed from `src/shell/mod.rs`.
-pub fn run_files_window(initial_path: Option<PathBuf>, select: bool) -> i32 {
+pub fn run_files_window(
+    initial_path: Option<PathBuf>,
+    select: bool,
+    force_new_window: bool,
+) -> i32 {
     enable_per_monitor_dpi_v2();
     let _com = ComGuard::init_sta();
 
     let files_state = FilesState::load();
-    let force_new_window = std::env::args().any(|a| a == "--new-window");
+    let force_new_window = force_new_window || std::env::args().any(|a| a == "--new-window");
 
     // User-SID-DACL Single-Instance forwarding (< 10 ms) when `open_folders_in_single_window` is true.
     let single_inst =
@@ -5569,6 +9252,12 @@ pub fn run_files_window(initial_path: Option<PathBuf>, select: bool) -> i32 {
     );
     let sidebar_snap = sidebar.snapshot();
     let thumbs = ThumbnailEngine::spawn(hwnd, WM_FILES_THUMB_READY);
+    let quickview = quickview::QuickViewEngine::new(hwnd, WM_FILES_QUICKVIEW_READY);
+    let ctx_services = context_menu::ContextMenuServices::new(hwnd, WM_FILES_CTX_EXT_READY);
+    if !PADS_WATCHER_STARTED.swap(true, Ordering::AcqRel) {
+        crate::sys::pads::start(hwnd);
+    }
+    crate::sys::pads::set_live(true);
     let workspace = FilesWorkspace::new(
         files_state,
         initial_path,
@@ -5597,6 +9286,10 @@ pub fn run_files_window(initial_path: Option<PathBuf>, select: bool) -> i32 {
         smb_pin_editor: None,
         bitlocker_prompt: None,
         recycle_confirm_empty: false,
+        taskbar_progress: ops::TaskbarProgress::default(),
+        async_undo_queue: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+        async_redo_queue: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+        async_nav_queue: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         workspace,
         watchers: Vec::new(),
         layout: FilesLayout::default(),
@@ -5613,8 +9306,19 @@ pub fn run_files_window(initial_path: Option<PathBuf>, select: bool) -> i32 {
         anim_timer_on: false,
         xfer_timer_on: false,
         notice_timer_on: false,
+        hover_preview_timer_on: false,
+        pad_timer_ms: 0,
+        quickview,
+        right_drag: None,
+        right_drag_menu: None,
+        gamepad_nav: shell_hooks::GamepadNavigator::new(),
+        ctx_services,
+        context_menu: None,
+        properties_overlay: None,
+        treemap_overlay: None,
     };
     host.sync_watchers();
+    host.sync_pad_timer();
 
     FILES_HOST.with(|cell| {
         *cell.borrow_mut() = Some(host);

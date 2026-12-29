@@ -54,7 +54,11 @@ impl Drop for ComGuard {
 pub enum ShellCli {
     BarWatch(u32),
     Bar,
-    Files { path: Option<PathBuf>, select: bool },
+    Files {
+        path: Option<PathBuf>,
+        select: bool,
+        force_new_window: bool,
+    },
     SmokeTest,
     FilesSmokeTest,
     FilesQaCapture(PathBuf),
@@ -89,30 +93,12 @@ where
     if items.iter().any(|a| a == "--bar") {
         return Some(ShellCli::Bar);
     }
-    let files_pos = items
-        .iter()
-        .position(|a| a == "--files" || a.starts_with("--files="))?;
-
-    let mut path: Option<PathBuf> = items[files_pos]
-        .strip_prefix("--files=")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    let mut select = false;
-
-    for a in &items[files_pos + 1..] {
-        if a == "--select" {
-            select = true;
-        } else if let Some(p) = a.strip_prefix("--select=") {
-            select = true;
-            if !p.is_empty() {
-                path = Some(PathBuf::from(p));
-            }
-        } else if !a.starts_with("--") && path.is_none() {
-            path = Some(PathBuf::from(a));
-        }
-    }
-
-    Some(ShellCli::Files { path, select })
+    let parsed = crate::files::shell_hooks::parse_explorer_files_cli(&items)?;
+    Some(ShellCli::Files {
+        path: parsed.path,
+        select: parsed.select,
+        force_new_window: parsed.force_new_window,
+    })
 }
 
 /// Early CLI entry point invoked from `src/main.rs` before hub config/mutex startup.
@@ -125,7 +111,11 @@ pub fn run_args() -> Option<i32> {
         ShellCli::FilesSmokeTest => crate::files::run_files_smoke_test(),
         ShellCli::FilesQaCapture(dir) => crate::files::run_files_qa_capture(&dir),
         ShellCli::Bar => run_shell_host(ShellSurfaceKind::Bar),
-        ShellCli::Files { path, select } => crate::files::run_files_window(path, select),
+        ShellCli::Files {
+            path,
+            select,
+            force_new_window,
+        } => crate::files::run_files_window(path, select, force_new_window),
     };
     Some(code)
 }
@@ -620,13 +610,18 @@ mod tests {
         );
         assert_eq!(
             parse_args(["--files"]),
-            Some(ShellCli::Files { path: None, select: false })
+            Some(ShellCli::Files {
+                path: None,
+                select: false,
+                force_new_window: false,
+            })
         );
         assert_eq!(
             parse_args(["--files", r"C:\Windows"]),
             Some(ShellCli::Files {
                 path: Some(PathBuf::from(r"C:\Windows")),
                 select: false,
+                force_new_window: false,
             })
         );
         assert_eq!(
@@ -634,6 +629,7 @@ mod tests {
             Some(ShellCli::Files {
                 path: Some(PathBuf::from(r"C:\Windows\notepad.exe")),
                 select: true,
+                force_new_window: false,
             })
         );
         assert_eq!(
@@ -641,6 +637,39 @@ mod tests {
             Some(ShellCli::Files {
                 path: Some(PathBuf::from(r"C:\Temp")),
                 select: true,
+                force_new_window: false,
+            })
+        );
+        assert_eq!(
+            parse_args([r#"/select,"C:\foo\bar.txt""#]),
+            Some(ShellCli::Files {
+                path: Some(PathBuf::from(r"C:\foo\bar.txt")),
+                select: true,
+                force_new_window: false,
+            })
+        );
+        assert_eq!(
+            parse_args(["--files", "/select,", r"C:\foo\bar.txt"]),
+            Some(ShellCli::Files {
+                path: Some(PathBuf::from(r"C:\foo\bar.txt")),
+                select: true,
+                force_new_window: false,
+            })
+        );
+        assert_eq!(
+            parse_args(["--files", r#"/e,"C:\foo""#]),
+            Some(ShellCli::Files {
+                path: Some(PathBuf::from(r"C:\foo")),
+                select: false,
+                force_new_window: false,
+            })
+        );
+        assert_eq!(
+            parse_args(["--files", r#"/n,"C:\foo""#]),
+            Some(ShellCli::Files {
+                path: Some(PathBuf::from(r"C:\foo")),
+                select: false,
+                force_new_window: true,
             })
         );
     }

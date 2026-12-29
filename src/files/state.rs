@@ -273,6 +273,16 @@ pub struct FilesState {
     pub pinned_smb_shares: Vec<PinnedLocation>,
     #[serde(default)]
     pub recent_locations: Vec<String>,
+    #[serde(default)]
+    pub preview_on_hover: bool,
+    #[serde(default)]
+    pub start_folder: String,
+    #[serde(default)]
+    pub open_zip_with_default_app: bool,
+    #[serde(default)]
+    pub confirm_recycle_delete: bool,
+    #[serde(default)]
+    pub show_full_windows_menu_on_right_click: bool,
 }
 
 impl Default for FilesState {
@@ -301,6 +311,11 @@ impl Default for FilesState {
             pinned_quick_access: default_pinned_quick_access(),
             pinned_smb_shares: Vec::new(),
             recent_locations: Vec::new(),
+            preview_on_hover: false,
+            start_folder: String::new(),
+            open_zip_with_default_app: false,
+            confirm_recycle_delete: false,
+            show_full_windows_menu_on_right_click: false,
         }
     }
 }
@@ -425,6 +440,7 @@ impl FilesState {
             recents.push(c);
         }
         self.recent_locations = recents;
+        self.start_folder = clean_text(&self.start_folder, 512);
         self
     }
 
@@ -683,6 +699,39 @@ mod tests {
         assert_eq!(FilesState::load_from(&bom_file), expected);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase3_fields_backward_compatible_and_sanitized() {
+        // Phase 2 JSON without any Phase 3 fields must deserialize cleanly to exact defaults.
+        let phase2_json = r#"{"version":1,"view_mode":"icons","show_hidden":true}"#;
+        let loaded = serde_json::from_str::<FilesState>(phase2_json)
+            .unwrap()
+            .sanitized();
+        assert_eq!(loaded.view_mode, ViewMode::Icons);
+        assert!(loaded.show_hidden);
+        assert!(!loaded.preview_on_hover);
+        assert!(loaded.start_folder.is_empty());
+        assert!(!loaded.open_zip_with_default_app);
+        assert!(!loaded.confirm_recycle_delete);
+        assert!(!loaded.show_full_windows_menu_on_right_click);
+
+        // Long / control-char start_folder is clamped to 512 chars and sanitized.
+        let mut st = FilesState::default();
+        st.preview_on_hover = true;
+        st.open_zip_with_default_app = true;
+        st.confirm_recycle_delete = true;
+        st.show_full_windows_menu_on_right_click = true;
+        st.start_folder = format!("  C:\\Work\0\n\\{}  ", "a".repeat(600));
+        let clean = st.sanitized();
+        assert_eq!(clean.start_folder.chars().count(), 512);
+        assert!(!clean.start_folder.contains('\0'));
+        assert!(!clean.start_folder.contains('\n'));
+        assert!(clean.start_folder.starts_with(r"C:\Work\"));
+        assert!(clean.preview_on_hover);
+        assert!(clean.open_zip_with_default_app);
+        assert!(clean.confirm_recycle_delete);
+        assert!(clean.show_full_windows_menu_on_right_click);
     }
 
     #[test]
