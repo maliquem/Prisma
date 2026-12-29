@@ -30,6 +30,7 @@ pub const SHM_MAGIC: u32 = 0x5053_484C; // "PSHL"
 pub const SHM_VERSION: u32 = 1;
 
 pub const CLASS_BAR_WND: &str = "PrismaBarWnd";
+pub const CLASS_ISLAND_WND: &str = "PrismaIslandWnd";
 pub const CLASS_FILES_WND: &str = "PrismaFilesWnd";
 #[allow(dead_code)]
 pub const CLASS_HUB_WND: &str = "PrismaHub";
@@ -553,6 +554,7 @@ pub fn notify_shell_windows(seq: u64) -> usize {
         if len > 0 {
             let name = &buf[..len];
             if name == w!("PrismaBarWnd").as_wide()
+                || name == w!("PrismaIslandWnd").as_wide()
                 || name == w!("PrismaFilesWnd").as_wide()
                 || name == w!("PrismaHub").as_wide()
             {

@@ -598,6 +598,7 @@ pub struct AutoHideHoldFlags {
     pub cursor_in_wake_strip: bool,
     pub preview_flyout_open: bool,
     pub jump_list_open: bool,
+    pub overflow_drawer_open: bool,
     pub start_menu_open: bool,
     pub drag_active: bool,
 }
@@ -610,6 +611,7 @@ impl AutoHideHoldFlags {
             || self.cursor_in_wake_strip
             || self.preview_flyout_open
             || self.jump_list_open
+            || self.overflow_drawer_open
             || self.start_menu_open
             || self.drag_active
     }
@@ -1422,5 +1424,76 @@ mod tests {
         let primary_only = select_bar_monitors(&mons, MultiMonitorBarMode::PrimaryOnly);
         assert_eq!(primary_only.len(), 1);
         assert_eq!(primary_only[0].hmonitor, 1);
+    }
+
+    #[test]
+    fn dynamic_tray_extent_zero_for_secondary_and_wide_with_telemetry_no_overlap() {
+        let items = vec![
+            BarLayoutItemSpec {
+                id: "app0".into(),
+                label_width_dip: 0,
+                window_count: 1,
+                is_active: true,
+                is_running: true,
+                is_pinned: true,
+            },
+            BarLayoutItemSpec {
+                id: "app1".into(),
+                label_width_dip: 0,
+                window_count: 1,
+                is_active: false,
+                is_running: true,
+                is_pinned: true,
+            },
+        ];
+
+        // Secondary monitor under TrayMonitorPolicy::PrimaryOnly -> tray_extent_dip == 0.
+        let sec = compute_bar_layout(&BarLayoutInput {
+            bar_rect: RectPx::new(0, 0, 1920, 48),
+            edge: DockEdge::Bottom,
+            dpi: 96,
+            metrics: ShellMetrics::default(),
+            alignment: IconAlignment::Center,
+            pin_start_at_corner: false,
+            combine_mode: CombineMode::AlwaysHideLabels,
+            label_max_width_dip: 168,
+            items: &items,
+            test_mode_remaining_secs: None,
+            tray_extent_dip: 0,
+            clock_extent_dip: 76,
+        });
+        assert!(sec.tray_rect.is_empty());
+        assert!(!sec.clock_rect.is_empty());
+
+        // Primary monitor with wide tray + CompactTelemetry pill across all 4 edges.
+        for edge in DockEdge::ALL {
+            let bar_rect = if edge.is_horizontal() {
+                RectPx::new(0, 0, 1920, 48)
+            } else {
+                RectPx::new(0, 0, 68, 1080)
+            };
+            let lay = compute_bar_layout(&BarLayoutInput {
+                bar_rect,
+                edge,
+                dpi: 144,
+                metrics: ShellMetrics::default(),
+                alignment: IconAlignment::Center,
+                pin_start_at_corner: false,
+                combine_mode: CombineMode::AlwaysHideLabels,
+                label_max_width_dip: 168,
+                items: &items,
+                test_mode_remaining_secs: None,
+                tray_extent_dip: if edge.is_horizontal() { 260 } else { 156 },
+                clock_extent_dip: if edge.is_horizontal() { 76 } else { 48 },
+            });
+            assert!(!lay.tray_rect.is_empty());
+            if edge.is_horizontal() {
+                assert!(lay.tray_rect.right <= lay.clock_rect.left);
+                assert!(lay.slots.last().unwrap().rect.right <= lay.tray_rect.left);
+            } else {
+                assert!(lay.tray_rect.bottom <= lay.clock_rect.top);
+                assert!(lay.slots.last().unwrap().rect.bottom <= lay.tray_rect.top);
+            }
+        }
     }
 }

@@ -17,6 +17,9 @@ pub const MIN_LABEL_MAX_WIDTH_DIP: u16 = 80;
 pub const MAX_LABEL_MAX_WIDTH_DIP: u16 = 320;
 pub const MAX_PINNED_APPS: usize = 64;
 pub const MAX_MONITOR_OVERRIDES: usize = 16;
+pub const MAX_TRAY_ICON_PREFS: usize = 256;
+pub const DEFAULT_ISLAND_ANCHOR_TOP_OFFSET_DIP: u16 = 8;
+pub const MAX_ISLAND_ANCHOR_TOP_OFFSET_DIP: u16 = 64;
 
 /// Screen edge where a Prisma Taskbar instance docks (`SHAppBarMessage` `ABE_*`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -304,6 +307,370 @@ fn default_pinned_apps() -> Vec<PinnedApp> {
     probe_default_starter_pins()
 }
 
+/// Multi-monitor policy for displaying the System Tray & Native Tray Icons (Item 5.5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayMonitorPolicy {
+    /// Display the complete system tray only on the primary monitor (clean secondary bars).
+    #[default]
+    PrimaryOnly,
+    /// Display the complete system tray on all active taskbar monitors.
+    AllMonitors,
+}
+
+impl TrayMonitorPolicy {
+    #[inline]
+    pub const fn should_show_tray(self, is_primary: bool) -> bool {
+        match self {
+            Self::PrimaryOnly => is_primary,
+            Self::AllMonitors => true,
+        }
+    }
+}
+
+/// Persisted placement of a tray icon inside the inline tray strip vs `^` Overflow Drawer (Item 5.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayPlacement {
+    /// Pinned directly in the inline taskbar tray strip.
+    PinnedInline,
+    /// Placed inside the expandable `^` overflow drawer.
+    #[default]
+    OverflowDrawer,
+    /// Explicitly hidden by user preference.
+    Hidden,
+}
+
+/// Canonical deterministic identity key for persisted tray icon preferences (Item 5.2).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TrayItemKey {
+    /// Third-party `Shell_NotifyIcon` icon keyed by normalized executable basename + optional canonical GUID.
+    ShellIcon {
+        exe_key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guid: Option<String>,
+    },
+    /// Built-in modular native tray icon (Item 5.4).
+    NativeModule {
+        module_id: String,
+    },
+}
+
+/// Normalizes an executable path or process name into a canonical lowercase tray identity key
+/// (using basename so versioned app directories like `app-1.0.9165\Discord.exe` preserve user pins).
+pub fn normalize_tray_exe_key(raw: &str) -> String {
+    let cleaned = clean_text(raw, 260);
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    let base = cleaned
+        .rsplit(['\\', '/'])
+        .find(|s| !s.is_empty())
+        .unwrap_or(&cleaned);
+    let mut out = String::with_capacity(base.len().min(128));
+    for ch in base.chars() {
+        if out.len() >= 128 {
+            break;
+        }
+        if !ch.is_control() {
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Normalizes an optional GUID string into lowercase canonical `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`
+/// form, returning `None` for empty, malformed, or all-zero GUIDs.
+pub fn normalize_tray_guid(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim().trim_matches(|c| c == '{' || c == '}');
+    let hex: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if hex.len() != 32 || hex.bytes().all(|b| b == b'0') {
+        return None;
+    }
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    ))
+}
+
+impl TrayItemKey {
+    pub fn shell_icon(exe_path_or_name: &str, guid: Option<&str>) -> Self {
+        Self::ShellIcon {
+            exe_key: normalize_tray_exe_key(exe_path_or_name),
+            guid: normalize_tray_guid(guid),
+        }
+    }
+
+    pub fn native_module(module: NativeTrayModuleId) -> Self {
+        Self::NativeModule {
+            module_id: module.as_str().to_string(),
+        }
+    }
+
+    pub fn sanitized(self) -> Option<Self> {
+        match self {
+            Self::ShellIcon { exe_key, guid } => {
+                let exe_key = normalize_tray_exe_key(&exe_key);
+                let guid = normalize_tray_guid(guid.as_deref());
+                if exe_key.is_empty() && guid.is_none() {
+                    return None;
+                }
+                Some(Self::ShellIcon { exe_key, guid })
+            }
+            Self::NativeModule { module_id } => {
+                let module = NativeTrayModuleId::from_str_id(&module_id)?;
+                Some(Self::NativeModule {
+                    module_id: module.as_str().to_string(),
+                })
+            }
+        }
+    }
+}
+
+/// Persisted placement & drag-reordered rank for a single tray item (Item 5.2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrayIconPreference {
+    pub key: TrayItemKey,
+    #[serde(default)]
+    pub placement: TrayPlacement,
+    #[serde(default)]
+    pub rank: u32,
+}
+
+/// Identifier for the 9 modular native system tray icons (Item 5.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeTrayModuleId {
+    Network,
+    Sound,
+    Battery,
+    InputLanguage,
+    PrivacyMicCam,
+    UsbEject,
+    VirtualKeyboard,
+    RecycleBin,
+    CompactTelemetry,
+}
+
+impl NativeTrayModuleId {
+    pub const ALL: [Self; 9] = [
+        Self::CompactTelemetry,
+        Self::PrivacyMicCam,
+        Self::UsbEject,
+        Self::RecycleBin,
+        Self::VirtualKeyboard,
+        Self::InputLanguage,
+        Self::Network,
+        Self::Sound,
+        Self::Battery,
+    ];
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Network => "network",
+            Self::Sound => "sound",
+            Self::Battery => "battery",
+            Self::InputLanguage => "input_language",
+            Self::PrivacyMicCam => "privacy_mic_cam",
+            Self::UsbEject => "usb_eject",
+            Self::VirtualKeyboard => "virtual_keyboard",
+            Self::RecycleBin => "recycle_bin",
+            Self::CompactTelemetry => "compact_telemetry",
+        }
+    }
+
+    pub fn from_str_id(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "network" => Some(Self::Network),
+            "sound" => Some(Self::Sound),
+            "battery" => Some(Self::Battery),
+            "input_language" => Some(Self::InputLanguage),
+            "privacy_mic_cam" => Some(Self::PrivacyMicCam),
+            "usb_eject" => Some(Self::UsbEject),
+            "virtual_keyboard" => Some(Self::VirtualKeyboard),
+            "recycle_bin" => Some(Self::RecycleBin),
+            "compact_telemetry" => Some(Self::CompactTelemetry),
+            _ => None,
+        }
+    }
+}
+
+fn default_native_tray_order() -> Vec<NativeTrayModuleId> {
+    NativeTrayModuleId::ALL.to_vec()
+}
+
+/// Modular configuration enabling & ordering all 9 native system tray icons (Item 5.4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NativeTrayConfig {
+    #[serde(default = "default_true")]
+    pub network: bool,
+    #[serde(default = "default_true")]
+    pub sound: bool,
+    #[serde(default = "default_true")]
+    pub battery: bool,
+    #[serde(default = "default_true")]
+    pub input_language: bool,
+    #[serde(default = "default_true")]
+    pub privacy_mic_cam: bool,
+    #[serde(default = "default_true")]
+    pub usb_eject: bool,
+    #[serde(default)]
+    pub virtual_keyboard: bool,
+    #[serde(default)]
+    pub recycle_bin: bool,
+    #[serde(default)]
+    pub compact_telemetry: bool,
+    #[serde(default = "default_native_tray_order")]
+    pub order: Vec<NativeTrayModuleId>,
+}
+
+impl Default for NativeTrayConfig {
+    fn default() -> Self {
+        Self {
+            network: true,
+            sound: true,
+            battery: true,
+            input_language: true,
+            privacy_mic_cam: true,
+            usb_eject: true,
+            virtual_keyboard: false,
+            recycle_bin: false,
+            compact_telemetry: false,
+            order: default_native_tray_order(),
+        }
+    }
+}
+
+impl NativeTrayConfig {
+    #[inline]
+    pub const fn is_enabled(&self, id: NativeTrayModuleId) -> bool {
+        match id {
+            NativeTrayModuleId::Network => self.network,
+            NativeTrayModuleId::Sound => self.sound,
+            NativeTrayModuleId::Battery => self.battery,
+            NativeTrayModuleId::InputLanguage => self.input_language,
+            NativeTrayModuleId::PrivacyMicCam => self.privacy_mic_cam,
+            NativeTrayModuleId::UsbEject => self.usb_eject,
+            NativeTrayModuleId::VirtualKeyboard => self.virtual_keyboard,
+            NativeTrayModuleId::RecycleBin => self.recycle_bin,
+            NativeTrayModuleId::CompactTelemetry => self.compact_telemetry,
+        }
+    }
+
+    pub fn set_enabled(&mut self, id: NativeTrayModuleId, enabled: bool) {
+        match id {
+            NativeTrayModuleId::Network => self.network = enabled,
+            NativeTrayModuleId::Sound => self.sound = enabled,
+            NativeTrayModuleId::Battery => self.battery = enabled,
+            NativeTrayModuleId::InputLanguage => self.input_language = enabled,
+            NativeTrayModuleId::PrivacyMicCam => self.privacy_mic_cam = enabled,
+            NativeTrayModuleId::UsbEject => self.usb_eject = enabled,
+            NativeTrayModuleId::VirtualKeyboard => self.virtual_keyboard = enabled,
+            NativeTrayModuleId::RecycleBin => self.recycle_bin = enabled,
+            NativeTrayModuleId::CompactTelemetry => self.compact_telemetry = enabled,
+        }
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        let mut clean = Vec::with_capacity(NativeTrayModuleId::ALL.len());
+        for id in self.order {
+            if !clean.contains(&id) {
+                clean.push(id);
+            }
+        }
+        for id in NativeTrayModuleId::ALL {
+            if !clean.contains(&id) {
+                clean.push(id);
+            }
+        }
+        self.order = clean;
+        self
+    }
+
+    /// Returns enabled native tray modules in their persisted display order.
+    pub fn ordered_enabled(&self) -> Vec<NativeTrayModuleId> {
+        let mut seen = [false; 9];
+        let mut out = Vec::with_capacity(9);
+        let idx_of = |id: NativeTrayModuleId| -> usize {
+            NativeTrayModuleId::ALL
+                .iter()
+                .position(|&x| x == id)
+                .unwrap_or(0)
+        };
+        for &id in &self.order {
+            let slot = idx_of(id);
+            if !seen[slot] {
+                seen[slot] = true;
+                if self.is_enabled(id) {
+                    out.push(id);
+                }
+            }
+        }
+        for id in NativeTrayModuleId::ALL {
+            let slot = idx_of(id);
+            if !seen[slot] && self.is_enabled(id) {
+                out.push(id);
+            }
+        }
+        out
+    }
+}
+
+fn default_island_anchor_top_offset_dip() -> u16 {
+    DEFAULT_ISLAND_ANCHOR_TOP_OFFSET_DIP
+}
+
+/// Optional Prisma Island / View Bar configuration (schema ready for Phase 5B — Item 5.6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrismaIslandConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub monitor_policy: TrayMonitorPolicy,
+    #[serde(default = "default_island_anchor_top_offset_dip")]
+    pub anchor_top_offset_dip: u16,
+    #[serde(default = "default_true")]
+    pub show_clock: bool,
+    #[serde(default = "default_true")]
+    pub show_smtc: bool,
+    #[serde(default = "default_true")]
+    pub show_transfers: bool,
+}
+
+impl Default for PrismaIslandConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            monitor_policy: TrayMonitorPolicy::PrimaryOnly,
+            anchor_top_offset_dip: DEFAULT_ISLAND_ANCHOR_TOP_OFFSET_DIP,
+            show_clock: true,
+            show_smtc: true,
+            show_transfers: true,
+        }
+    }
+}
+
+impl PrismaIslandConfig {
+    pub fn sanitized(mut self) -> Self {
+        self.anchor_top_offset_dip = self
+            .anchor_top_offset_dip
+            .min(MAX_ISLAND_ANCHOR_TOP_OFFSET_DIP);
+        self
+    }
+}
+
 /// Complete persisted Prisma Taskbar configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -334,6 +701,14 @@ pub struct BarState {
     pub pinned_apps: Vec<PinnedApp>,
     #[serde(default)]
     pub test_mode: TestModeState,
+    #[serde(default)]
+    pub tray_monitor_policy: TrayMonitorPolicy,
+    #[serde(default)]
+    pub tray_icon_prefs: Vec<TrayIconPreference>,
+    #[serde(default)]
+    pub native_tray_modules: NativeTrayConfig,
+    #[serde(default)]
+    pub island_config: PrismaIslandConfig,
 }
 
 impl Default for BarState {
@@ -352,6 +727,10 @@ impl Default for BarState {
             middle_drag_titlebar_next_monitor: true,
             pinned_apps: default_pinned_apps(),
             test_mode: TestModeState::Inactive,
+            tray_monitor_policy: TrayMonitorPolicy::PrimaryOnly,
+            tray_icon_prefs: Vec::new(),
+            native_tray_modules: NativeTrayConfig::default(),
+            island_config: PrismaIslandConfig::default(),
         }
     }
 }
@@ -463,6 +842,32 @@ impl BarState {
                 duration_secs: duration_secs.clamp(MIN_TEST_MODE_SECS, MAX_TEST_MODE_SECS),
             };
         }
+
+        // Sanitize & deduplicate tray icon preferences (bounded by MAX_TRAY_ICON_PREFS).
+        let mut clean_tray_prefs =
+            Vec::with_capacity(self.tray_icon_prefs.len().min(MAX_TRAY_ICON_PREFS));
+        for raw in self.tray_icon_prefs {
+            if clean_tray_prefs.len() >= MAX_TRAY_ICON_PREFS {
+                break;
+            }
+            let Some(key) = raw.key.sanitized() else {
+                continue;
+            };
+            if clean_tray_prefs
+                .iter()
+                .any(|p: &TrayIconPreference| p.key == key)
+            {
+                continue;
+            }
+            clean_tray_prefs.push(TrayIconPreference {
+                key,
+                placement: raw.placement,
+                rank: raw.rank,
+            });
+        }
+        self.tray_icon_prefs = clean_tray_prefs;
+        self.native_tray_modules = self.native_tray_modules.sanitized();
+        self.island_config = self.island_config.sanitized();
 
         self
     }
@@ -585,6 +990,120 @@ impl BarState {
         }
         let item = self.pinned_apps.remove(from_idx);
         self.pinned_apps.insert(to_idx, item);
+        true
+    }
+
+    /// Looks up the persisted `(placement, rank)` for a canonical tray item key.
+    pub fn tray_pref_for(&self, key: &TrayItemKey) -> Option<(TrayPlacement, u32)> {
+        let canon = key.clone().sanitized()?;
+        self.tray_icon_prefs
+            .iter()
+            .find(|p| p.key == canon)
+            .map(|p| (p.placement, p.rank))
+    }
+
+    /// Updates or inserts a tray icon's placement and optional explicit rank.
+    pub fn set_tray_icon_pref(
+        &mut self,
+        key: TrayItemKey,
+        placement: TrayPlacement,
+        rank: Option<u32>,
+    ) -> bool {
+        let Some(canon) = key.sanitized() else {
+            return false;
+        };
+        if let Some(existing) = self.tray_icon_prefs.iter_mut().find(|p| p.key == canon) {
+            let next_rank = rank.unwrap_or(existing.rank);
+            if existing.placement == placement && existing.rank == next_rank {
+                return false;
+            }
+            existing.placement = placement;
+            existing.rank = next_rank;
+            return true;
+        }
+        if self.tray_icon_prefs.len() >= MAX_TRAY_ICON_PREFS {
+            return false;
+        }
+        let next_rank = rank.unwrap_or_else(|| {
+            self.tray_icon_prefs
+                .iter()
+                .filter(|p| p.placement == placement)
+                .map(|p| p.rank.saturating_add(1))
+                .max()
+                .unwrap_or(0)
+        });
+        self.tray_icon_prefs.push(TrayIconPreference {
+            key: canon,
+            placement,
+            rank: next_rank,
+        });
+        true
+    }
+
+    /// Moves/reorders a tray icon into `target_placement` at `target_index` among items sharing
+    /// that placement, normalizing ranks contiguously (`0, 1, 2, ...`).
+    pub fn reorder_tray_icon(
+        &mut self,
+        key: TrayItemKey,
+        target_placement: TrayPlacement,
+        target_index: usize,
+    ) -> bool {
+        self.reorder_tray_icon_with_siblings(key, target_placement, target_index, &[])
+    }
+
+    /// Moves/reorders a tray icon into `target_placement` at `target_index`, seeding the target
+    /// bucket with `visible_siblings` (in their current rendered order) so unpersisted native
+    /// modules and mixed third-party + native icons land at the exact dropped slot index.
+    pub fn reorder_tray_icon_with_siblings(
+        &mut self,
+        key: TrayItemKey,
+        target_placement: TrayPlacement,
+        target_index: usize,
+        visible_siblings: &[TrayItemKey],
+    ) -> bool {
+        let Some(canon) = key.sanitized() else {
+            return false;
+        };
+        let mut same_bucket: Vec<TrayItemKey> = Vec::with_capacity(visible_siblings.len() + 8);
+        for sib in visible_siblings {
+            if let Some(s) = sib.clone().sanitized() {
+                if s != canon && !same_bucket.contains(&s) {
+                    same_bucket.push(s);
+                }
+            }
+        }
+        // Append any persisted non-visible siblings in `target_placement` preserving their rank order.
+        let mut persisted_rest: Vec<(u32, usize, TrayItemKey)> = self
+            .tray_icon_prefs
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                p.placement == target_placement
+                    && p.key != canon
+                    && !same_bucket.contains(&p.key)
+            })
+            .map(|(i, p)| (p.rank, i, p.key.clone()))
+            .collect();
+        persisted_rest.sort_by_key(|(r, i, _)| (*r, *i));
+        for (_, _, k) in persisted_rest {
+            same_bucket.push(k);
+        }
+
+        let insert_at = target_index.min(same_bucket.len());
+        same_bucket.insert(insert_at, canon);
+
+        for (new_rank, k) in same_bucket.into_iter().enumerate() {
+            if let Some(pref) = self.tray_icon_prefs.iter_mut().find(|p| p.key == k) {
+                pref.placement = target_placement;
+                pref.rank = new_rank as u32;
+            } else if self.tray_icon_prefs.len() < MAX_TRAY_ICON_PREFS {
+                self.tray_icon_prefs.push(TrayIconPreference {
+                    key: k,
+                    placement: target_placement,
+                    rank: new_rank as u32,
+                });
+            }
+        }
         true
     }
 }
@@ -751,6 +1270,74 @@ mod tests {
         let loaded = BarState::load_from(&path);
         assert_eq!(loaded.dock_edge, DockEdge::Bottom);
         assert_eq!(loaded.auto_hide, AutoHideMode::Never);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn phase4_bar_state_json_deserializes_with_phase5_defaults() {
+        let legacy_json = r#"{
+            "version": 1,
+            "dock_edge": "top",
+            "auto_hide": "never",
+            "alignment": "leading",
+            "pin_start_at_corner": true,
+            "combine_mode": "when_full",
+            "label_max_width_dip": 180,
+            "pinned_apps": []
+        }"#;
+        let parsed = serde_json::from_str::<BarState>(legacy_json)
+            .expect("Phase 4 JSON must deserialize cleanly into Phase 5A BarState")
+            .sanitized();
+        assert_eq!(parsed.dock_edge, DockEdge::Top);
+        assert_eq!(parsed.tray_monitor_policy, TrayMonitorPolicy::PrimaryOnly);
+        assert!(parsed.tray_icon_prefs.is_empty());
+        assert!(parsed.native_tray_modules.network);
+        assert!(parsed.native_tray_modules.sound);
+        assert!(!parsed.native_tray_modules.recycle_bin);
+        assert!(!parsed.native_tray_modules.compact_telemetry);
+        assert_eq!(parsed.native_tray_modules.order.len(), 9);
+        assert!(!parsed.island_config.enabled);
+        assert_eq!(
+            parsed.island_config.anchor_top_offset_dip,
+            DEFAULT_ISLAND_ANCHOR_TOP_OFFSET_DIP
+        );
+    }
+
+    #[test]
+    fn tray_icon_pref_sanitization_dedup_and_reorder_roundtrip() {
+        let path = scratch_file("tray_prefs");
+        let mut st = BarState::default();
+        st.tray_monitor_policy = TrayMonitorPolicy::AllMonitors;
+        st.native_tray_modules.recycle_bin = true;
+        st.native_tray_modules.compact_telemetry = true;
+        st.island_config.enabled = true;
+        st.island_config.anchor_top_offset_dip = 999; // clamps to MAX_ISLAND_ANCHOR_TOP_OFFSET_DIP
+
+        let k1 = TrayItemKey::shell_icon(
+            r"C:\Users\Jael\AppData\Local\Discord\app-1.0.9165\Discord.exe",
+            Some("{12345678-1234-5678-9ABC-DEF012345678}"),
+        );
+        let k2 = TrayItemKey::shell_icon(r"C:\Program Files (x86)\Steam\steam.exe", None);
+        assert!(st.set_tray_icon_pref(k1.clone(), TrayPlacement::PinnedInline, Some(0)));
+        assert!(st.set_tray_icon_pref(k2.clone(), TrayPlacement::OverflowDrawer, Some(0)));
+        // Drag Steam onto inline position 0 (before Discord).
+        assert!(st.reorder_tray_icon(k2.clone(), TrayPlacement::PinnedInline, 0));
+        assert_eq!(st.tray_pref_for(&k2), Some((TrayPlacement::PinnedInline, 0)));
+        assert_eq!(st.tray_pref_for(&k1), Some((TrayPlacement::PinnedInline, 1)));
+
+        st.save_to(&path).expect("save tray prefs");
+        let loaded = BarState::load_from(&path);
+        assert_eq!(loaded.tray_monitor_policy, TrayMonitorPolicy::AllMonitors);
+        assert!(loaded.native_tray_modules.recycle_bin);
+        assert!(loaded.native_tray_modules.compact_telemetry);
+        assert_eq!(
+            loaded.island_config.anchor_top_offset_dip,
+            MAX_ISLAND_ANCHOR_TOP_OFFSET_DIP
+        );
+        assert_eq!(loaded.tray_pref_for(&k2), Some((TrayPlacement::PinnedInline, 0)));
+        assert_eq!(loaded.tray_pref_for(&k1), Some((TrayPlacement::PinnedInline, 1)));
         if let Some(dir) = path.parent() {
             let _ = std::fs::remove_dir_all(dir);
         }

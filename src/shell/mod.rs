@@ -49,6 +49,7 @@ impl Drop for ComGuard {
 pub enum ShellCli {
     BarWatch(u32),
     Bar,
+    Island,
     BarSmokeTest,
     BarQaCapture(PathBuf),
     Files {
@@ -100,6 +101,9 @@ where
     if items.iter().any(|a| a == "--bar") {
         return Some(ShellCli::Bar);
     }
+    if items.iter().any(|a| a == "--island") {
+        return Some(ShellCli::Island);
+    }
     let parsed = crate::files::shell_hooks::parse_explorer_files_cli(&items)?;
     Some(ShellCli::Files {
         path: parsed.path,
@@ -120,6 +124,7 @@ pub fn run_args() -> Option<i32> {
         ShellCli::FilesSmokeTest => crate::files::run_files_smoke_test(),
         ShellCli::FilesQaCapture(dir) => crate::files::run_files_qa_capture(&dir),
         ShellCli::Bar => crate::bar::run_bar_host(),
+        ShellCli::Island => crate::bar::run_island_standalone(),
         ShellCli::Files {
             path,
             select,
@@ -286,6 +291,7 @@ mod tests {
         assert_eq!(parse_args::<[&str; 0], &str>([]), None);
         assert_eq!(parse_args(["--background"]), None);
         assert_eq!(parse_args(["--bar"]), Some(ShellCli::Bar));
+        assert_eq!(parse_args(["--island"]), Some(ShellCli::Island));
         assert_eq!(parse_args(["--bar-smoke-test"]), Some(ShellCli::BarSmokeTest));
         assert_eq!(
             parse_args(["--bar-qa-capture=C:\\temp\\bar_qa"]),

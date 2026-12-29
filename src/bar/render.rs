@@ -11,11 +11,36 @@
 //! immediately before `EndDraw()`.
 
 use crate::bar::appbar::{BarLayout, RectPx};
+use crate::bar::native_tray::NativeTraySnapshot;
 use crate::bar::state::DockEdge;
+use crate::bar::tray::{
+    draw_chevron_glyph, draw_native_tray_glyph, TrayHost, TrayStripHit, TrayStripLayout,
+    TrayVisualItem,
+};
 use crate::bar::windows::{TaskbarGroup, TaskbarProgressState, WindowIconRgba};
 use crate::shell::comp::{d2d_surface_alpha, ShellFrameCtx};
 use crate::shell::theme::{ResolvedShellPalette, ShellMaterial};
 use crate::ui::gfx::{rect, Align, Canvas, Color, Rect, Weight};
+
+/// Optional live Phase 5A tray strip data rendered inside `BarLayout::tray_rect`.
+#[derive(Clone, Copy)]
+pub struct TrayStripRenderData<'a> {
+    pub strip: &'a TrayStripLayout,
+    pub tray_host: &'a TrayHost,
+    pub native_snap: &'a NativeTraySnapshot,
+    pub hovered_hit: TrayStripHit,
+    pub overflow_open: bool,
+}
+
+impl std::fmt::Debug for TrayStripRenderData<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrayStripRenderData")
+            .field("slots", &self.strip.slots.len())
+            .field("hovered_hit", &self.hovered_hit)
+            .field("overflow_open", &self.overflow_open)
+            .finish()
+    }
+}
 
 /// Interactive hover/drag/test-mode state consumed by `draw_bar_frame`.
 #[derive(Clone, Debug, Default)]
@@ -35,6 +60,8 @@ pub struct BarRenderState<'a> {
     pub clock_time: &'a str,
     /// Clock date line (`DD/MM/YYYY` on horizontal bars, `DD/MM` on vertical bars).
     pub clock_date: &'a str,
+    /// Optional live Phase 5A tray strip (`^` chevron, pinned `Shell_NotifyIcon` icons, 9 native icons).
+    pub tray_strip: Option<TrayStripRenderData<'a>>,
 }
 
 /// Hit-test target inside a rendered taskbar client rect.
@@ -324,6 +351,72 @@ fn draw_slot_indicator(
             } else {
                 let y = slot_r.y + (slot_r.h - primary_len) * 0.5;
                 canvas.round(rect(x, y, thick, primary_len), thick * 0.5, col);
+            }
+        }
+    }
+}
+
+/// Draws the live Phase 5A system tray strip (`^` chevron, pinned third-party `Shell_NotifyIcon`
+/// bitmaps, and modular native tray icons) inside `tray_rect`, or falls back to crisp preview
+/// glyphs when `tray_strip` is `None`.
+fn draw_live_tray_strip(
+    canvas: &Canvas,
+    data: TrayStripRenderData<'_>,
+    dpi: u32,
+    palette: &ResolvedShellPalette,
+) {
+    if let Some(chev_px) = data.strip.chevron_rect {
+        let cr = px_to_dip_rect(chev_px, dpi);
+        let is_hov = data.hovered_hit == TrayStripHit::Chevron || data.overflow_open;
+        if is_hov {
+            canvas.round(cr, 5.0, palette.card_hover);
+        }
+        draw_chevron_glyph(
+            canvas,
+            cr,
+            data.overflow_open,
+            if is_hov { palette.text } else { palette.text2 },
+        );
+    }
+
+    for slot in &data.strip.slots {
+        let sr = px_to_dip_rect(slot.rect, dpi);
+        let is_hov = data.hovered_hit == TrayStripHit::Slot(slot.index);
+        if is_hov {
+            canvas.round(sr, 5.0, palette.card_hover);
+        }
+        match &slot.item {
+            TrayVisualItem::ShellIcon { id, tip, .. } => {
+                let icon_sz = (sr.w.min(sr.h) * 0.64).clamp(14.0, 18.0);
+                let ir = rect(
+                    sr.x + (sr.w - icon_sz) * 0.5,
+                    sr.y + (sr.h - icon_sz) * 0.5,
+                    icon_sz,
+                    icon_sz,
+                );
+                if let Some(icon) = data
+                    .tray_host
+                    .find_by_id(id)
+                    .and_then(|e| e.icon_rgba.as_ref())
+                {
+                    // Local ID2D1Bitmap dropped immediately before `EndDraw()`.
+                    if let Some(bmp) = canvas.bitmap(icon.width, icon.height, &icon.bgra) {
+                        canvas.draw_bitmap(&bmp, ir);
+                    }
+                } else {
+                    canvas.round(ir, 4.0, palette.accent.alpha(0.24));
+                    let ch = tip
+                        .chars()
+                        .find(|c| c.is_alphanumeric())
+                        .unwrap_or('•')
+                        .to_ascii_uppercase();
+                    let mut buf = [0u8; 4];
+                    let s = ch.encode_utf8(&mut buf);
+                    canvas.text_raw(ir, s, 9.5, palette.text, Align::Center, Weight::Semibold);
+                }
+            }
+            TrayVisualItem::Native { module, .. } => {
+                draw_native_tray_glyph(canvas, sr, *module, data.native_snap, palette, is_hov);
             }
         }
     }
@@ -724,10 +817,14 @@ pub fn draw_bar_frame<'a>(
     // 4. Optional 15-Minute Safe Replacement Test Mode pill.
     draw_test_mode_pill(canvas, layout, state, palette);
 
-    // 5. System Tray summary icons.
+    // 5. System Tray summary icons (live Phase 5A strip or matte preview fallback).
     if !layout.tray_rect.is_empty() {
-        let tray_r = px_to_dip_rect(layout.tray_rect, dpi);
-        draw_tray_icons(canvas, tray_r, horizontal, state.hovered_tray, palette);
+        if let Some(live) = state.tray_strip {
+            draw_live_tray_strip(canvas, live, dpi, palette);
+        } else {
+            let tray_r = px_to_dip_rect(layout.tray_rect, dpi);
+            draw_tray_icons(canvas, tray_r, horizontal, state.hovered_tray, palette);
+        }
     }
 
     // 6. Clock capsule (`HH:MM` + `DD/MM/YYYY` on horizontal bars; compact `HH:MM` + `DD/MM` on vertical bars).
