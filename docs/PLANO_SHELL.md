@@ -1,8 +1,8 @@
 # Plano: Prisma Shell, Barra de Tarefas e Gerenciador de Arquivos (Paridade 100%)
 
 Serve para: guiar a arquitetura, o roteiro técnico em 8 fases e o checklist de paridade 100% (Windows 11 + WinRust + recursos exclusivos do Prisma) para transformar o Prisma em substituto progressivo, modular e ultraleve do Shell, da Barra de Tarefas e do Explorador de Arquivos em Rust puro (`Direct2D` / `DirectComposition`).
-Estado (2026-12-28): **Fase 1 concluída** (8/9 itens do Módulo 1 em `src/shell/{mod.rs,theme.rs,ipc.rs,comp.rs}`, ficando apenas o motor de papéis de parede 1.8 para a Fase 8); Fases 2–8 pendentes.
-Próximo passo: iniciar a **Fase 2** (`src/files/` — Explorador Estrutural com abas, Dual-Pane, Colunas Miller, Breadcrumb, barra lateral modular, selos `cfapi` e tamanhos em `0 ms` via MFT+USN).
+Estado (2026-12-28): **Fases 1 e 2 concluídas** (8/9 itens do Módulo 1 em `src/shell/{mod.rs,theme.rs,ipc.rs,comp.rs}` + 5/11 itens do Módulo 7 em `src/files/{mod.rs,state.rs,tabs_panes.rs,path_nav.rs,fs_list.rs,folder_size.rs,sidebar.rs,thumbs.rs,views.rs,qa.rs}`); Fases 3–8 pendentes.
+Próximo passo: iniciar a **Fase 3** (`QuickView`, motor de cópias/exclusão integrado ao Explorer, navegação virtual em arquivos compactados/ISO, desfazer/refazer transacional e renomeação em lote).
 
 ---
 
@@ -129,13 +129,13 @@ Legenda de origem: `[Win11]` = paridade nativa com o Windows 11 · `[WinRust]` =
 - [ ] **6.9** `[Win11]` `[Prisma]` Suíte completa de atalhos globais `Win+*`: `Win+1..9`, `Win+D`, `Win+E`, `Win+I`, `Win+R`, `Win+X`, `Win+L`, `Win+V` (histórico de área de transferência), `Win+.` (seletor de emojis/símbolos), `Ctrl+Shift+Esc`, `PrtSc`/`Win+Shift+S` (captura HDR10 + OCR + fixação via `src/capture/`) e `Win+Shift+R`/`Win+Alt+R` (gravação e replay NVENC/AMF).
 - [ ] **6.10** `[Prisma]` Modo Teste de 15 Minutos para substituição segura da Barra, sentinela `--bar-watch=<pid>` (`< 50 ms`) e `0,0%` de uso no **Game Focus Freeze**.
 
-### Módulo 7 — Prisma Files (`src/files/`): Navegação, Motores & Área de Trabalho (`0/11`)
+### Módulo 7 — Prisma Files (`src/files/`): Navegação, Motores & Área de Trabalho (`5/11`)
 
-- [ ] **7.1** `[Win11]` `[WinRust]` Abas nativas + opção de abrir pastas na mesma janela + `Dual-Pane (F3)` (com `F5` copiar / `F6` mover entre painéis) + `Colunas Miller (F4)`.
-- [ ] **7.2** `[Win11]` `[WinRust]` Navegação completa: Voltar, Avançar, Acima, botões X1/X2 do mouse, histórico recente, Breadcrumb interativo por segmento e barra `Ctrl+L` com autocompletar (`%AMBIENTE%`, `shell:*`).
-- [ ] **7.3** `[Win11]` `[WinRust]` Barra lateral modular: Acesso Rápido fixável, Este Computador com leitura SMART, Lixeira (esvaziar/restaurar em segundo plano), OneDrive/Google DriveFS/Dropbox, distribuições WSL, compartilhamentos SMB `\\servidor` com fixação, celulares/câmeras MTP via `IPortableDevice` e desbloqueio BitLocker.
-- [ ] **7.4** `[Win11]` `[WinRust]` Selos de status de nuvem `cfapi` de primeira classe (`0x0044_1000`) exibindo estado local/nuvem/sincronizando sem nunca provocar hidratação acidental de arquivos online-only.
-- [ ] **7.5** `[Win11]` `[Prisma]` Modos de visão Detalhes, Lista, Ícones e Blocos com miniaturas aceleradas em GPU (SDR + HDR10 `.jxr`, AVIF, WebP, SVG e vídeo), agrupamento por critério e cálculo de tamanho de pastas em `0 ms` via MFT+USN.
+- [x] **7.1** `[Win11]` `[WinRust]` Abas nativas + opção de abrir pastas na mesma janela + `Dual-Pane (F3)` (com `F5` copiar / `F6` mover entre painéis) + `Colunas Miller (F4)`.
+- [x] **7.2** `[Win11]` `[WinRust]` Navegação completa: Voltar, Avançar, Acima, botões X1/X2 do mouse, histórico recente, Breadcrumb interativo por segmento e barra `Ctrl+L` com autocompletar (`%AMBIENTE%`, `shell:*`).
+- [x] **7.3** `[Win11]` `[WinRust]` Barra lateral modular: Acesso Rápido fixável, Este Computador com leitura SMART, Lixeira (esvaziar/restaurar em segundo plano), OneDrive/Google DriveFS/Dropbox, distribuições WSL, compartilhamentos SMB `\\servidor` com fixação, celulares/câmeras MTP via `IPortableDevice` e desbloqueio BitLocker.
+- [x] **7.4** `[Win11]` `[WinRust]` Selos de status de nuvem `cfapi` de primeira classe (`0x0044_1000`) exibindo estado local/nuvem/sincronizando sem nunca provocar hidratação acidental de arquivos online-only.
+- [x] **7.5** `[Win11]` `[Prisma]` Modos de visão Detalhes, Lista, Ícones e Blocos com miniaturas aceleradas em GPU (SDR + HDR10 `.jxr`, AVIF, WebP, SVG e vídeo), agrupamento por critério e cálculo de tamanho de pastas em `0 ms` via MFT+USN.
 - [ ] **7.6** `[WinRust]` `[Prisma]` `QuickView` (`Espaço` ou hover opcional) com visualização instantânea de imagens SDR e HDR10 `.jxr`, áudio/vídeo com forma de onda, código-fonte com realce, Markdown, PDF, fontes e conteúdo de arquivos compactados.
 - [ ] **7.7** `[Prisma]` Motor de operações não bloqueantes via `copy.rs` (I/O unbuffered NVMe, clone de bloco CoW em ReFS, fila dedicada em HDD, pausa/retomada, `SHA-256`/`BLAKE3`, diálogo visual de conflitos) e `erase.rs`.
 - [ ] **7.8** `[Win11]` `[WinRust]` Navegação virtual dentro de pacotes e compressão/extração multi-núcleo para `.zip`, `.7z`, `.tar.gz` e `.rar`, além de montagem nativa de `.iso` e `.vhdx`.

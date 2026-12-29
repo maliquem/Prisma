@@ -505,13 +505,46 @@ impl FilesState {
         }
     }
 
+    fn canonical_quick_access_key(raw: &str) -> String {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix("shell:").or_else(|| trimmed.strip_prefix("SHELL:")) {
+            let key = rest.trim().to_ascii_lowercase();
+            let guid = match key.as_str() {
+                "desktop" => Some(&windows::Win32::UI::Shell::FOLDERID_Desktop),
+                "downloads" => Some(&windows::Win32::UI::Shell::FOLDERID_Downloads),
+                "personal" | "documents" => Some(&windows::Win32::UI::Shell::FOLDERID_Documents),
+                "my pictures" | "pictures" => Some(&windows::Win32::UI::Shell::FOLDERID_Pictures),
+                "my music" | "music" => Some(&windows::Win32::UI::Shell::FOLDERID_Music),
+                "my video" | "videos" => Some(&windows::Win32::UI::Shell::FOLDERID_Videos),
+                _ => None,
+            };
+            if let Some(g) = guid {
+                let p = crate::sys::known_folder(g);
+                if !p.as_os_str().is_empty() {
+                    return p
+                        .to_string_lossy()
+                        .trim_end_matches(['\\', '/'])
+                        .to_ascii_lowercase();
+                }
+            }
+        }
+        trimmed
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    }
+
     pub fn pin_quick_access(&mut self, label: String, path: String) -> bool {
         let clean_path = clean_text(&path, 512);
         if clean_path.is_empty() || self.pinned_quick_access.len() >= MAX_PINNED_QUICK_ACCESS {
             return false;
         }
-        let low = clean_path.to_ascii_lowercase();
-        if self.pinned_quick_access.iter().any(|p| p.path.to_ascii_lowercase() == low) {
+        let canon = Self::canonical_quick_access_key(&clean_path);
+        if self
+            .pinned_quick_access
+            .iter()
+            .any(|p| Self::canonical_quick_access_key(&p.path) == canon)
+        {
             return false;
         }
         let clean_label = {
@@ -535,9 +568,12 @@ impl FilesState {
 
     pub fn unpin_quick_access(&mut self, path: &str) -> bool {
         let low = path.trim().to_ascii_lowercase();
+        let canon = Self::canonical_quick_access_key(path);
         let before = self.pinned_quick_access.len();
-        self.pinned_quick_access
-            .retain(|p| p.path.to_ascii_lowercase() != low);
+        self.pinned_quick_access.retain(|p| {
+            p.path.trim().to_ascii_lowercase() != low
+                && Self::canonical_quick_access_key(&p.path) != canon
+        });
         self.pinned_quick_access.len() != before
     }
 
@@ -647,5 +683,22 @@ mod tests {
         assert_eq!(FilesState::load_from(&bom_file), expected);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unpin_quick_access_matches_seeded_shell_uris_and_prevents_duplicates() {
+        let mut st = FilesState::default();
+        let desktop = crate::sys::known_folder(&windows::Win32::UI::Shell::FOLDERID_Desktop);
+        if !desktop.as_os_str().is_empty() {
+            let desktop_s = desktop.to_string_lossy().to_string();
+            // Pinning resolved Desktop path must NOT duplicate seeded "shell:Desktop".
+            assert!(!st.pin_quick_access("Desktop".into(), desktop_s.clone()));
+            // Unpinning resolved Desktop path MUST remove seeded "shell:Desktop".
+            assert!(st.unpin_quick_access(&desktop_s));
+            assert!(!st
+                .pinned_quick_access
+                .iter()
+                .any(|p| p.path.eq_ignore_ascii_case("shell:Desktop")));
+        }
     }
 }

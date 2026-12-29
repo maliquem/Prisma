@@ -309,6 +309,9 @@ pub fn enumerate_directory(
     if norm == VIRTUAL_RECYCLE_BIN {
         return Ok(enumerate_recycle_bin());
     }
+    if norm.len() >= 6 && norm[..6].eq_ignore_ascii_case("mtp://") {
+        return crate::files::sidebar::enumerate_mtp_uri(&norm);
+    }
 
     let base_lp = crate::sys::mft::long_path_str(Path::new(&norm));
     let pattern = format!("{}\\*", base_lp.trim_end_matches('\\'));
@@ -483,29 +486,11 @@ fn enumerate_this_pc() -> Vec<FsEntry> {
     out
 }
 
-/// Safely lists deleted items from the current user's `$Recycle.Bin\<SID>` metadata without
-/// hydrating any cloud placeholders.
+/// Safely lists deleted items from the current user's `$Recycle.Bin\<SID>\$I*` metadata
+/// (supporting Windows Vista/7 v1 and Windows 10/11 v2 headers) without hydrating cloud placeholders.
 fn enumerate_recycle_bin() -> Vec<FsEntry> {
-    let Some(sid) = crate::sys::current_user_sid() else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let mask = unsafe { GetLogicalDrives() };
-    for bit in 0..26u32 {
-        if (mask & (1u32 << bit)) == 0 {
-            continue;
-        }
-        let letter = (b'A' + bit as u8) as char;
-        let bin_dir = format!("{letter}:\\$Recycle.Bin\\{sid}");
-        if let Ok(items) = enumerate_directory(&bin_dir, true, None) {
-            for item in items {
-                if item.name.starts_with("$R") {
-                    out.push(item);
-                }
-            }
-        }
-    }
-    out
+    let items = crate::files::sidebar::enumerate_recycle_bin_items();
+    crate::files::sidebar::recycle_items_to_entries(&items)
 }
 
 /// Zero-allocation natural string comparator (`file2.txt` < `file10.txt`, case-insensitive).

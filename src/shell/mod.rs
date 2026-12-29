@@ -56,6 +56,8 @@ pub enum ShellCli {
     Bar,
     Files { path: Option<PathBuf>, select: bool },
     SmokeTest,
+    FilesSmokeTest,
+    FilesQaCapture(PathBuf),
 }
 
 /// Parses Prisma Shell CLI flags from an iterator of arguments (skipping `argv[0]`).
@@ -73,6 +75,16 @@ where
     }
     if items.iter().any(|a| a == "--shell-smoke-test") {
         return Some(ShellCli::SmokeTest);
+    }
+    if items.iter().any(|a| a == "--files-smoke-test") {
+        return Some(ShellCli::FilesSmokeTest);
+    }
+    for a in &items {
+        if let Some(dir) = a.strip_prefix("--files-qa-capture=") {
+            if !dir.is_empty() {
+                return Some(ShellCli::FilesQaCapture(PathBuf::from(dir)));
+            }
+        }
     }
     if items.iter().any(|a| a == "--bar") {
         return Some(ShellCli::Bar);
@@ -110,6 +122,8 @@ pub fn run_args() -> Option<i32> {
     let code = match cli {
         ShellCli::BarWatch(pid) => run_bar_watch(pid),
         ShellCli::SmokeTest => run_smoke_test(),
+        ShellCli::FilesSmokeTest => crate::files::run_files_smoke_test(),
+        ShellCli::FilesQaCapture(dir) => crate::files::run_files_qa_capture(&dir),
         ShellCli::Bar => run_shell_host(ShellSurfaceKind::Bar),
         ShellCli::Files { path, select } => crate::files::run_files_window(path, select),
     };
@@ -599,6 +613,11 @@ mod tests {
         assert_eq!(parse_args(["--bar-watch=4242"]), Some(ShellCli::BarWatch(4242)));
         assert_eq!(parse_args(["--bar-watch=invalid"]), Some(ShellCli::BarWatch(0)));
         assert_eq!(parse_args(["--shell-smoke-test"]), Some(ShellCli::SmokeTest));
+        assert_eq!(parse_args(["--files-smoke-test"]), Some(ShellCli::FilesSmokeTest));
+        assert_eq!(
+            parse_args(["--files-qa-capture=C:\\temp\\qa"]),
+            Some(ShellCli::FilesQaCapture(PathBuf::from(r"C:\temp\qa")))
+        );
         assert_eq!(
             parse_args(["--files"]),
             Some(ShellCli::Files { path: None, select: false })

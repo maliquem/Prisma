@@ -686,6 +686,7 @@ pub struct FilePane {
     pub id: usize,
     pub tabs: Vec<FileTab>,
     pub active_tab: usize,
+    pub view_mode: Option<crate::files::state::ViewMode>,
 }
 
 impl FilePane {
@@ -694,7 +695,13 @@ impl FilePane {
             id,
             tabs: vec![initial_tab],
             active_tab: 0,
+            view_mode: None,
         }
+    }
+
+    #[inline]
+    pub fn effective_view_mode(&self, state: &FilesState) -> crate::files::state::ViewMode {
+        self.view_mode.unwrap_or(state.view_mode)
     }
 
     pub fn active(&self) -> &FileTab {
@@ -1142,8 +1149,16 @@ impl FilesWorkspace {
         let src_pane = self.active_pane;
         let dst_pane = 1 - src_pane;
         let dst_path = self.panes[dst_pane].active().path.clone();
-        if dst_path.starts_with("virtual://") {
-            return Err("Destination pane is a virtual folder".into());
+        if dst_path.starts_with("virtual://")
+            || (dst_path.len() >= 6 && dst_path[..6].eq_ignore_ascii_case("mtp://"))
+        {
+            return Err("Destination pane does not accept direct file transfers".into());
+        }
+        let src_path = self.panes[src_pane].active().path.clone();
+        if src_path.starts_with("virtual://")
+            || (src_path.len() >= 6 && src_path[..6].eq_ignore_ascii_case("mtp://"))
+        {
+            return Err("Move/transfer from virtual or MTP source is not supported here".into());
         }
         let sources = self.panes[src_pane].active().selected_paths();
         if sources.is_empty() {

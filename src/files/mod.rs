@@ -8,8 +8,14 @@
 pub mod folder_size;
 pub mod fs_list;
 pub mod path_nav;
+pub mod qa;
+pub mod sidebar;
 pub mod state;
 pub mod tabs_panes;
+pub mod thumbs;
+pub mod views;
+
+pub use qa::{run_files_qa_capture, run_files_smoke_test};
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -67,17 +73,34 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use self::folder_size::FolderSizeEngine;
 use self::fs_list::{
-    format_size, format_unix_time, visible_row_range, CloudBadge, DirWatcher, DisplayRow,
-    DriveFsCache, FsEntry,
+    format_size, format_unix_time, visible_row_range, DirWatcher, DisplayRow, DriveFsCache,
+    FsEntry,
 };
 use self::path_nav::{
     clipboard_get_text, clipboard_set_text, draw_d2d_line_editor, list_sibling_subfolders,
-    normalize_display_path, parse_breadcrumbs, resolve_nav_input,
+    normalize_display_path, parse_breadcrumbs, D2dLineEditor,
 };
-use self::state::{FilesState, GroupBy, PaneMode, SortColumn};
+use self::sidebar::{
+    build_sidebar_nodes, copy_mtp_uri_to_local, current_process_is_elevated, sanitize_smb_unc,
+    spawn_bitlocker_unlock, spawn_empty_recycle_bin, spawn_restore_recycle_paths, zeroize_string,
+    SidebarEngine, SidebarNodeKind, SidebarSnapshot,
+};
+use self::state::{
+    step_icon_size_dip, FilesState, GroupBy, PaneMode, SortColumn, ViewMode,
+    MAX_SIDEBAR_WIDTH_DIP, MIN_SIDEBAR_WIDTH_DIP,
+};
 use self::tabs_panes::{
     BreadcrumbPopover, CloseTabOutcome, FilePane, FileTab, FilesWorkspace, HistoryDropdown,
     MarqueeSelection, TabDragState, TransferJob,
+};
+use self::thumbs::ThumbnailEngine;
+use self::views::{
+    compute_recycle_bar_layout, compute_sidebar_rows, compute_view_metrics, draw_details_header,
+    draw_matte_icon, draw_modular_sidebar, draw_recycle_bin_bar, draw_this_pc_view,
+    draw_view_details, draw_view_icons, draw_view_list, draw_view_mode_pill, draw_view_tiles,
+    ensure_entry_visible_in_view, entry_matte_icon, hit_test_this_pc, hit_test_view,
+    is_recycle_bin_path, is_this_pc_path, select_entries_in_marquee, step_selection_2d,
+    this_pc_total_height, RecycleBarLayout, SidebarRowHit, ViewHit, ViewMetrics,
 };
 use crate::shell::comp::{
     apply_window_backdrop, draw_shell_chrome, enable_per_monitor_dpi_v2,
@@ -96,6 +119,9 @@ const WM_FILES_DIR_CHANGED: u32 = WM_USER + 401;
 const WM_FILES_SIZE_READY: u32 = WM_USER + 402;
 const WM_FILES_XFER_DONE: u32 = WM_USER + 403;
 const WM_FILES_DRIVEFS_READY: u32 = WM_USER + 404;
+const WM_FILES_SIDEBAR_READY: u32 = WM_USER + 405;
+const WM_FILES_THUMB_READY: u32 = WM_USER + 406;
+const WM_FILES_ASYNC_ACTION_DONE: u32 = WM_USER + 407;
 
 const TIMER_ANIM_ID: usize = 1;
 const TIMER_XFER_ID: usize = 2;
@@ -519,14 +545,14 @@ impl Drop for SingleInstanceBus {
 // ---------- Interactive Hit-Test & Cached Layout ----------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CaptionButton {
+pub(crate) enum CaptionButton {
     Minimize,
     Maximize,
     Close,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum HoverTarget {
+pub(crate) enum HoverTarget {
     #[default]
     None,
     Caption(CaptionButton),
@@ -541,14 +567,23 @@ enum HoverTarget {
     FilterBtn,
     FilterClearBtn,
     GroupBtn,
+    ViewModeBtn(usize),
     BreadcrumbSeg(usize),
     BreadcrumbChev(usize),
     Tab(usize, usize),
     TabClose(usize, usize),
     NewTab(usize),
     Sidebar(usize),
+    SidebarAction(usize),
+    SidebarResize,
     Splitter,
+    ColResize(usize, usize),
     ListRow(usize, usize),
+    ThisPcDrive(usize, usize),
+    RecycleRestore(usize),
+    RecycleEmpty(usize),
+    RecycleConfirmYes(usize),
+    RecycleConfirmNo(usize),
     MillerRow(usize, usize),
     XferPause,
     XferCancel,
@@ -575,6 +610,41 @@ impl HoverTarget {
             HoverTarget::FilterBtn => h.u8(10),
             HoverTarget::FilterClearBtn => h.u8(11),
             HoverTarget::GroupBtn => h.u8(12),
+            HoverTarget::ViewModeBtn(i) => {
+                h.u8(26);
+                h.usize(i);
+            }
+            HoverTarget::SidebarAction(i) => {
+                h.u8(27);
+                h.usize(i);
+            }
+            HoverTarget::SidebarResize => h.u8(28),
+            HoverTarget::ColResize(p, c) => {
+                h.u8(29);
+                h.usize(p);
+                h.usize(c);
+            }
+            HoverTarget::ThisPcDrive(p, i) => {
+                h.u8(30);
+                h.usize(p);
+                h.usize(i);
+            }
+            HoverTarget::RecycleRestore(p) => {
+                h.u8(31);
+                h.usize(p);
+            }
+            HoverTarget::RecycleEmpty(p) => {
+                h.u8(32);
+                h.usize(p);
+            }
+            HoverTarget::RecycleConfirmYes(p) => {
+                h.u8(33);
+                h.usize(p);
+            }
+            HoverTarget::RecycleConfirmNo(p) => {
+                h.u8(34);
+                h.usize(p);
+            }
             HoverTarget::BreadcrumbSeg(i) => {
                 h.u8(13);
                 h.usize(i);
@@ -626,7 +696,7 @@ impl HoverTarget {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 struct PaneLayout {
     pane_idx: usize,
     bounds: Rect,
@@ -634,19 +704,44 @@ struct PaneLayout {
     tab_rects: Vec<Rect>,
     tab_close_rects: Vec<Rect>,
     new_tab_rect: Rect,
+    recycle_bar: RecycleBarLayout,
     header_rect: Rect,
     col_rects: [Rect; 4],
+    col_divider_rects: [Rect; 3],
     col_visible: [bool; 4],
     list_rect: Rect,
     scrollbar_rect: Rect,
+    view_mode: ViewMode,
+    view_metrics: ViewMetrics,
 }
 
-#[derive(Clone, Debug, Default)]
-struct SidebarItemLayout {
-    bounds: Rect,
-    label: String,
-    raw_path: String,
-    resolved_path: String,
+impl Default for PaneLayout {
+    fn default() -> Self {
+        Self {
+            pane_idx: 0,
+            bounds: Rect::default(),
+            tab_strip_clip: Rect::default(),
+            tab_rects: Vec::new(),
+            tab_close_rects: Vec::new(),
+            new_tab_rect: Rect::default(),
+            recycle_bar: RecycleBarLayout::default(),
+            header_rect: Rect::default(),
+            col_rects: [Rect::default(); 4],
+            col_divider_rects: [Rect::default(); 3],
+            col_visible: [true, false, false, false],
+            list_rect: Rect::default(),
+            scrollbar_rect: Rect::default(),
+            view_mode: ViewMode::Details,
+            view_metrics: ViewMetrics {
+                mode: ViewMode::Details,
+                cell_w: 200.0,
+                cell_h: LIST_ROW_H,
+                cols: 1,
+                total_height: 0.0,
+                bands: Vec::new(),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -658,7 +753,7 @@ struct BreadcrumbItemLayout {
 }
 
 #[derive(Clone, Debug, Default)]
-struct FilesLayout {
+pub(crate) struct FilesLayout {
     width_dip: f32,
     height_dip: f32,
     layout_rev: u64,
@@ -684,8 +779,12 @@ struct FilesLayout {
     filter_input_rect: Rect,
     filter_clear_rect: Rect,
     btn_group: Rect,
+    view_pill_rect: Rect,
+    view_mode_btns: [Rect; 4],
     sidebar_rect: Rect,
-    sidebar_items: Vec<SidebarItemLayout>,
+    sidebar_resize_rect: Rect,
+    sidebar_rows: Vec<SidebarRowHit>,
+    sidebar_content_h: f32,
     content_rect: Rect,
     splitter_rect: Rect,
     pane_layouts: Vec<PaneLayout>,
@@ -726,6 +825,16 @@ struct FilesHost {
     surface: Option<ShellSurface>,
     drivefs: DriveFsCache,
     size_engine: FolderSizeEngine,
+    sidebar: SidebarEngine,
+    sidebar_snap: SidebarSnapshot,
+    sidebar_scroll_y: f32,
+    sidebar_resizing: bool,
+    col_resizing: Option<(usize, usize, f32, [u16; 4])>,
+    folder_drag_to_sidebar: Option<(f32, f32, String, String)>,
+    thumbs: ThumbnailEngine,
+    smb_pin_editor: Option<D2dLineEditor>,
+    bitlocker_prompt: Option<(char, D2dLineEditor)>,
+    recycle_confirm_empty: bool,
     workspace: FilesWorkspace,
     watchers: Vec<Option<DirWatcher>>,
     layout: FilesLayout,
@@ -787,13 +896,55 @@ impl FilesHost {
         self.notice_timer_on = true;
     }
 
+    fn dismiss_sidebar_prompts(&mut self) {
+        self.smb_pin_editor = None;
+        if let Some((_, ref mut ed)) = self.bitlocker_prompt {
+            zeroize_string(&mut ed.text);
+        }
+        self.bitlocker_prompt = None;
+    }
+
+    fn trigger_bitlocker_unlock_ui(&mut self, letter: char) {
+        self.dismiss_sidebar_prompts();
+        if current_process_is_elevated() {
+            self.bitlocker_prompt = Some((letter, D2dLineEditor::default()));
+            self.mark_dirty();
+        } else {
+            // Non-elevated: invoke native Windows `unlock-bde` dialog directly without asking the
+            // user to type a password that would otherwise be discarded.
+            spawn_bitlocker_unlock(
+                letter,
+                String::new(),
+                self.hwnd,
+                WM_FILES_ASYNC_ACTION_DONE,
+                std::sync::Arc::clone(&self.sidebar.async_action_notice),
+            );
+            self.set_notice_timed(format!("Opening Windows BitLocker unlock for {letter}:…"));
+            self.mark_dirty();
+        }
+    }
+
     fn clear_all_drags(&mut self) {
         self.workspace.splitter_dragging = false;
         self.workspace.tab_drag = None;
         self.workspace.marquee = None;
         self.pending_marquee = None;
         self.scrollbar_drag_pane = None;
+        self.sidebar_resizing = false;
+        self.col_resizing = None;
+        self.folder_drag_to_sidebar = None;
         self.workspace.active_tab_mut().address_editor.dragging = false;
+    }
+
+    fn set_view_mode(&mut self, mode: ViewMode) {
+        self.workspace.state.view_mode = mode;
+        let p = self.workspace.active_pane;
+        if let Some(pane) = self.workspace.panes.get_mut(p) {
+            pane.view_mode = Some(mode);
+        }
+        self.thumbs.begin_viewport_pass();
+        self.save_state_now();
+        self.mark_layout_dirty();
     }
 
     fn reload_theme_from_shm(&mut self) {
@@ -878,6 +1029,7 @@ impl FilesHost {
     }
 
     fn trim_vram(&mut self) {
+        self.thumbs.clear_gpu_bitmaps();
         if let Some(ref mut surf) = self.surface {
             surf.trim_gpu();
         }
@@ -907,6 +1059,14 @@ impl FilesHost {
         h.bool(self.window_active);
         h.bool(self.maximized);
         h.u8(self.workspace.pane_mode as u8);
+        h.u8(self.workspace.state.view_mode as u8);
+        h.u32(self.workspace.state.icon_size_dip as u32);
+        h.u32(self.workspace.state.sidebar_width_dip as u32);
+        h.u64(self.sidebar_snap.revision);
+        h.u64(self.thumbs.ready_revision());
+        h.bool(self.recycle_confirm_empty);
+        h.bool(self.smb_pin_editor.is_some());
+        h.bool(self.bitlocker_prompt.is_some());
         h.usize(self.workspace.active_pane);
         h.f32(self.workspace.split_ratio);
         h.f32(self.workspace.miller.slide_offset_dip);
@@ -938,303 +1098,15 @@ impl FilesHost {
         {
             return;
         }
-
-        let mut l = FilesLayout {
-            width_dip: w,
-            height_dip: h,
-            layout_rev: self.layout_rev,
-            ..Default::default()
-        };
-        l.tab_bar_rect = rect(0.0, 0.0, w, TAB_BAR_H);
-
-        // Right-side caption buttons (Close, Maximize, Minimize).
-        l.btn_close = rect(w - CAPTION_BTN_W, 0.0, CAPTION_BTN_W, TAB_BAR_H);
-        l.btn_max = rect(w - CAPTION_BTN_W * 2.0, 0.0, CAPTION_BTN_W, TAB_BAR_H);
-        l.btn_min = rect(w - CAPTION_BTN_W * 3.0, 0.0, CAPTION_BTN_W, TAB_BAR_H);
-
-        // Mode toggle pills left of caption buttons.
-        let pill_h = 24.0;
-        let pill_y = (TAB_BAR_H - pill_h) * 0.5;
-        let mut rx = l.btn_min.x - 10.0;
-        let sw_w = 54.0;
-        rx -= sw_w;
-        l.btn_single_win = rect(rx, pill_y, sw_w, pill_h);
-        rx -= 6.0;
-        let miller_w = 70.0;
-        rx -= miller_w;
-        l.btn_miller = rect(rx, pill_y, miller_w, pill_h);
-        rx -= 6.0;
-        let dual_w = 66.0;
-        rx -= dual_w;
-        l.btn_dual = rect(rx, pill_y, dual_w, pill_h);
-
-        // Primary pane tab strip strictly bounded to `tabs_start_x .. max_tabs_right` (never overflows pills/caption).
-        let tabs_start_x = 42.0;
-        let plus_w = 26.0;
-        let max_tabs_right = (l.btn_dual.x - 8.0).max(tabs_start_x + 48.0);
-        let avail_for_tabs = (max_tabs_right - tabs_start_x - plus_w - 4.0).max(32.0);
-        let p0_tabs = self.workspace.panes[0].tabs.len().max(1);
-        let tab_w = (avail_for_tabs / p0_tabs as f32).min(196.0).max(24.0);
-        let mut tx = tabs_start_x;
-        let mut p0_tab_rects = Vec::with_capacity(p0_tabs);
-        let mut p0_close_rects = Vec::with_capacity(p0_tabs);
-        for _ in 0..p0_tabs {
-            let draw_w = (tab_w - 3.0).max(20.0);
-            if tx + draw_w > max_tabs_right - plus_w {
-                break;
-            }
-            let tr = rect(tx, 5.0, draw_w, TAB_BAR_H - 5.0);
-            let cr = if draw_w >= 54.0 {
-                rect(tr.right() - 20.0, tr.y + (tr.h - 18.0) * 0.5, 18.0, 18.0)
-            } else {
-                Rect::default()
-            };
-            p0_tab_rects.push(tr);
-            p0_close_rects.push(cr);
-            tx += tab_w;
-        }
-        let p0_new_tab = rect(tx.min(max_tabs_right - plus_w), 8.0, plus_w, 24.0);
-        let p0_strip_clip = rect(tabs_start_x, 0.0, (max_tabs_right - tabs_start_x).max(0.0), TAB_BAR_H);
-        let drag_x = p0_new_tab.right() + 4.0;
-        l.caption_drag_rect = rect(drag_x, 0.0, (l.btn_dual.x - drag_x - 4.0).max(0.0), TAB_BAR_H);
-
-        // Row 2: Navigation + Breadcrumb / Ctrl+L bar + Filter + GroupBy pill.
-        l.nav_bar_rect = rect(0.0, TAB_BAR_H, w, NAV_BAR_H);
-        let ny = TAB_BAR_H + 5.0;
-        let nh = 28.0;
-        let mut nx = 10.0;
-        l.btn_back = rect(nx, ny, 28.0, nh);
-        nx += 30.0;
-        l.btn_fwd = rect(nx, ny, 28.0, nh);
-        nx += 30.0;
-        l.btn_up = rect(nx, ny, 28.0, nh);
-        nx += 30.0;
-        l.btn_refresh = rect(nx, ny, 28.0, nh);
-        nx += 30.0;
-        l.btn_history = rect(nx, ny, 24.0, nh);
-        nx += 30.0;
-
-        let group_w = 88.0;
-        let filter_open = self.workspace.active_tab().filter_open;
-        let filter_btn_w = if filter_open { 184.0 } else { 74.0 };
-        l.btn_group = rect(w - 10.0 - group_w, ny, group_w, nh);
-        let filter_x = l.btn_group.x - 6.0 - filter_btn_w;
-        l.btn_filter = rect(filter_x, ny, filter_btn_w, nh);
-        l.filter_input_rect = l.btn_filter;
-        l.filter_clear_rect = if filter_open {
-            rect(l.filter_input_rect.right() - 22.0, ny + 4.0, 18.0, nh - 8.0)
-        } else {
-            Rect::default()
-        };
-
-        let addr_w = (l.btn_filter.x - 8.0 - nx).max(120.0);
-        l.address_rect = rect(nx, ny, addr_w, nh);
-
-        // Right-to-left Breadcrumb layout so the current (rightmost) folder is ALWAYS visible!
-        let active_path = self.workspace.active_tab().path.clone();
-        let segs = parse_breadcrumbs(&active_path);
-        let seg_widths: Vec<f32> = segs
-            .iter()
-            .map(|s| (measure_raw(&s.label, 12.0, Weight::Regular) + 14.0).clamp(30.0, 180.0))
-            .collect();
-        let avail_b = (l.address_rect.w - 16.0).max(40.0);
-        let mut first_fit = segs.len();
-        let mut used = 0.0f32;
-        for i in (0..segs.len()).rev() {
-            let need = seg_widths[i] + if segs[i].has_chevron { 16.0 } else { 0.0 };
-            if first_fit < segs.len() && used + need > avail_b - 22.0 {
-                break;
-            }
-            used += need;
-            first_fit = i;
-        }
-        l.breadcrumb_overflowed = first_fit > 0;
-        let mut bx = l.address_rect.x + 6.0;
-        let b_max = l.address_rect.right() - 6.0;
-        if l.breadcrumb_overflowed {
-            // Leading `«` button navigates to the immediate hidden parent segment.
-            let parent_idx = first_fit.saturating_sub(1);
-            l.breadcrumb_segs.push(BreadcrumbItemLayout {
-                bounds: rect(bx, ny + 2.0, 20.0, nh - 4.0),
-                label: "«".into(),
-                path: segs[parent_idx].path.clone(),
-                is_last: false,
-            });
-            bx += 20.0;
-        }
-        for i in first_fit..segs.len() {
-            let sw = seg_widths[i].min((b_max - bx).max(24.0));
-            l.breadcrumb_segs.push(BreadcrumbItemLayout {
-                bounds: rect(bx, ny + 2.0, sw, nh - 4.0),
-                label: segs[i].label.clone(),
-                path: segs[i].path.clone(),
-                is_last: i + 1 == segs.len(),
-            });
-            bx += sw;
-            if segs[i].has_chevron && bx + 16.0 <= b_max {
-                l.breadcrumb_chevs
-                    .push((rect(bx, ny + 2.0, 16.0, nh - 4.0), segs[i].path.clone()));
-                bx += 16.0;
-            }
-        }
-
-        // Main content area + bottom status bar.
-        let content_top = TAB_BAR_H + NAV_BAR_H;
-        let content_h = (h - content_top - STATUS_BAR_H).max(60.0);
-        l.status_bar_rect = rect(0.0, h - STATUS_BAR_H, w, STATUS_BAR_H);
-
-        // Sidebar with pre-resolved paths (zero SHGetKnownFolderPath calls inside draw_files_frame!).
-        let sidebar_w = if self.workspace.state.sidebar_visible && w >= 680.0 {
-            self.workspace.state.sidebar_width_dip as f32
-        } else {
-            0.0
-        };
-        l.sidebar_rect = rect(0.0, content_top, sidebar_w, content_h);
-        if sidebar_w > 0.0 {
-            let mut sy = content_top + 28.0;
-            for pin in &self.workspace.state.pinned_quick_access {
-                if sy + 28.0 > l.sidebar_rect.bottom() - 8.0 {
-                    break;
-                }
-                l.sidebar_items.push(SidebarItemLayout {
-                    bounds: rect(8.0, sy, sidebar_w - 16.0, 26.0),
-                    label: pin.label.clone(),
-                    raw_path: pin.path.clone(),
-                    resolved_path: resolve_nav_input(&pin.path),
-                });
-                sy += 28.0;
-            }
-            if !self.workspace.state.pinned_smb_shares.is_empty() {
-                sy += 24.0;
-                for pin in &self.workspace.state.pinned_smb_shares {
-                    if sy + 28.0 > l.sidebar_rect.bottom() - 8.0 {
-                        break;
-                    }
-                    l.sidebar_items.push(SidebarItemLayout {
-                        bounds: rect(8.0, sy, sidebar_w - 16.0, 26.0),
-                        label: pin.label.clone(),
-                        raw_path: pin.path.clone(),
-                        resolved_path: resolve_nav_input(&pin.path),
-                    });
-                    sy += 28.0;
-                }
-            }
-        }
-
-        l.content_rect = rect(sidebar_w, content_top, (w - sidebar_w).max(120.0), content_h);
-
-        if self.workspace.active_transfer.is_some() {
-            let by = l.status_bar_rect.y + 3.0;
-            let bh = STATUS_BAR_H - 6.0;
-            l.xfer_cancel_rect = rect(w - 64.0, by, 56.0, bh);
-            l.xfer_pause_rect = rect(l.xfer_cancel_rect.x - 62.0, by, 58.0, bh);
-        }
-
-        // Pane layouts (Single, DualPane, Miller).
-        match self.workspace.pane_mode {
-            PaneMode::Single => {
-                let mut pl = build_pane_layout(0, l.content_rect, false, &self.workspace.panes[0]);
-                pl.tab_strip_clip = p0_strip_clip;
-                pl.tab_rects = p0_tab_rects;
-                pl.tab_close_rects = p0_close_rects;
-                pl.new_tab_rect = p0_new_tab;
-                l.pane_layouts.push(pl);
-            }
-            PaneMode::DualPane => {
-                let min_pane = 140.0f32.min((l.content_rect.w - SPLITTER_W) * 0.45);
-                let left_w = ((l.content_rect.w - SPLITTER_W) * self.workspace.split_ratio)
-                    .clamp(min_pane, (l.content_rect.w - SPLITTER_W - min_pane).max(min_pane));
-                let r0 = rect(l.content_rect.x, l.content_rect.y, left_w, l.content_rect.h);
-                l.splitter_rect = rect(r0.right(), l.content_rect.y, SPLITTER_W, l.content_rect.h);
-                let r1 = rect(
-                    l.splitter_rect.right(),
-                    l.content_rect.y,
-                    (l.content_rect.right() - l.splitter_rect.right()).max(100.0),
-                    l.content_rect.h,
-                );
-                let mut pl0 = build_pane_layout(0, r0, false, &self.workspace.panes[0]);
-                pl0.tab_strip_clip = p0_strip_clip;
-                pl0.tab_rects = p0_tab_rects;
-                pl0.tab_close_rects = p0_close_rects;
-                pl0.new_tab_rect = p0_new_tab;
-                l.pane_layouts.push(pl0);
-                if self.workspace.panes.len() >= 2 {
-                    let pl1 = build_pane_layout(1, r1, true, &self.workspace.panes[1]);
-                    l.pane_layouts.push(pl1);
-                }
-            }
-            PaneMode::Miller => {
-                let cw = l.content_rect.w / 3.0;
-                for i in 0..3 {
-                    l.miller_col_rects[i] = rect(
-                        l.content_rect.x + i as f32 * cw,
-                        l.content_rect.y,
-                        cw,
-                        l.content_rect.h,
-                    );
-                }
-                let mut pl0 =
-                    build_pane_layout(0, l.miller_col_rects[1], false, &self.workspace.panes[0]);
-                pl0.tab_strip_clip = p0_strip_clip;
-                pl0.tab_rects = p0_tab_rects;
-                pl0.tab_close_rects = p0_close_rects;
-                pl0.new_tab_rect = p0_new_tab;
-                l.pane_layouts.push(pl0);
-            }
-        }
-
-        // Active popovers.
-        if let Some(ref pop) = self.workspace.breadcrumb_popover {
-            let max_vis = pop.items.len().min(12);
-            let ph = (max_vis as f32 * 26.0 + 8.0).max(34.0);
-            let pw = 240.0f32.min(w - 20.0);
-            let px = pop.anchor_x.min(w - pw - 8.0).max(8.0);
-            l.popover_rect = rect(px, pop.anchor_y, pw, ph);
-            for (i, (_, path)) in pop.items.iter().take(max_vis).enumerate() {
-                l.popover_item_rects.push((
-                    rect(px + 4.0, pop.anchor_y + 4.0 + i as f32 * 26.0, pw - 8.0, 24.0),
-                    path.clone(),
-                ));
-            }
-        } else if let Some(ref hist) = self.workspace.history_dropdown {
-            let max_vis = hist.items.len().min(12);
-            let ph = (max_vis as f32 * 26.0 + 8.0).max(34.0);
-            let pw = 320.0f32.min(w - 20.0);
-            let px = hist.anchor_x.min(w - pw - 8.0).max(8.0);
-            l.popover_rect = rect(px, hist.anchor_y, pw, ph);
-            for (i, (_, path)) in hist.items.iter().take(max_vis).enumerate() {
-                l.popover_item_rects.push((
-                    rect(px + 4.0, hist.anchor_y + 4.0 + i as f32 * 26.0, pw - 8.0, 24.0),
-                    path.clone(),
-                ));
-            }
-        }
-
-        // Ctrl+L autocomplete dropdown.
-        let tab = self.workspace.active_tab();
-        if tab.address_editing && tab.autocomplete.open && !tab.autocomplete.suggestions.is_empty() {
-            let count = tab.autocomplete.suggestions.len().min(10);
-            let ah = count as f32 * 24.0 + 8.0;
-            l.autocomplete_rect = rect(
-                l.address_rect.x,
-                l.address_rect.bottom() + 2.0,
-                l.address_rect.w,
-                ah,
-            );
-            for (i, sugg) in tab.autocomplete.suggestions.iter().take(count).enumerate() {
-                l.autocomplete_item_rects.push((
-                    rect(
-                        l.autocomplete_rect.x + 4.0,
-                        l.autocomplete_rect.y + 4.0 + i as f32 * 24.0,
-                        l.autocomplete_rect.w - 8.0,
-                        22.0,
-                    ),
-                    sugg.clone(),
-                ));
-            }
-        }
-
-        self.layout = l;
+        self.layout = compute_layout_for_frame(
+            w,
+            h,
+            self.layout_rev,
+            &self.workspace,
+            &self.sidebar_snap,
+            self.sidebar_scroll_y,
+            self.recycle_confirm_empty,
+        );
     }
 
     /// Zero-allocation hover hit-test against the cached `self.layout`.
@@ -1303,6 +1175,11 @@ impl FilesHost {
         if l.btn_history.contains(x, y) {
             return HoverTarget::HistoryBtn;
         }
+        for (i, vr) in l.view_mode_btns.iter().enumerate() {
+            if vr.w > 0.0 && vr.contains(x, y) {
+                return HoverTarget::ViewModeBtn(i);
+            }
+        }
         if l.filter_clear_rect.w > 0.0 && l.filter_clear_rect.contains(x, y) {
             return HoverTarget::FilterClearBtn;
         }
@@ -1332,8 +1209,14 @@ impl FilesHost {
                 return HoverTarget::XferCancel;
             }
         }
+        if l.sidebar_resize_rect.w > 0.0 && l.sidebar_resize_rect.contains(x, y) {
+            return HoverTarget::SidebarResize;
+        }
         if l.sidebar_rect.contains(x, y) {
-            for (i, item) in l.sidebar_items.iter().enumerate() {
+            for (i, item) in l.sidebar_rows.iter().enumerate() {
+                if item.action_btn.w > 0.0 && item.action_btn.contains(x, y) {
+                    return HoverTarget::SidebarAction(i);
+                }
                 if item.bounds.contains(x, y) {
                     return HoverTarget::Sidebar(i);
                 }
@@ -1360,11 +1243,54 @@ impl FilesHost {
             }
         } else {
             for pl in &l.pane_layouts {
+                let tab = self.workspace.panes[pl.pane_idx].active();
+                if is_recycle_bin_path(&tab.path) {
+                    if pl.recycle_bar.restore_btn.contains(x, y) {
+                        return HoverTarget::RecycleRestore(pl.pane_idx);
+                    }
+                    if pl.recycle_bar.empty_btn.contains(x, y) {
+                        return HoverTarget::RecycleEmpty(pl.pane_idx);
+                    }
+                    if self.recycle_confirm_empty {
+                        if pl.recycle_bar.confirm_yes_btn.contains(x, y) {
+                            return HoverTarget::RecycleConfirmYes(pl.pane_idx);
+                        }
+                        if pl.recycle_bar.confirm_no_btn.contains(x, y) {
+                            return HoverTarget::RecycleConfirmNo(pl.pane_idx);
+                        }
+                    }
+                }
+                if pl.view_mode == ViewMode::Details && pl.header_rect.contains(x, y) {
+                    for (ci, dr) in pl.col_divider_rects.iter().enumerate() {
+                        if dr.w > 0.0 && dr.contains(x, y) {
+                            return HoverTarget::ColResize(pl.pane_idx, ci);
+                        }
+                    }
+                }
                 if pl.list_rect.contains(x, y) {
-                    let tab = self.workspace.panes[pl.pane_idx].active();
-                    let row = ((y - pl.list_rect.y + tab.scroll_y) / LIST_ROW_H).floor();
-                    if row >= 0.0 && (row as usize) < tab.display_rows.len() {
-                        return HoverTarget::ListRow(pl.pane_idx, row as usize);
+                    if is_this_pc_path(&tab.path) {
+                        if let Some(di) = hit_test_this_pc(
+                            pl.list_rect,
+                            &self.sidebar_snap.drives,
+                            tab.scroll_y,
+                            x,
+                            y,
+                        ) {
+                            return HoverTarget::ThisPcDrive(pl.pane_idx, di);
+                        }
+                    } else if let Some(hit) = hit_test_view(
+                        pl.list_rect,
+                        &tab.display_rows,
+                        &pl.view_metrics,
+                        tab.scroll_y,
+                        x,
+                        y,
+                    ) {
+                        let row_idx = match hit {
+                            ViewHit::GroupHeader(r) => r,
+                            ViewHit::Entry { row_idx, .. } => row_idx,
+                        };
+                        return HoverTarget::ListRow(pl.pane_idx, row_idx);
                     }
                 }
             }
@@ -1401,6 +1327,14 @@ impl FilesHost {
         };
         let layout = &self.layout;
         let workspace = &mut self.workspace;
+        let sidebar_snap = &self.sidebar_snap;
+        let thumbs = &mut self.thumbs;
+        let smb_ed = self.smb_pin_editor.as_ref();
+        let bl_prompt = self
+            .bitlocker_prompt
+            .as_ref()
+            .map(|(ch, ed)| (*ch, ed));
+        let recycle_confirm = self.recycle_confirm_empty;
         let hover = self.hover_target;
         let maximized = self.maximized;
 
@@ -1412,6 +1346,11 @@ impl FilesHost {
                     ctx,
                     layout,
                     workspace,
+                    sidebar_snap,
+                    thumbs,
+                    smb_ed,
+                    bl_prompt,
+                    recycle_confirm,
                     &palette,
                     corner,
                     hover,
@@ -1431,8 +1370,10 @@ impl FilesHost {
         else {
             return;
         };
+        let path_str = entry.full_path.to_string_lossy().to_string();
         if entry.is_dir {
-            let target = normalize_display_path(&entry.full_path.to_string_lossy());
+            let target = normalize_display_path(&path_str);
+            self.recycle_confirm_empty = false;
             self.workspace.navigate_pane(
                 pane_idx,
                 &target,
@@ -1440,12 +1381,46 @@ impl FilesHost {
                 Some(&self.drivefs),
                 &mut self.size_engine,
             );
+            self.thumbs.begin_viewport_pass();
             if self.workspace.pane_mode == PaneMode::Miller {
                 self.workspace.miller.trigger_slide(1.0);
                 self.sync_miller_anim_timer();
             }
             self.sync_watchers();
             self.mark_layout_dirty();
+        } else if path_str.len() >= 6 && path_str[..6].eq_ignore_ascii_case("mtp://") {
+            let safe_name = sanitize_mtp_filename(&entry.name);
+            let dst = std::env::temp_dir()
+                .join("prisma_mtp_cache")
+                .join(&safe_name);
+            let hwnd_raw = self.hwnd.0 as usize;
+            let slot = std::sync::Arc::clone(&self.sidebar.async_action_notice);
+            self.set_notice_timed(format!("Copying {safe_name} from MTP device…"));
+            let _ = std::thread::Builder::new()
+                .name("prisma-files-mtp-get".into())
+                .spawn(move || {
+                    let _com = ComGuard::init_sta();
+                    let msg = match copy_mtp_uri_to_local(&path_str, &dst) {
+                        Ok(_) => {
+                            launch_path_shell_execute(&dst);
+                            format!("Opened MTP file {safe_name}")
+                        }
+                        Err(e) => format!("MTP copy failed: {e}"),
+                    };
+                    if let Ok(mut g) = slot.lock() {
+                        *g = Some(msg);
+                    }
+                    if hwnd_raw != 0 {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(hwnd_raw as *mut c_void)),
+                                WM_FILES_ASYNC_ACTION_DONE,
+                                WPARAM(4),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                });
         } else {
             launch_path_shell_execute(&entry.full_path);
         }
@@ -1460,6 +1435,64 @@ impl FilesHost {
         // Never swallow Alt+F4 (window close) or Alt+Space (system menu).
         if alt && (vk == VK_F4 || vk == VIRTUAL_KEY(0x20)) {
             return false;
+        }
+
+        // 0. Inline SMB share pin or BitLocker masked unlock prompt inside sidebar.
+        if let Some(ref mut ed) = self.smb_pin_editor {
+            if vk == VK_ESCAPE {
+                self.smb_pin_editor = None;
+                self.mark_dirty();
+                return true;
+            }
+            if vk == VK_RETURN {
+                let raw = ed.text.clone();
+                self.smb_pin_editor = None;
+                if let Some(unc) = sanitize_smb_unc(&raw) {
+                    if self.workspace.state.pin_smb_share(unc.clone(), unc.clone()) {
+                        self.save_state_now();
+                        self.sidebar.trigger_refresh(
+                            self.hwnd,
+                            WM_FILES_SIDEBAR_READY,
+                            self.workspace.state.pinned_smb_shares.clone(),
+                        );
+                        self.set_notice_timed(format!("Pinned SMB share {unc}"));
+                    }
+                } else {
+                    self.set_notice_timed(r"Invalid UNC path (expected \\server\share)");
+                }
+                self.mark_layout_dirty();
+                return true;
+            }
+            if handle_line_editor_nav_keys(self.hwnd, ed, vk, ctrl, shift) {
+                self.mark_dirty();
+            }
+            return true;
+        }
+        if let Some((letter, ref mut ed)) = self.bitlocker_prompt {
+            if vk == VK_ESCAPE {
+                zeroize_string(&mut ed.text);
+                self.bitlocker_prompt = None;
+                self.mark_dirty();
+                return true;
+            }
+            if vk == VK_RETURN {
+                let secret = std::mem::take(&mut ed.text);
+                self.bitlocker_prompt = None;
+                spawn_bitlocker_unlock(
+                    letter,
+                    secret,
+                    self.hwnd,
+                    WM_FILES_ASYNC_ACTION_DONE,
+                    std::sync::Arc::clone(&self.sidebar.async_action_notice),
+                );
+                self.set_notice_timed(format!("Unlocking BitLocker drive {letter}:…"));
+                self.mark_dirty();
+                return true;
+            }
+            if handle_line_editor_nav_keys(self.hwnd, ed, vk, ctrl, shift) {
+                self.mark_dirty();
+            }
+            return true;
         }
 
         // 1. Inline Ctrl+L address editor focus.
@@ -1531,7 +1564,21 @@ impl FilesHost {
             self.mark_layout_dirty();
             return true;
         }
-        if ctrl && !alt && (b'1' as u16..=b'9' as u16).contains(&vk.0) {
+        // Ctrl+Shift+1..4: switch View Mode (Details, List, Icons, Tiles).
+        if ctrl && shift && !alt {
+            let mode = match vk.0 as u8 {
+                b'1' => Some(ViewMode::Details),
+                b'2' => Some(ViewMode::List),
+                b'3' => Some(ViewMode::Icons),
+                b'4' => Some(ViewMode::Tiles),
+                _ => None,
+            };
+            if let Some(m) = mode {
+                self.set_view_mode(m);
+                return true;
+            }
+        }
+        if ctrl && !shift && !alt && (b'1' as u16..=b'9' as u16).contains(&vk.0) {
             let idx = (vk.0 - b'1' as u16) as usize;
             self.workspace.active_pane_mut().select_tab(idx);
             self.workspace.sync_miller(Some(&self.drivefs));
@@ -1552,6 +1599,20 @@ impl FilesHost {
             tab.filter_open = true;
             tab.filter_focused = true;
             tab.filter_editor.select_all();
+            self.mark_layout_dirty();
+            return true;
+        }
+        if ctrl && shift && !alt && vk == VIRTUAL_KEY(b'B' as u16) {
+            self.workspace.state.sidebar_hidden_sections.clear();
+            self.workspace.state.sidebar_visible = true;
+            self.save_state_now();
+            self.set_notice_timed("All sidebar sections restored");
+            self.mark_layout_dirty();
+            return true;
+        }
+        if ctrl && !shift && !alt && vk == VIRTUAL_KEY(b'B' as u16) {
+            self.workspace.state.sidebar_visible = !self.workspace.state.sidebar_visible;
+            self.save_state_now();
             self.mark_layout_dirty();
             return true;
         }
@@ -1610,15 +1671,74 @@ impl FilesHost {
             }
             VK_F5 if !ctrl => {
                 if self.workspace.pane_mode == PaneMode::DualPane {
-                    match self
-                        .workspace
-                        .start_dual_pane_transfer(false, self.hwnd, WM_FILES_XFER_DONE)
+                    let src_p = self.workspace.active_pane;
+                    let dst_p = 1 - src_p;
+                    let src_path = self.workspace.panes[src_p].active().path.clone();
+                    let dst_dir = PathBuf::from(self.workspace.panes[dst_p].active().path.clone());
+                    if src_path.len() >= 6
+                        && src_path[..6].eq_ignore_ascii_case("mtp://")
+                        && !dst_dir.to_string_lossy().starts_with("virtual://")
+                        && !dst_dir.to_string_lossy().to_ascii_lowercase().starts_with("mtp://")
                     {
-                        Ok(()) => {
-                            self.ensure_xfer_timer(true);
-                            self.set_notice_timed("Copying to opposite pane...");
+                        let items: Vec<(String, String)> = self.workspace.panes[src_p]
+                            .active()
+                            .selected
+                            .iter()
+                            .filter_map(|&idx| self.workspace.panes[src_p].active().entries.get(idx))
+                            .filter(|e| !e.is_dir)
+                            .map(|e| (e.full_path.to_string_lossy().to_string(), sanitize_mtp_filename(&e.name)))
+                            .collect();
+                        if items.is_empty() {
+                            self.set_notice_timed("Select one or more MTP files to copy");
+                        } else {
+                            let hwnd_raw = self.hwnd.0 as usize;
+                            let slot = std::sync::Arc::clone(&self.sidebar.async_action_notice);
+                            self.set_notice_timed(format!("Copying {} MTP file(s)…", items.len()));
+                            let _ = std::thread::Builder::new()
+                                .name("prisma-files-mtp-copy".into())
+                                .spawn(move || {
+                                    let _com = ComGuard::init_sta();
+                                    let mut ok = 0usize;
+                                    let mut errs = 0usize;
+                                    for (uri, fname) in items {
+                                        let target = dst_dir.join(&fname);
+                                        if copy_mtp_uri_to_local(&uri, &target).is_ok() {
+                                            ok += 1;
+                                        } else {
+                                            errs += 1;
+                                        }
+                                    }
+                                    let msg = if errs == 0 {
+                                        format!("Copied {ok} MTP file(s)")
+                                    } else {
+                                        format!("Copied {ok} MTP file(s) · {errs} error(s)")
+                                    };
+                                    if let Ok(mut g) = slot.lock() {
+                                        *g = Some(msg);
+                                    }
+                                    if hwnd_raw != 0 {
+                                        unsafe {
+                                            let _ = PostMessageW(
+                                                Some(HWND(hwnd_raw as *mut c_void)),
+                                                WM_FILES_ASYNC_ACTION_DONE,
+                                                WPARAM(5),
+                                                LPARAM(0),
+                                            );
+                                        }
+                                    }
+                                });
                         }
-                        Err(e) => self.set_notice_timed(e),
+                    } else {
+                        match self
+                            .workspace
+                            .start_dual_pane_transfer(false, self.hwnd, WM_FILES_XFER_DONE)
+                        {
+                            Ok(()) => {
+                                self.ensure_xfer_timer(true);
+                                self.set_notice_timed("Copying to opposite pane...");
+                            }
+                            Err(e) => self.set_notice_timed(e),
+                        }
                     }
                     self.mark_layout_dirty();
                 } else {
@@ -1675,49 +1795,117 @@ impl FilesHost {
                 true
             }
             VK_UP => {
-                let vh = self.active_list_viewport_h();
-                self.workspace.active_tab_mut().move_focus_by(-1, shift, LIST_ROW_H, vh);
-                self.workspace.sync_miller(Some(&self.drivefs));
+                if self.workspace.pane_mode == PaneMode::Miller {
+                    let vh = self.active_list_viewport_h();
+                    self.workspace.active_tab_mut().move_focus_by(-1, shift, LIST_ROW_H, vh);
+                    self.workspace.sync_miller(Some(&self.drivefs));
+                } else {
+                    let p = self.workspace.active_pane;
+                    if let Some(pl) = self.layout.pane_layouts.get(p).cloned() {
+                        let tab = self.workspace.panes[p].active_mut();
+                        if let Some(next_e) = step_selection_2d(tab, &pl.view_metrics, 0, -1) {
+                            if shift {
+                                tab.select_range_to(next_e);
+                            } else {
+                                tab.select_single(next_e);
+                            }
+                            ensure_entry_visible_in_view(tab, &pl.view_metrics, next_e, pl.list_rect.h);
+                        }
+                    }
+                }
                 self.mark_dirty();
                 true
             }
             VK_DOWN => {
-                let vh = self.active_list_viewport_h();
-                self.workspace.active_tab_mut().move_focus_by(1, shift, LIST_ROW_H, vh);
-                self.workspace.sync_miller(Some(&self.drivefs));
+                if self.workspace.pane_mode == PaneMode::Miller {
+                    let vh = self.active_list_viewport_h();
+                    self.workspace.active_tab_mut().move_focus_by(1, shift, LIST_ROW_H, vh);
+                    self.workspace.sync_miller(Some(&self.drivefs));
+                } else {
+                    let p = self.workspace.active_pane;
+                    if let Some(pl) = self.layout.pane_layouts.get(p).cloned() {
+                        let tab = self.workspace.panes[p].active_mut();
+                        if let Some(next_e) = step_selection_2d(tab, &pl.view_metrics, 0, 1) {
+                            if shift {
+                                tab.select_range_to(next_e);
+                            } else {
+                                tab.select_single(next_e);
+                            }
+                            ensure_entry_visible_in_view(tab, &pl.view_metrics, next_e, pl.list_rect.h);
+                        }
+                    }
+                }
                 self.mark_dirty();
                 true
             }
             VK_PRIOR => {
-                let vh = self.active_list_viewport_h();
-                let step = ((vh / LIST_ROW_H).floor() as isize).max(1);
-                self.workspace
-                    .active_tab_mut()
-                    .move_focus_by(-step, shift, LIST_ROW_H, vh);
+                let p = self.workspace.active_pane;
+                if let Some(pl) = self.layout.pane_layouts.get(p).cloned() {
+                    let row_h = pl.view_metrics.cell_h.max(LIST_ROW_H);
+                    let page_rows = ((pl.list_rect.h / row_h).floor() as isize).max(1);
+                    let tab = self.workspace.panes[p].active_mut();
+                    if self.workspace.pane_mode == PaneMode::Miller || pl.view_mode == ViewMode::Details {
+                        tab.move_focus_by(-page_rows, shift, LIST_ROW_H, pl.list_rect.h);
+                    } else if let Some(next_e) = step_selection_2d(tab, &pl.view_metrics, 0, -page_rows) {
+                        if shift {
+                            tab.select_range_to(next_e);
+                        } else {
+                            tab.select_single(next_e);
+                        }
+                        ensure_entry_visible_in_view(tab, &pl.view_metrics, next_e, pl.list_rect.h);
+                    }
+                }
                 self.workspace.sync_miller(Some(&self.drivefs));
                 self.mark_dirty();
                 true
             }
             VK_NEXT => {
-                let vh = self.active_list_viewport_h();
-                let step = ((vh / LIST_ROW_H).floor() as isize).max(1);
-                self.workspace
-                    .active_tab_mut()
-                    .move_focus_by(step, shift, LIST_ROW_H, vh);
+                let p = self.workspace.active_pane;
+                if let Some(pl) = self.layout.pane_layouts.get(p).cloned() {
+                    let row_h = pl.view_metrics.cell_h.max(LIST_ROW_H);
+                    let page_rows = ((pl.list_rect.h / row_h).floor() as isize).max(1);
+                    let tab = self.workspace.panes[p].active_mut();
+                    if self.workspace.pane_mode == PaneMode::Miller || pl.view_mode == ViewMode::Details {
+                        tab.move_focus_by(page_rows, shift, LIST_ROW_H, pl.list_rect.h);
+                    } else if let Some(next_e) = step_selection_2d(tab, &pl.view_metrics, 0, page_rows) {
+                        if shift {
+                            tab.select_range_to(next_e);
+                        } else {
+                            tab.select_single(next_e);
+                        }
+                        ensure_entry_visible_in_view(tab, &pl.view_metrics, next_e, pl.list_rect.h);
+                    }
+                }
                 self.workspace.sync_miller(Some(&self.drivefs));
                 self.mark_dirty();
                 true
             }
             VK_HOME => {
-                let vh = self.active_list_viewport_h();
-                self.workspace.active_tab_mut().jump_edge(false, shift, LIST_ROW_H, vh);
+                let p = self.workspace.active_pane;
+                if let Some(pl) = self.layout.pane_layouts.get(p).cloned() {
+                    let tab = self.workspace.panes[p].active_mut();
+                    tab.jump_edge(false, shift, LIST_ROW_H, pl.list_rect.h);
+                    if pl.view_mode != ViewMode::Details {
+                        if let Some(fe) = tab.focused_entry {
+                            ensure_entry_visible_in_view(tab, &pl.view_metrics, fe, pl.list_rect.h);
+                        }
+                    }
+                }
                 self.workspace.sync_miller(Some(&self.drivefs));
                 self.mark_dirty();
                 true
             }
             VK_END => {
-                let vh = self.active_list_viewport_h();
-                self.workspace.active_tab_mut().jump_edge(true, shift, LIST_ROW_H, vh);
+                let p = self.workspace.active_pane;
+                if let Some(pl) = self.layout.pane_layouts.get(p).cloned() {
+                    let tab = self.workspace.panes[p].active_mut();
+                    tab.jump_edge(true, shift, LIST_ROW_H, pl.list_rect.h);
+                    if pl.view_mode != ViewMode::Details {
+                        if let Some(fe) = tab.focused_entry {
+                            ensure_entry_visible_in_view(tab, &pl.view_metrics, fe, pl.list_rect.h);
+                        }
+                    }
+                }
                 self.workspace.sync_miller(Some(&self.drivefs));
                 self.mark_dirty();
                 true
@@ -1730,6 +1918,22 @@ impl FilesHost {
                         self.mark_layout_dirty();
                     }
                     return true;
+                }
+                let p = self.workspace.active_pane;
+                if let Some(pl) = self.layout.pane_layouts.get(p).cloned() {
+                    if pl.view_mode != ViewMode::Details {
+                        let tab = self.workspace.panes[p].active_mut();
+                        if let Some(next_e) = step_selection_2d(tab, &pl.view_metrics, -1, 0) {
+                            if shift {
+                                tab.select_range_to(next_e);
+                            } else {
+                                tab.select_single(next_e);
+                            }
+                            ensure_entry_visible_in_view(tab, &pl.view_metrics, next_e, pl.list_rect.h);
+                            self.mark_dirty();
+                            return true;
+                        }
+                    }
                 }
                 false
             }
@@ -1746,6 +1950,22 @@ impl FilesHost {
                         }
                     }
                     return true;
+                }
+                let p = self.workspace.active_pane;
+                if let Some(pl) = self.layout.pane_layouts.get(p).cloned() {
+                    if pl.view_mode != ViewMode::Details {
+                        let tab = self.workspace.panes[p].active_mut();
+                        if let Some(next_e) = step_selection_2d(tab, &pl.view_metrics, 1, 0) {
+                            if shift {
+                                tab.select_range_to(next_e);
+                            } else {
+                                tab.select_single(next_e);
+                            }
+                            ensure_entry_visible_in_view(tab, &pl.view_metrics, next_e, pl.list_rect.h);
+                            self.mark_dirty();
+                            return true;
+                        }
+                    }
                 }
                 false
             }
@@ -1851,6 +2071,16 @@ impl FilesHost {
         if ch.is_control() {
             return;
         }
+        if let Some(ref mut ed) = self.smb_pin_editor {
+            ed.insert_char(ch);
+            self.mark_dirty();
+            return;
+        }
+        if let Some((_, ref mut ed)) = self.bitlocker_prompt {
+            ed.insert_char(ch);
+            self.mark_dirty();
+            return;
+        }
         if self.workspace.active_tab().address_editing {
             let tab = self.workspace.active_tab_mut();
             tab.address_editor.insert_char(ch);
@@ -1867,8 +2097,17 @@ impl FilesHost {
             self.mark_dirty();
             return;
         }
+        let p = self.workspace.active_pane;
         let vh = self.active_list_viewport_h();
         if self.workspace.active_tab_mut().type_ahead(ch, LIST_ROW_H, vh) {
+            if let Some(pl) = self.layout.pane_layouts.get(p).cloned() {
+                if pl.view_mode != ViewMode::Details {
+                    let tab = self.workspace.panes[p].active_mut();
+                    if let Some(fe) = tab.focused_entry {
+                        ensure_entry_visible_in_view(tab, &pl.view_metrics, fe, pl.list_rect.h);
+                    }
+                }
+            }
             self.workspace.sync_miller(Some(&self.drivefs));
             self.mark_dirty();
         }
@@ -1911,11 +2150,10 @@ impl FilesHost {
             return;
         }
         let tab = self.workspace.panes[pane_idx].active_mut();
-        let total_h = tab.display_rows.len() as f32 * LIST_ROW_H;
+        let total_h = pl.view_metrics.total_height;
         let max_scroll = (total_h - pl.list_rect.h).max(0.0);
         let frac = ((y - track.y) / track.h).clamp(0.0, 1.0);
-        tab.scroll_y = frac * max_scroll;
-        tab.clamp_scroll(LIST_ROW_H, pl.list_rect.h);
+        tab.scroll_y = (frac * max_scroll).clamp(0.0, max_scroll);
     }
 
     /// Returns `true` if a repaint is actually needed (0% CPU/alloc when idle/hover unchanged!).
@@ -1933,6 +2171,73 @@ impl FilesHost {
             if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
                 self.tracking_mouse_leave = true;
             }
+        }
+
+        // Sidebar width resize drag (180..=320 DIP persisted in files_state.json).
+        if self.sidebar_resizing {
+            let new_w = (x.round() as i32).clamp(
+                MIN_SIDEBAR_WIDTH_DIP as i32,
+                MAX_SIDEBAR_WIDTH_DIP as i32,
+            ) as u16;
+            if self.workspace.state.sidebar_width_dip != new_w {
+                self.workspace.state.sidebar_width_dip = new_w;
+                self.mark_layout_dirty();
+            }
+            return true;
+        }
+
+        // Resizable Details column divider drag (1:1 cursor tracking for Name, Date modified, Type, Size).
+        if let Some((_p_idx, col_idx, start_x, start_ws)) = self.col_resizing {
+            let delta = (x - start_x).round() as i32;
+            let mins = [110i32, 96, 76, 74];
+            let maxs = [900i32, 320, 280, 240];
+            if col_idx == 0 {
+                // Dragging divider 0 (right edge of Name) adjusts Name and compensates the next visible column.
+                let next_col = self
+                    .layout
+                    .pane_layouts
+                    .get(_p_idx)
+                    .and_then(|pl| (1..4).find(|&i| pl.col_visible[i]));
+                if let Some(nc) = next_col {
+                    let cur_left = start_ws[0] as i32;
+                    let cur_right = start_ws[nc] as i32;
+                    let min_d = (mins[0] - cur_left).max(cur_right - maxs[nc]);
+                    let max_d = (maxs[0] - cur_left).min(cur_right - mins[nc]);
+                    let d = delta.clamp(min_d.min(max_d), max_d.max(min_d));
+                    let new_l = (cur_left + d).clamp(mins[0], maxs[0]) as u16;
+                    let new_r = (cur_right - d).clamp(mins[nc], maxs[nc]) as u16;
+                    if self.workspace.state.column_widths[0] != new_l
+                        || self.workspace.state.column_widths[nc] != new_r
+                    {
+                        self.workspace.state.column_widths[0] = new_l;
+                        self.workspace.state.column_widths[nc] = new_r;
+                        self.mark_layout_dirty();
+                    }
+                }
+            } else if col_idx < 3 {
+                let next_col = self
+                    .layout
+                    .pane_layouts
+                    .get(_p_idx)
+                    .and_then(|pl| ((col_idx + 1)..4).find(|&i| pl.col_visible[i]));
+                if let Some(nc) = next_col {
+                    let cur_left = start_ws[col_idx] as i32;
+                    let cur_right = start_ws[nc] as i32;
+                    let min_d = (mins[col_idx] - cur_left).max(cur_right - maxs[nc]);
+                    let max_d = (maxs[col_idx] - cur_left).min(cur_right - mins[nc]);
+                    let d = delta.clamp(min_d.min(max_d), max_d.max(min_d));
+                    let new_l = (cur_left + d).clamp(mins[col_idx], maxs[col_idx]) as u16;
+                    let new_r = (cur_right - d).clamp(mins[nc], maxs[nc]) as u16;
+                    if self.workspace.state.column_widths[col_idx] != new_l
+                        || self.workspace.state.column_widths[nc] != new_r
+                    {
+                        self.workspace.state.column_widths[col_idx] = new_l;
+                        self.workspace.state.column_widths[nc] = new_r;
+                        self.mark_layout_dirty();
+                    }
+                }
+            }
+            return true;
         }
 
         // Interactive scrollbar drag.
@@ -1991,32 +2296,20 @@ impl FilesHost {
             }
         }
 
-        // Rubber-band marquee drag selection (bounds-checked for empty directories!).
+        // Rubber-band marquee drag selection across all 4 View Modes!
         if let Some(ref mut mq) = self.workspace.marquee {
             mq.cur_x = x;
             mq.cur_y = y;
             let p_idx = mq.pane_idx;
-            let y0 = mq.start_y.min(mq.cur_y);
-            let y1 = mq.start_y.max(mq.cur_y);
-            if let Some(pl) = self.layout.pane_layouts.get(p_idx) {
+            let mr = rect(
+                mq.start_x.min(mq.cur_x),
+                mq.start_y.min(mq.cur_y),
+                (mq.cur_x - mq.start_x).abs(),
+                (mq.cur_y - mq.start_y).abs(),
+            );
+            if let Some(pl) = self.layout.pane_layouts.get(p_idx).cloned() {
                 let tab = self.workspace.panes[p_idx].active_mut();
-                tab.selected.clear();
-                if !tab.display_rows.is_empty() {
-                    let max_r = tab.display_rows.len() - 1;
-                    let r_start = ((y0 - pl.list_rect.y + tab.scroll_y) / LIST_ROW_H)
-                        .floor()
-                        .max(0.0) as usize;
-                    let r_end = ((y1 - pl.list_rect.y + tab.scroll_y) / LIST_ROW_H)
-                        .floor()
-                        .max(0.0) as usize;
-                    if r_start <= max_r {
-                        for r_idx in r_start..=r_end.min(max_r) {
-                            if let DisplayRow::Entry(e_idx) = tab.display_rows[r_idx] {
-                                tab.selected.insert(e_idx);
-                            }
-                        }
-                    }
-                }
+                select_entries_in_marquee(tab, pl.list_rect, &pl.view_metrics, mr);
             }
             self.mark_dirty();
             return true;
@@ -2275,8 +2568,15 @@ impl FilesHost {
                 pane.active_mut().rebuild_rows(next);
             }
             self.save_state_now();
-            self.mark_dirty();
+            self.mark_layout_dirty();
             return;
+        }
+        // Toolbar segmented View Mode pill (Details / List / Icons / Tiles).
+        for (i, vr) in self.layout.view_mode_btns.iter().enumerate() {
+            if vr.w > 0.0 && vr.contains(x, y) {
+                self.set_view_mode(ViewMode::ALL[i]);
+                return;
+            }
         }
         if self.layout.filter_clear_rect.w > 0.0 && self.layout.filter_clear_rect.contains(x, y) {
             let gb = self.workspace.state.group_by;
@@ -2373,25 +2673,162 @@ impl FilesHost {
             }
         }
 
-        // 8. Sidebar click.
+        // Dismiss inline sidebar prompts (zeroizing any typed BitLocker secret!) when clicking outside sidebar.
+        if (self.smb_pin_editor.is_some() || self.bitlocker_prompt.is_some())
+            && !self.layout.sidebar_rect.contains(x, y)
+        {
+            self.dismiss_sidebar_prompts();
+            self.mark_dirty();
+        }
+
+        // 8. Resizable sidebar border & Modular 8-Section Sidebar clicks.
+        if self.layout.sidebar_resize_rect.w > 0.0 && self.layout.sidebar_resize_rect.contains(x, y)
+        {
+            self.sidebar_resizing = true;
+            unsafe {
+                SetCapture(self.hwnd);
+            }
+            return;
+        }
         if self.layout.sidebar_rect.contains(x, y) {
-            if let Some(item) = self
+            if let Some(row) = self
                 .layout
-                .sidebar_items
+                .sidebar_rows
                 .iter()
                 .find(|it| it.bounds.contains(x, y))
                 .cloned()
             {
-                let p = self.workspace.active_pane;
-                self.workspace.navigate_pane(
-                    p,
-                    &item.raw_path,
-                    true,
-                    Some(&self.drivefs),
-                    &mut self.size_engine,
-                );
-                self.sync_watchers();
-                self.mark_layout_dirty();
+                let clicked_action = row.action_btn.w > 0.0 && row.action_btn.contains(x, y);
+                let clicked_move_up = row.move_up_btn.w > 0.0 && row.move_up_btn.contains(x, y);
+                match row.node.kind {
+                    SidebarNodeKind::SectionHeader {
+                        section, can_add, ..
+                    } => {
+                        if clicked_action && can_add {
+                            match section {
+                                state::SidebarSectionId::QuickAccess => {
+                                    let cur = self.workspace.active_tab().path.clone();
+                                    if !cur.starts_with("virtual://") {
+                                        let lbl = path_nav::title_for_path(&cur);
+                                        if self.workspace.state.pin_quick_access(lbl.clone(), cur) {
+                                            self.save_state_now();
+                                            self.set_notice_timed(format!("Pinned {lbl} to Quick access"));
+                                        }
+                                    }
+                                }
+                                state::SidebarSectionId::Smb => {
+                                    self.dismiss_sidebar_prompts();
+                                    self.smb_pin_editor = Some(D2dLineEditor::new(r"\\".to_string()));
+                                }
+                                _ => {}
+                            }
+                        } else if clicked_move_up {
+                            self.workspace.state.move_section(section, -1);
+                            self.save_state_now();
+                        } else if shift {
+                            self.workspace.state.toggle_section_hidden(section);
+                            self.save_state_now();
+                            self.set_notice_timed("Section hidden (Ctrl+Shift+B to restore all)");
+                        } else {
+                            self.workspace.state.toggle_section_collapsed(section);
+                            self.save_state_now();
+                        }
+                        self.mark_layout_dirty();
+                    }
+                    SidebarNodeKind::QuickAccessItem { path, pinned } => {
+                        if clicked_action && pinned {
+                            if self.workspace.state.unpin_quick_access(&path) {
+                                self.save_state_now();
+                                self.mark_layout_dirty();
+                            }
+                        } else {
+                            let p = self.workspace.active_pane;
+                            self.recycle_confirm_empty = false;
+                            self.workspace.navigate_pane(
+                                p,
+                                &path,
+                                true,
+                                Some(&self.drivefs),
+                                &mut self.size_engine,
+                            );
+                            self.thumbs.begin_viewport_pass();
+                            self.sync_watchers();
+                            self.mark_layout_dirty();
+                        }
+                    }
+                    SidebarNodeKind::SmbItem {
+                        unc_path, pinned, ..
+                    } => {
+                        if clicked_action && pinned {
+                            if self.workspace.state.unpin_smb_share(&unc_path) {
+                                self.save_state_now();
+                                self.sidebar.trigger_refresh(
+                                    self.hwnd,
+                                    WM_FILES_SIDEBAR_READY,
+                                    self.workspace.state.pinned_smb_shares.clone(),
+                                );
+                                self.mark_layout_dirty();
+                            }
+                        } else {
+                            let p = self.workspace.active_pane;
+                            self.recycle_confirm_empty = false;
+                            self.workspace.navigate_pane(
+                                p,
+                                &unc_path,
+                                true,
+                                Some(&self.drivefs),
+                                &mut self.size_engine,
+                            );
+                            self.thumbs.begin_viewport_pass();
+                            self.sync_watchers();
+                            self.mark_layout_dirty();
+                        }
+                    }
+                    SidebarNodeKind::DriveItem {
+                        letter,
+                        root_path,
+                        bitlocker,
+                        ..
+                    }
+                    | SidebarNodeKind::BitLockerItem {
+                        letter,
+                        root_path,
+                        state: bitlocker,
+                    } => {
+                        if bitlocker.is_locked() {
+                            self.trigger_bitlocker_unlock_ui(letter);
+                        } else {
+                            let p = self.workspace.active_pane;
+                            self.recycle_confirm_empty = false;
+                            self.workspace.navigate_pane(
+                                p,
+                                &root_path,
+                                true,
+                                Some(&self.drivefs),
+                                &mut self.size_engine,
+                            );
+                            self.thumbs.begin_viewport_pass();
+                            self.sync_watchers();
+                            self.mark_layout_dirty();
+                        }
+                    }
+                    _ => {
+                        if let Some(target) = row.node.target_path {
+                            let p = self.workspace.active_pane;
+                            self.recycle_confirm_empty = false;
+                            self.workspace.navigate_pane(
+                                p,
+                                &target,
+                                true,
+                                Some(&self.drivefs),
+                                &mut self.size_engine,
+                            );
+                            self.thumbs.begin_viewport_pass();
+                            self.sync_watchers();
+                            self.mark_layout_dirty();
+                        }
+                    }
+                }
             }
             return;
         }
@@ -2502,7 +2939,70 @@ impl FilesHost {
                 self.mark_dirty();
                 return;
             }
-            if pl.header_rect.contains(x, y) {
+            // Recycle Bin action bar & confirmation banner clicks.
+            if is_recycle_bin_path(&self.workspace.panes[pl.pane_idx].active().path) {
+                if pl.recycle_bar.restore_btn.contains(x, y) {
+                    let sel_paths: std::collections::HashSet<PathBuf> = self.workspace.panes[pl.pane_idx]
+                        .active()
+                        .selected_paths()
+                        .into_iter()
+                        .collect();
+                    if !sel_paths.is_empty() {
+                        spawn_restore_recycle_paths(
+                            sel_paths,
+                            self.hwnd,
+                            WM_FILES_ASYNC_ACTION_DONE,
+                            std::sync::Arc::clone(&self.sidebar.async_action_notice),
+                        );
+                        self.set_notice_timed("Restoring selected Recycle Bin items…");
+                    }
+                    self.mark_dirty();
+                    return;
+                }
+                if pl.recycle_bar.empty_btn.contains(x, y) {
+                    if !self.workspace.panes[pl.pane_idx].active().entries.is_empty() {
+                        self.recycle_confirm_empty = !self.recycle_confirm_empty;
+                        self.mark_layout_dirty();
+                    }
+                    return;
+                }
+                if self.recycle_confirm_empty {
+                    if pl.recycle_bar.confirm_yes_btn.contains(x, y) {
+                        self.recycle_confirm_empty = false;
+                        spawn_empty_recycle_bin(
+                            self.hwnd,
+                            WM_FILES_ASYNC_ACTION_DONE,
+                            std::sync::Arc::clone(&self.sidebar.async_action_notice),
+                        );
+                        self.set_notice_timed("Emptying Recycle Bin…");
+                        self.mark_layout_dirty();
+                        return;
+                    }
+                    if pl.recycle_bar.confirm_no_btn.contains(x, y) {
+                        self.recycle_confirm_empty = false;
+                        self.mark_layout_dirty();
+                        return;
+                    }
+                }
+            }
+
+            // Resizable column dividers in Details view.
+            if pl.view_mode == ViewMode::Details && pl.header_rect.contains(x, y) {
+                for (ci, dr) in pl.col_divider_rects.iter().enumerate() {
+                    if dr.w > 0.0 && dr.contains(x, y) {
+                        let cur_ws = [
+                            pl.col_rects[0].w.round().clamp(110.0, 900.0) as u16,
+                            pl.col_rects[1].w.round().clamp(96.0, 320.0) as u16,
+                            pl.col_rects[2].w.round().clamp(76.0, 280.0) as u16,
+                            pl.col_rects[3].w.round().clamp(74.0, 240.0) as u16,
+                        ];
+                        self.col_resizing = Some((pl.pane_idx, ci, x, cur_ws));
+                        unsafe {
+                            SetCapture(self.hwnd);
+                        }
+                        return;
+                    }
+                }
                 let cols = [
                     SortColumn::Name,
                     SortColumn::Modified,
@@ -2529,30 +3029,79 @@ impl FilesHost {
                 }
             }
             if pl.list_rect.contains(x, y) {
-                let tab = self.workspace.panes[pl.pane_idx].active_mut();
-                let rel_y = y - pl.list_rect.y + tab.scroll_y;
-                let row_idx = (rel_y / LIST_ROW_H).floor() as isize;
-                if row_idx >= 0 && (row_idx as usize) < tab.display_rows.len() {
-                    match tab.display_rows[row_idx as usize].clone() {
-                        DisplayRow::GroupHeader { key, .. } => {
-                            if !tab.collapsed_groups.remove(&key) {
-                                tab.collapsed_groups.insert(key);
-                            }
-                            let gb = self.workspace.state.group_by;
-                            tab.rebuild_rows(gb);
-                        }
-                        DisplayRow::Entry(e_idx) => {
-                            if ctrl {
-                                tab.toggle_select(e_idx);
-                            } else if shift {
-                                tab.select_range_to(e_idx);
+                // Rich `virtual://this-pc` volume card click (opens drive or BitLocker unlock prompt!).
+                if is_this_pc_path(&self.workspace.panes[pl.pane_idx].active().path) {
+                    let scroll = self.workspace.panes[pl.pane_idx].active().scroll_y;
+                    if let Some(di) = hit_test_this_pc(
+                        pl.list_rect,
+                        &self.sidebar_snap.drives,
+                        scroll,
+                        x,
+                        y,
+                    ) {
+                        if let Some(drive) = self.sidebar_snap.drives.get(di).cloned() {
+                            if drive.bitlocker.is_locked() {
+                                self.trigger_bitlocker_unlock_ui(drive.letter);
                             } else {
-                                tab.select_single(e_idx);
-                                // Allow marquee drag in populated folders when dragging from non-Name columns.
-                                if x > pl.col_rects[0].right() {
-                                    self.pending_marquee = Some((pl.pane_idx, x, y));
-                                    unsafe {
-                                        SetCapture(self.hwnd);
+                                self.workspace.panes[pl.pane_idx]
+                                    .active_mut()
+                                    .select_single(di);
+                                self.mark_dirty();
+                            }
+                        }
+                    }
+                    return;
+                }
+
+                let tab = self.workspace.panes[pl.pane_idx].active_mut();
+                if let Some(hit) = hit_test_view(
+                    pl.list_rect,
+                    &tab.display_rows,
+                    &pl.view_metrics,
+                    tab.scroll_y,
+                    x,
+                    y,
+                ) {
+                    match hit {
+                        ViewHit::GroupHeader(row_idx) => {
+                            if let Some(DisplayRow::GroupHeader { key, .. }) =
+                                tab.display_rows.get(row_idx).cloned()
+                            {
+                                if !tab.collapsed_groups.remove(&key) {
+                                    tab.collapsed_groups.insert(key);
+                                }
+                                let gb = self.workspace.state.group_by;
+                                tab.rebuild_rows(gb);
+                                self.mark_layout_dirty();
+                            }
+                        }
+                        ViewHit::Entry { entry_idx, .. } => {
+                            if ctrl {
+                                tab.toggle_select(entry_idx);
+                            } else if shift {
+                                tab.select_range_to(entry_idx);
+                            } else {
+                                tab.select_single(entry_idx);
+                                let is_virtual_src = is_recycle_bin_path(&tab.path) || is_this_pc_path(&tab.path);
+                                if let Some(entry) = tab.entries.get(entry_idx) {
+                                    if entry.is_dir && !entry.is_drive && !is_virtual_src {
+                                        // Allow dragging a real folder onto the sidebar to pin to Quick Access!
+                                        self.folder_drag_to_sidebar = Some((
+                                            x,
+                                            y,
+                                            entry.name.clone(),
+                                            entry.full_path.to_string_lossy().to_string(),
+                                        ));
+                                        unsafe {
+                                            SetCapture(self.hwnd);
+                                        }
+                                    } else if pl.view_mode == ViewMode::Details
+                                        && x > pl.col_rects[0].right()
+                                    {
+                                        self.pending_marquee = Some((pl.pane_idx, x, y));
+                                        unsafe {
+                                            SetCapture(self.hwnd);
+                                        }
                                     }
                                 }
                             }
@@ -2581,11 +3130,29 @@ impl FilesHost {
         unsafe {
             let _ = ReleaseCapture();
         }
+        let was_resizing = self.sidebar_resizing || self.col_resizing.is_some();
+        self.sidebar_resizing = false;
+        self.col_resizing = None;
         self.workspace.splitter_dragging = false;
         self.workspace.marquee = None;
         self.pending_marquee = None;
         self.scrollbar_drag_pane = None;
         self.workspace.active_tab_mut().address_editor.dragging = false;
+
+        // Drag-drop folder onto sidebar (> 5 DIP travel threshold) -> pin to Quick Access!
+        if let Some((sx, sy, label, path)) = self.folder_drag_to_sidebar.take() {
+            let moved = (self.mouse_x - sx).abs() > 5.0 || (self.mouse_y - sy).abs() > 5.0;
+            if moved && self.layout.sidebar_rect.contains(self.mouse_x, self.mouse_y) {
+                if self.workspace.state.pin_quick_access(label.clone(), path) {
+                    self.save_state_now();
+                    self.set_notice_timed(format!("Pinned {label} to Quick access"));
+                    self.mark_layout_dirty();
+                }
+            }
+        }
+        if was_resizing {
+            self.save_state_now();
+        }
 
         if let Some((pane_idx, tab_idx, tab_path)) = self.workspace.finish_tab_drag() {
             if FilesWorkspace::spawn_detached_tab_process(&tab_path) {
@@ -2619,13 +3186,46 @@ impl FilesHost {
         }
         for pl in self.layout.pane_layouts.clone() {
             if pl.list_rect.contains(x, y) {
-                let tab = self.workspace.panes[pl.pane_idx].active();
-                let row_idx = ((y - pl.list_rect.y + tab.scroll_y) / LIST_ROW_H).floor() as isize;
-                if row_idx >= 0 && (row_idx as usize) < tab.display_rows.len() {
-                    if let DisplayRow::Entry(e_idx) = tab.display_rows[row_idx as usize] {
-                        self.open_or_activate_entry(pl.pane_idx, e_idx);
-                        return;
+                let tab_path = self.workspace.panes[pl.pane_idx].active().path.clone();
+                let scroll = self.workspace.panes[pl.pane_idx].active().scroll_y;
+                if is_this_pc_path(&tab_path) {
+                    if let Some(di) = hit_test_this_pc(
+                        pl.list_rect,
+                        &self.sidebar_snap.drives,
+                        scroll,
+                        x,
+                        y,
+                    ) {
+                        if let Some(drive) = self.sidebar_snap.drives.get(di).cloned() {
+                            if drive.bitlocker.is_locked() {
+                                self.trigger_bitlocker_unlock_ui(drive.letter);
+                            } else {
+                                self.workspace.navigate_pane(
+                                    pl.pane_idx,
+                                    &drive.root_path,
+                                    true,
+                                    Some(&self.drivefs),
+                                    &mut self.size_engine,
+                                );
+                                self.thumbs.begin_viewport_pass();
+                                self.sync_watchers();
+                                self.mark_layout_dirty();
+                            }
+                        }
                     }
+                    return;
+                }
+                let tab = self.workspace.panes[pl.pane_idx].active();
+                if let Some(ViewHit::Entry { entry_idx, .. }) = hit_test_view(
+                    pl.list_rect,
+                    &tab.display_rows,
+                    &pl.view_metrics,
+                    tab.scroll_y,
+                    x,
+                    y,
+                ) {
+                    self.open_or_activate_entry(pl.pane_idx, entry_idx);
+                    return;
                 }
             }
         }
@@ -2649,7 +3249,24 @@ impl FilesHost {
     }
 
     fn handle_mouse_wheel(&mut self, x: f32, y: f32, delta: i16) {
+        // Ctrl+MouseWheel smooth icon-size zoom (48 -> 80 -> 128 DIP)!
+        if is_key_down(VK_CONTROL) && delta != 0 {
+            let next_sz = step_icon_size_dip(self.workspace.state.icon_size_dip, delta > 0);
+            if next_sz != self.workspace.state.icon_size_dip {
+                self.workspace.state.icon_size_dip = next_sz;
+                self.thumbs.begin_viewport_pass();
+                self.save_state_now();
+                self.mark_layout_dirty();
+            }
+            return;
+        }
         let step = -(delta as f32 / 120.0) * LIST_ROW_H * 3.0;
+        if self.layout.sidebar_rect.contains(x, y) {
+            let max_s = (self.layout.sidebar_content_h - self.layout.sidebar_rect.h).max(0.0);
+            self.sidebar_scroll_y = (self.sidebar_scroll_y + step).clamp(0.0, max_s);
+            self.mark_layout_dirty();
+            return;
+        }
         if self.workspace.pane_mode == PaneMode::Miller {
             if self.layout.miller_col_rects[0].contains(x, y) {
                 let max_s = (self.workspace.miller.parent_entries.len() as f32 * LIST_ROW_H
@@ -2684,8 +3301,9 @@ impl FilesHost {
         for pl in &self.layout.pane_layouts {
             if pl.bounds.contains(x, y) {
                 let tab = self.workspace.panes[pl.pane_idx].active_mut();
-                tab.scroll_y += step;
-                tab.clamp_scroll(LIST_ROW_H, pl.list_rect.h);
+                let max_s = (pl.view_metrics.total_height - pl.list_rect.h).max(0.0);
+                tab.scroll_y = (tab.scroll_y + step).clamp(0.0, max_s);
+                self.thumbs.begin_viewport_pass();
                 self.mark_dirty();
                 return;
             }
@@ -2744,11 +3362,359 @@ impl FilesHost {
     }
 }
 
+/// Computes complete window layout for both live rendering and deterministic HiDPI QA captures.
+pub(crate) fn compute_layout_for_frame(
+    w: f32,
+    h: f32,
+    layout_rev: u64,
+    ws: &FilesWorkspace,
+    snap: &SidebarSnapshot,
+    sidebar_scroll_y: f32,
+    recycle_confirm: bool,
+) -> FilesLayout {
+    let mut l = FilesLayout {
+        width_dip: w,
+        height_dip: h,
+        layout_rev,
+        ..Default::default()
+    };
+    l.tab_bar_rect = rect(0.0, 0.0, w, TAB_BAR_H);
+
+    // Right-side caption buttons (Close, Maximize, Minimize).
+    l.btn_close = rect(w - CAPTION_BTN_W, 0.0, CAPTION_BTN_W, TAB_BAR_H);
+    l.btn_max = rect(w - CAPTION_BTN_W * 2.0, 0.0, CAPTION_BTN_W, TAB_BAR_H);
+    l.btn_min = rect(w - CAPTION_BTN_W * 3.0, 0.0, CAPTION_BTN_W, TAB_BAR_H);
+
+    // Mode toggle pills left of caption buttons.
+    let pill_h = 24.0;
+    let pill_y = (TAB_BAR_H - pill_h) * 0.5;
+    let mut rx = l.btn_min.x - 10.0;
+    let sw_w = 54.0;
+    rx -= sw_w;
+    l.btn_single_win = rect(rx, pill_y, sw_w, pill_h);
+    rx -= 6.0;
+    let miller_w = 70.0;
+    rx -= miller_w;
+    l.btn_miller = rect(rx, pill_y, miller_w, pill_h);
+    rx -= 6.0;
+    let dual_w = 66.0;
+    rx -= dual_w;
+    l.btn_dual = rect(rx, pill_y, dual_w, pill_h);
+
+    // Primary pane tab strip strictly bounded to `tabs_start_x .. max_tabs_right`.
+    let tabs_start_x = 42.0;
+    let plus_w = 26.0;
+    let max_tabs_right = (l.btn_dual.x - 8.0).max(tabs_start_x + 48.0);
+    let avail_for_tabs = (max_tabs_right - tabs_start_x - plus_w - 4.0).max(32.0);
+    let p0_tabs = ws.panes[0].tabs.len().max(1);
+    let tab_w = (avail_for_tabs / p0_tabs as f32).min(196.0).max(24.0);
+    let mut tx = tabs_start_x;
+    let mut p0_tab_rects = Vec::with_capacity(p0_tabs);
+    let mut p0_close_rects = Vec::with_capacity(p0_tabs);
+    for _ in 0..p0_tabs {
+        let draw_w = (tab_w - 3.0).max(20.0);
+        if tx + draw_w > max_tabs_right - plus_w {
+            break;
+        }
+        let tr = rect(tx, 5.0, draw_w, TAB_BAR_H - 5.0);
+        let cr = if draw_w >= 54.0 {
+            rect(tr.right() - 20.0, tr.y + (tr.h - 18.0) * 0.5, 18.0, 18.0)
+        } else {
+            Rect::default()
+        };
+        p0_tab_rects.push(tr);
+        p0_close_rects.push(cr);
+        tx += tab_w;
+    }
+    let p0_new_tab = rect(tx.min(max_tabs_right - plus_w), 8.0, plus_w, 24.0);
+    let p0_strip_clip = rect(tabs_start_x, 0.0, (max_tabs_right - tabs_start_x).max(0.0), TAB_BAR_H);
+    let drag_x = p0_new_tab.right() + 4.0;
+    l.caption_drag_rect = rect(drag_x, 0.0, (l.btn_dual.x - drag_x - 4.0).max(0.0), TAB_BAR_H);
+
+    // Row 2: Navigation + Breadcrumb / Ctrl+L bar + Filter + GroupBy + 4-View Segmented Pill.
+    l.nav_bar_rect = rect(0.0, TAB_BAR_H, w, NAV_BAR_H);
+    let ny = TAB_BAR_H + 5.0;
+    let nh = 28.0;
+    let mut nx = 10.0;
+    l.btn_back = rect(nx, ny, 28.0, nh);
+    nx += 30.0;
+    l.btn_fwd = rect(nx, ny, 28.0, nh);
+    nx += 30.0;
+    l.btn_up = rect(nx, ny, 28.0, nh);
+    nx += 30.0;
+    l.btn_refresh = rect(nx, ny, 28.0, nh);
+    nx += 30.0;
+    l.btn_history = rect(nx, ny, 24.0, nh);
+    nx += 30.0;
+
+    // Rightmost: 4-View Segmented Pill (`Details | List | Icons | Tiles`), then GroupBy, then Filter.
+    let view_btn_w = 24.0;
+    let view_pill_w = view_btn_w * 4.0 + 6.0;
+    l.view_pill_rect = rect(w - 10.0 - view_pill_w, ny, view_pill_w, nh);
+    for i in 0..4 {
+        l.view_mode_btns[i] = rect(
+            l.view_pill_rect.x + 3.0 + i as f32 * view_btn_w,
+            ny + 2.0,
+            view_btn_w,
+            nh - 4.0,
+        );
+    }
+    let group_w = 84.0;
+    l.btn_group = rect(l.view_pill_rect.x - 6.0 - group_w, ny, group_w, nh);
+    let filter_open = ws.active_tab().filter_open;
+    let filter_btn_w = if filter_open { 164.0 } else { 66.0 };
+    let filter_x = l.btn_group.x - 6.0 - filter_btn_w;
+    l.btn_filter = rect(filter_x, ny, filter_btn_w, nh);
+    l.filter_input_rect = l.btn_filter;
+    l.filter_clear_rect = if filter_open {
+        rect(l.filter_input_rect.right() - 22.0, ny + 4.0, 18.0, nh - 8.0)
+    } else {
+        Rect::default()
+    };
+
+    let addr_w = (l.btn_filter.x - 8.0 - nx).max(120.0);
+    l.address_rect = rect(nx, ny, addr_w, nh);
+
+    // Right-to-left Breadcrumb layout so the current folder is ALWAYS visible.
+    let active_path = ws.active_tab().path.clone();
+    let segs = parse_breadcrumbs(&active_path);
+    let seg_widths: Vec<f32> = segs
+        .iter()
+        .map(|s| (measure_raw(&s.label, 12.0, Weight::Regular) + 14.0).clamp(30.0, 180.0))
+        .collect();
+    let avail_b = (l.address_rect.w - 16.0).max(40.0);
+    let mut first_fit = segs.len();
+    let mut used = 0.0f32;
+    for i in (0..segs.len()).rev() {
+        let need = seg_widths[i] + if segs[i].has_chevron { 16.0 } else { 0.0 };
+        if first_fit < segs.len() && used + need > avail_b - 22.0 {
+            break;
+        }
+        used += need;
+        first_fit = i;
+    }
+    l.breadcrumb_overflowed = first_fit > 0;
+    let mut bx = l.address_rect.x + 6.0;
+    let b_max = l.address_rect.right() - 6.0;
+    if l.breadcrumb_overflowed {
+        let parent_idx = first_fit.saturating_sub(1);
+        l.breadcrumb_segs.push(BreadcrumbItemLayout {
+            bounds: rect(bx, ny + 2.0, 20.0, nh - 4.0),
+            label: "«".into(),
+            path: segs[parent_idx].path.clone(),
+            is_last: false,
+        });
+        bx += 20.0;
+    }
+    for i in first_fit..segs.len() {
+        let sw = seg_widths[i].min((b_max - bx).max(24.0));
+        l.breadcrumb_segs.push(BreadcrumbItemLayout {
+            bounds: rect(bx, ny + 2.0, sw, nh - 4.0),
+            label: segs[i].label.clone(),
+            path: segs[i].path.clone(),
+            is_last: i + 1 == segs.len(),
+        });
+        bx += sw;
+        if segs[i].has_chevron && bx + 16.0 <= b_max {
+            l.breadcrumb_chevs
+                .push((rect(bx, ny + 2.0, 16.0, nh - 4.0), segs[i].path.clone()));
+            bx += 16.0;
+        }
+    }
+
+    // Main content area + bottom status bar.
+    let content_top = TAB_BAR_H + NAV_BAR_H;
+    let content_h = (h - content_top - STATUS_BAR_H).max(60.0);
+    l.status_bar_rect = rect(0.0, h - STATUS_BAR_H, w, STATUS_BAR_H);
+
+    // Modular 8-Section Resizable Sidebar (180..=320 DIP).
+    let sidebar_w = if ws.state.sidebar_visible && w >= 680.0 {
+        (ws.state.sidebar_width_dip as f32).clamp(
+            MIN_SIDEBAR_WIDTH_DIP as f32,
+            MAX_SIDEBAR_WIDTH_DIP as f32,
+        )
+    } else {
+        0.0
+    };
+    l.sidebar_rect = rect(0.0, content_top, sidebar_w, content_h);
+    if sidebar_w > 0.0 {
+        l.sidebar_resize_rect = rect(sidebar_w - 3.0, content_top, 6.0, content_h);
+        let nodes = build_sidebar_nodes(&ws.state, snap);
+        let (rows, content_total_h) = compute_sidebar_rows(l.sidebar_rect, &nodes, sidebar_scroll_y);
+        l.sidebar_rows = rows;
+        l.sidebar_content_h = content_total_h;
+    }
+
+    l.content_rect = rect(sidebar_w, content_top, (w - sidebar_w).max(120.0), content_h);
+
+    if ws.active_transfer.is_some() {
+        let by = l.status_bar_rect.y + 3.0;
+        let bh = STATUS_BAR_H - 6.0;
+        l.xfer_cancel_rect = rect(w - 64.0, by, 56.0, bh);
+        l.xfer_pause_rect = rect(l.xfer_cancel_rect.x - 62.0, by, 58.0, bh);
+    }
+
+    // Pane layouts (Single, DualPane, Miller).
+    match ws.pane_mode {
+        PaneMode::Single => {
+            let mut pl = build_pane_layout(
+                0,
+                l.content_rect,
+                false,
+                &ws.panes[0],
+                &ws.state,
+                recycle_confirm,
+                snap.drives.len(),
+            );
+            pl.tab_strip_clip = p0_strip_clip;
+            pl.tab_rects = p0_tab_rects;
+            pl.tab_close_rects = p0_close_rects;
+            pl.new_tab_rect = p0_new_tab;
+            l.pane_layouts.push(pl);
+        }
+        PaneMode::DualPane => {
+            let min_pane = 140.0f32.min((l.content_rect.w - SPLITTER_W) * 0.45);
+            let left_w = ((l.content_rect.w - SPLITTER_W) * ws.split_ratio)
+                .clamp(min_pane, (l.content_rect.w - SPLITTER_W - min_pane).max(min_pane));
+            let r0 = rect(l.content_rect.x, l.content_rect.y, left_w, l.content_rect.h);
+            l.splitter_rect = rect(r0.right(), l.content_rect.y, SPLITTER_W, l.content_rect.h);
+            let r1 = rect(
+                l.splitter_rect.right(),
+                l.content_rect.y,
+                (l.content_rect.right() - l.splitter_rect.right()).max(100.0),
+                l.content_rect.h,
+            );
+            let mut pl0 = build_pane_layout(
+                0,
+                r0,
+                false,
+                &ws.panes[0],
+                &ws.state,
+                recycle_confirm,
+                snap.drives.len(),
+            );
+            pl0.tab_strip_clip = p0_strip_clip;
+            pl0.tab_rects = p0_tab_rects;
+            pl0.tab_close_rects = p0_close_rects;
+            pl0.new_tab_rect = p0_new_tab;
+            l.pane_layouts.push(pl0);
+            if ws.panes.len() >= 2 {
+                let pl1 = build_pane_layout(
+                    1,
+                    r1,
+                    true,
+                    &ws.panes[1],
+                    &ws.state,
+                    recycle_confirm,
+                    snap.drives.len(),
+                );
+                l.pane_layouts.push(pl1);
+            }
+        }
+        PaneMode::Miller => {
+            let cw = l.content_rect.w / 3.0;
+            for i in 0..3 {
+                l.miller_col_rects[i] = rect(
+                    l.content_rect.x + i as f32 * cw,
+                    l.content_rect.y,
+                    cw,
+                    l.content_rect.h,
+                );
+            }
+            let mut pl0 = build_pane_layout(
+                0,
+                l.miller_col_rects[1],
+                false,
+                &ws.panes[0],
+                &ws.state,
+                false,
+                snap.drives.len(),
+            );
+            pl0.tab_strip_clip = p0_strip_clip;
+            pl0.tab_rects = p0_tab_rects;
+            pl0.tab_close_rects = p0_close_rects;
+            pl0.new_tab_rect = p0_new_tab;
+            l.pane_layouts.push(pl0);
+        }
+    }
+
+    // Active popovers.
+    if let Some(ref pop) = ws.breadcrumb_popover {
+        let max_vis = pop.items.len().min(12);
+        let ph = (max_vis as f32 * 26.0 + 8.0).max(34.0);
+        let pw = 240.0f32.min(w - 20.0);
+        let px = pop.anchor_x.min(w - pw - 8.0).max(8.0);
+        l.popover_rect = rect(px, pop.anchor_y, pw, ph);
+        for (i, (_, path)) in pop.items.iter().take(max_vis).enumerate() {
+            l.popover_item_rects.push((
+                rect(px + 4.0, pop.anchor_y + 4.0 + i as f32 * 26.0, pw - 8.0, 24.0),
+                path.clone(),
+            ));
+        }
+    } else if let Some(ref hist) = ws.history_dropdown {
+        let max_vis = hist.items.len().min(12);
+        let ph = (max_vis as f32 * 26.0 + 8.0).max(34.0);
+        let pw = 320.0f32.min(w - 20.0);
+        let px = hist.anchor_x.min(w - pw - 8.0).max(8.0);
+        l.popover_rect = rect(px, hist.anchor_y, pw, ph);
+        for (i, (_, path)) in hist.items.iter().take(max_vis).enumerate() {
+            l.popover_item_rects.push((
+                rect(px + 4.0, hist.anchor_y + 4.0 + i as f32 * 26.0, pw - 8.0, 24.0),
+                path.clone(),
+            ));
+        }
+    }
+
+    // Ctrl+L autocomplete dropdown.
+    let tab = ws.active_tab();
+    if tab.address_editing && tab.autocomplete.open && !tab.autocomplete.suggestions.is_empty() {
+        let count = tab.autocomplete.suggestions.len().min(10);
+        let ah = count as f32 * 24.0 + 8.0;
+        l.autocomplete_rect = rect(
+            l.address_rect.x,
+            l.address_rect.bottom() + 2.0,
+            l.address_rect.w,
+            ah,
+        );
+        for (i, sugg) in tab.autocomplete.suggestions.iter().take(count).enumerate() {
+            l.autocomplete_item_rects.push((
+                rect(
+                    l.autocomplete_rect.x + 4.0,
+                    l.autocomplete_rect.y + 4.0 + i as f32 * 24.0,
+                    l.autocomplete_rect.w - 8.0,
+                    22.0,
+                ),
+                sugg.clone(),
+            ));
+        }
+    }
+
+    l
+}
+
 /// Builds a pane layout whose columns proportionally scale/hide so headers NEVER bleed into neighbor panes.
-fn build_pane_layout(pane_idx: usize, bounds: Rect, has_own_tabs: bool, pane: &FilePane) -> PaneLayout {
+fn build_pane_layout(
+    pane_idx: usize,
+    bounds: Rect,
+    has_own_tabs: bool,
+    pane: &FilePane,
+    state: &FilesState,
+    recycle_confirm: bool,
+    drive_count: usize,
+) -> PaneLayout {
+    let tab = pane.active();
+    let is_recycle = is_recycle_bin_path(&tab.path);
+    let is_thispc = is_this_pc_path(&tab.path);
+    let view_mode = if is_recycle {
+        ViewMode::Details
+    } else {
+        pane.effective_view_mode(state)
+    };
+
     let mut pl = PaneLayout {
         pane_idx,
         bounds,
+        view_mode,
         ..Default::default()
     };
     let mut top = bounds.y;
@@ -2778,32 +3744,95 @@ fn build_pane_layout(pane_idx: usize, bounds: Rect, has_own_tabs: bool, pane: &F
         top += PANE_TAB_BAR_H;
     }
 
-    pl.header_rect = rect(bounds.x, top, bounds.w, HEADER_ROW_H);
-    let inner_w = (bounds.w - 10.0).max(60.0);
-    let show_type = inner_w >= 410.0;
-    let show_mod = inner_w >= 310.0;
-    let show_size = inner_w >= 190.0;
+    if is_recycle {
+        pl.recycle_bar = compute_recycle_bar_layout(bounds.x, top, bounds.w, recycle_confirm);
+        top += if recycle_confirm { 74.0 } else { 34.0 };
+    }
 
-    let size_w = if show_size { 86.0f32.min(inner_w * 0.30) } else { 0.0 };
-    let type_w = if show_type { (inner_w * 0.17).clamp(76.0, 130.0) } else { 0.0 };
-    let mod_w = if show_mod { (inner_w * 0.22).clamp(104.0, 140.0) } else { 0.0 };
-    let name_w = (inner_w - size_w - type_w - mod_w).max(60.0);
+    let show_header = view_mode == ViewMode::Details && !is_thispc;
+    if show_header {
+        pl.header_rect = rect(bounds.x, top, bounds.w, HEADER_ROW_H);
+        let inner_w = (bounds.w - 10.0).max(60.0);
+        let show_type = inner_w >= 500.0;
+        let show_mod = inner_w >= 400.0;
+        let show_size = inner_w >= 210.0;
 
-    let mut cx = bounds.x;
-    pl.col_visible = [true, show_mod, show_type, show_size];
-    pl.col_rects[0] = rect(cx, top, name_w, HEADER_ROW_H);
-    cx += name_w;
-    pl.col_rects[1] = rect(cx, top, mod_w, HEADER_ROW_H);
-    cx += mod_w;
-    pl.col_rects[2] = rect(cx, top, type_w, HEADER_ROW_H);
-    cx += type_w;
-    pl.col_rects[3] = rect(cx, top, size_w, HEADER_ROW_H);
+        let size_w = if show_size {
+            (state.column_widths[3] as f32).clamp(74.0, (inner_w * 0.24).max(74.0))
+        } else {
+            0.0
+        };
+        let type_w = if show_type {
+            (state.column_widths[2] as f32).clamp(76.0, (inner_w * 0.20).max(76.0))
+        } else {
+            0.0
+        };
+        let mod_w = if show_mod {
+            (state.column_widths[1] as f32).clamp(108.0, (inner_w * 0.24).max(108.0))
+        } else {
+            0.0
+        };
+        let name_w = (inner_w - size_w - type_w - mod_w).max(60.0);
 
-    let list_y = top + HEADER_ROW_H;
-    let list_h = (bounds.bottom() - list_y).max(20.0);
-    pl.list_rect = rect(bounds.x, list_y, (bounds.w - 8.0).max(40.0), list_h);
-    pl.scrollbar_rect = rect(bounds.right() - 7.0, list_y + 2.0, 5.0, (list_h - 4.0).max(12.0));
+        let mut cx = bounds.x;
+        pl.col_visible = [true, show_mod, show_type, show_size];
+        pl.col_rects[0] = rect(cx, top, name_w, HEADER_ROW_H);
+        cx += name_w;
+        if show_mod {
+            pl.col_divider_rects[0] = rect(cx - 3.0, top, 6.0, HEADER_ROW_H);
+        }
+        pl.col_rects[1] = rect(cx, top, mod_w, HEADER_ROW_H);
+        cx += mod_w;
+        if show_type {
+            pl.col_divider_rects[1] = rect(cx - 3.0, top, 6.0, HEADER_ROW_H);
+        }
+        pl.col_rects[2] = rect(cx, top, type_w, HEADER_ROW_H);
+        cx += type_w;
+        if show_size {
+            pl.col_divider_rects[2] = rect(cx - 3.0, top, 6.0, HEADER_ROW_H);
+        }
+        pl.col_rects[3] = rect(cx, top, size_w, HEADER_ROW_H);
+        top += HEADER_ROW_H;
+    }
+
+    let list_h = (bounds.bottom() - top).max(20.0);
+    pl.list_rect = rect(bounds.x, top, (bounds.w - 8.0).max(40.0), list_h);
+    pl.scrollbar_rect = rect(bounds.right() - 7.0, top + 2.0, 5.0, (list_h - 4.0).max(12.0));
+    pl.view_metrics = compute_view_metrics(
+        &tab.display_rows,
+        view_mode,
+        pl.list_rect.w,
+        pl.list_rect.h,
+        state.icon_size_dip,
+    );
+    if is_thispc {
+        pl.view_metrics.total_height = this_pc_total_height(pl.list_rect.w, drive_count);
+    }
     pl
+}
+
+/// Sanitizes an untrusted filename coming from an MTP device so it can never traverse directories
+/// (`..`, `/`, `\`, `:`) or hit Windows reserved device names (`CON`, `NUL`, etc.).
+fn sanitize_mtp_filename(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+    let mut out: String = base
+        .chars()
+        .filter(|&c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .collect();
+    out = out.trim_matches(['.', ' ']).to_string();
+    if out.is_empty() || out == "." || out == ".." {
+        return "mtp_file.bin".to_string();
+    }
+    let stem = out.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    ) {
+        out.insert_str(0, "mtp_");
+    }
+    out
 }
 
 fn is_key_down(vk: VIRTUAL_KEY) -> bool {
@@ -2904,11 +3933,16 @@ fn launch_path_shell_execute(path: &Path) {
 // ---------- Pure Direct2D Rendering ----------
 
 #[allow(clippy::too_many_arguments)]
-fn draw_files_frame(
+pub(crate) fn draw_files_frame(
     canvas: &Canvas,
     ctx: &ShellFrameCtx,
     layout: &FilesLayout,
     ws: &mut FilesWorkspace,
+    snap: &SidebarSnapshot,
+    thumbs: &mut ThumbnailEngine,
+    smb_editor: Option<&D2dLineEditor>,
+    bitlocker_prompt: Option<(char, &D2dLineEditor)>,
+    recycle_confirm: bool,
     pal: &ResolvedShellPalette,
     corner: f32,
     hover: HoverTarget,
@@ -3076,6 +4110,23 @@ fn draw_files_frame(
         pal,
     );
 
+    let active_view_mode = ws
+        .panes
+        .get(ws.active_pane)
+        .map_or(ws.state.view_mode, |p| p.effective_view_mode(&ws.state));
+    let hov_view_btn = match hover {
+        HoverTarget::ViewModeBtn(i) => Some(i),
+        _ => None,
+    };
+    draw_view_mode_pill(
+        canvas,
+        layout.view_pill_rect,
+        &layout.view_mode_btns,
+        active_view_mode,
+        hov_view_btn,
+        pal,
+    );
+
     canvas.line(
         0.0,
         TAB_BAR_H + NAV_BAR_H,
@@ -3085,43 +4136,28 @@ fn draw_files_frame(
         1.0,
     );
 
-    // 3. Left Sidebar (uses cached resolved paths — 0 Shell32/COM calls per frame).
+    // 3. Modular 8-Section Resizable Sidebar (Quick Access, This PC + SMART, Recycle Bin, Cloud, WSL, SMB, MTP, BitLocker).
     if layout.sidebar_rect.w > 0.0 {
-        canvas.fill(layout.sidebar_rect, pal.bg.alpha(0.32));
-        canvas.line(
-            layout.sidebar_rect.right(),
-            layout.sidebar_rect.y,
-            layout.sidebar_rect.right(),
-            layout.sidebar_rect.bottom(),
-            pal.border.alpha(0.6),
-            1.0,
-        );
-        canvas.text_raw(
-            rect(12.0, layout.sidebar_rect.y + 6.0, layout.sidebar_rect.w - 20.0, 18.0),
-            "QUICK ACCESS",
-            10.5,
-            pal.muted,
-            Align::Left,
-            Weight::Semibold,
-        );
         let cur_path = ws.active_tab().path.as_str();
-        for (i, item) in layout.sidebar_items.iter().enumerate() {
-            let active = cur_path.eq_ignore_ascii_case(&item.resolved_path);
-            let hov = hover == HoverTarget::Sidebar(i);
-            if active {
-                canvas.round(item.bounds, 5.0, pal.accent_pill_bg);
-            } else if hov {
-                canvas.round(item.bounds, 5.0, pal.card_hover);
-            }
-            canvas.text_raw(
-                item.bounds.inset_xy(10.0, 0.0),
-                &item.label,
-                12.0,
-                if active { pal.accent } else { pal.text },
-                Align::Left,
-                if active { Weight::Semibold } else { Weight::Regular },
-            );
-        }
+        let hov_sb = match hover {
+            HoverTarget::Sidebar(i) | HoverTarget::SidebarAction(i) => Some(i),
+            _ => None,
+        };
+        let hov_act = match hover {
+            HoverTarget::SidebarAction(i) => Some(i),
+            _ => None,
+        };
+        draw_modular_sidebar(
+            canvas,
+            layout.sidebar_rect,
+            &layout.sidebar_rows,
+            cur_path,
+            hov_sb,
+            hov_act,
+            smb_editor,
+            bitlocker_prompt,
+            pal,
+        );
     }
 
     // 4. Main Content (Single, Dual-Pane F3, or Miller Columns F4).
@@ -3141,11 +4177,14 @@ fn draw_files_frame(
                             ws.tab_drag.as_ref(),
                         );
                     }
-                    draw_details_pane(
+                    draw_pane_content(
                         canvas,
                         pane.active(),
                         pl,
                         &ws.state,
+                        snap,
+                        thumbs,
+                        recycle_confirm,
                         is_active_pane && ws.pane_mode == PaneMode::DualPane,
                         pal,
                         hover,
@@ -3407,61 +4446,52 @@ fn draw_nav_button(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_details_pane(
+fn draw_pane_content(
     canvas: &Canvas,
     tab: &FileTab,
     pl: &PaneLayout,
     state: &FilesState,
-    show_active_border: bool,
+    snap: &SidebarSnapshot,
+    thumbs: &mut ThumbnailEngine,
+    recycle_confirm: bool,
+    highlight_active_border: bool,
     pal: &ResolvedShellPalette,
     hover: HoverTarget,
     marquee: Option<MarqueeSelection>,
 ) {
-    // Clipped column header bar (never bleeds across Dual-Pane splitter!).
-    canvas.push_clip(pl.header_rect);
-    canvas.fill(pl.header_rect, pal.bg.alpha(0.28));
-    canvas.line(
-        pl.header_rect.x,
-        pl.header_rect.bottom(),
-        pl.header_rect.right(),
-        pl.header_rect.bottom(),
-        pal.border.alpha(0.65),
-        1.0,
-    );
+    if highlight_active_border {
+        canvas.round_line(pl.bounds.inset(0.5), 4.0, pal.accent.alpha(0.45), 1.0);
+    }
 
-    let titles = ["Name", "Date modified", "Type", "Size"];
-    let cols = [
-        SortColumn::Name,
-        SortColumn::Modified,
-        SortColumn::Type,
-        SortColumn::Size,
-    ];
-    for i in 0..4 {
-        if !pl.col_visible[i] {
-            continue;
-        }
-        let cr = pl.col_rects[i];
-        let active = state.sort_column == cols[i];
-        let label = if active {
-            if state.sort_ascending {
-                format!("{} ▲", titles[i])
-            } else {
-                format!("{} ▼", titles[i])
-            }
-        } else {
-            titles[i].to_string()
-        };
-        let align = if i == 3 { Align::Right } else { Align::Left };
-        canvas.text_raw(
-            cr.inset_xy(8.0, 0.0),
-            &label,
-            11.5,
-            if active { pal.accent } else { pal.text2 },
-            align,
-            Weight::Semibold,
+    let is_recycle = is_recycle_bin_path(&tab.path);
+    let is_thispc = is_this_pc_path(&tab.path);
+
+    if is_recycle {
+        draw_recycle_bin_bar(
+            canvas,
+            &pl.recycle_bar,
+            tab.selected.len(),
+            tab.entries.len(),
+            recycle_confirm,
+            hover == HoverTarget::RecycleRestore(pl.pane_idx),
+            hover == HoverTarget::RecycleEmpty(pl.pane_idx),
+            hover == HoverTarget::RecycleConfirmYes(pl.pane_idx),
+            hover == HoverTarget::RecycleConfirmNo(pl.pane_idx),
+            pal,
         );
     }
-    canvas.pop_clip();
+
+    if pl.view_mode == ViewMode::Details && !is_thispc && pl.header_rect.h > 0.0 {
+        draw_details_header(
+            canvas,
+            pl.header_rect,
+            &pl.col_rects,
+            &pl.col_visible,
+            state,
+            is_recycle,
+            pal,
+        );
+    }
 
     if let Some(ref err) = tab.error {
         canvas.text_raw(
@@ -3475,211 +4505,96 @@ fn draw_details_pane(
         return;
     }
 
-    // Virtualized O(visible_rows) rendering for 100,000+ rows!
-    canvas.push_clip(pl.list_rect);
-    let range = visible_row_range(tab.scroll_y, pl.list_rect.h, LIST_ROW_H, tab.display_rows.len());
-    for row_idx in range {
-        let y = pl.list_rect.y + row_idx as f32 * LIST_ROW_H - tab.scroll_y;
-        let row_r = rect(
-            pl.list_rect.x + 4.0,
-            y,
-            (pl.list_rect.w - 8.0).max(20.0),
-            LIST_ROW_H - 1.0,
+    let hov_row = match hover {
+        HoverTarget::ListRow(p, r) if p == pl.pane_idx => Some(r),
+        _ => None,
+    };
+
+    if is_thispc {
+        let sel_letter = tab
+            .focused_entry
+            .and_then(|i| snap.drives.get(i))
+            .map(|d| d.letter);
+        let hov_drive = match hover {
+            HoverTarget::ThisPcDrive(p, i) if p == pl.pane_idx => Some(i),
+            _ => None,
+        };
+        draw_this_pc_view(
+            canvas,
+            pl.list_rect,
+            &snap.drives,
+            sel_letter,
+            hov_drive,
+            tab.scroll_y,
+            pal,
         );
-        match &tab.display_rows[row_idx] {
-            DisplayRow::GroupHeader {
-                label,
-                count,
-                collapsed,
-                ..
-            } => {
-                let arrow = if *collapsed { "▸" } else { "▾" };
-                let text = format!("{arrow}  {label} ({count})");
-                canvas.text_raw(
-                    row_r.inset_xy(6.0, 0.0),
-                    &text,
-                    12.0,
-                    pal.accent,
-                    Align::Left,
-                    Weight::Semibold,
-                );
-                canvas.line(
-                    row_r.x + 6.0,
-                    row_r.bottom(),
-                    row_r.right() - 6.0,
-                    row_r.bottom(),
-                    pal.border.alpha(0.45),
-                    1.0,
-                );
+    } else {
+        match pl.view_mode {
+            ViewMode::Details => draw_view_details(
+                canvas,
+                pl.list_rect,
+                &pl.col_rects,
+                &pl.col_visible,
+                tab,
+                hov_row,
+                thumbs,
+                pal,
+            ),
+            ViewMode::List => {
+                draw_view_list(canvas, pl.list_rect, &pl.view_metrics, tab, hov_row, pal)
             }
-            DisplayRow::Entry(e_idx) => {
-                let Some(entry) = tab.entries.get(*e_idx) else {
-                    continue;
-                };
-                let selected = tab.selected.contains(e_idx);
-                let focused = tab.focused_entry == Some(*e_idx);
-                let hovered = hover == HoverTarget::ListRow(pl.pane_idx, row_idx);
-
-                if selected {
-                    canvas.round(row_r, 5.0, pal.accent_pill_bg);
-                } else if hovered {
-                    canvas.round(row_r, 5.0, pal.card_hover.alpha(0.7));
-                }
-                if focused {
-                    canvas.round_line(row_r, 5.0, pal.accent.alpha(0.65), 1.0);
-                }
-
-                draw_entry_glyph(canvas, pl.col_rects[0].x + 10.0, y + 7.0, entry, pal);
-
-                let badge_w = if entry.cloud_badge == CloudBadge::None {
-                    0.0
-                } else {
-                    44.0
-                };
-                let name_r = rect(
-                    pl.col_rects[0].x + 30.0,
-                    y,
-                    (pl.col_rects[0].w - 34.0 - badge_w).max(20.0),
-                    LIST_ROW_H,
-                );
-                canvas.text_raw(
-                    name_r,
-                    &entry.name,
-                    12.5,
-                    if entry.is_hidden { pal.muted } else { pal.text },
-                    Align::Left,
-                    if entry.is_dir { Weight::Semibold } else { Weight::Regular },
-                );
-
-                if entry.cloud_badge != CloudBadge::None {
-                    let br = rect(name_r.right() + 2.0, y + 5.0, 40.0, 17.0);
-                    let bc = match entry.cloud_badge {
-                        CloudBadge::LocalPinned => pal.ok,
-                        CloudBadge::AvailableLocally => pal.ok.alpha(0.8),
-                        CloudBadge::SyncPending => pal.warn,
-                        CloudBadge::CloudOnly => pal.accent,
-                        CloudBadge::None => pal.muted,
-                    };
-                    canvas.round(br, 4.0, bc.alpha(0.18));
-                    canvas.round_line(br, 4.0, bc.alpha(0.65), 1.0);
-                    canvas.text_raw(
-                        br,
-                        entry.cloud_badge.short_tag(),
-                        9.5,
-                        bc,
-                        Align::Center,
-                        Weight::Semibold,
-                    );
-                }
-
-                if pl.col_visible[1] && entry.mtime_unix > 0 {
-                    let dt = format_unix_time(entry.mtime_unix);
-                    canvas.text_raw(
-                        rect(pl.col_rects[1].x + 8.0, y, pl.col_rects[1].w - 12.0, LIST_ROW_H),
-                        &dt,
-                        11.5,
-                        pal.text2,
-                        Align::Left,
-                        Weight::Regular,
-                    );
-                }
-
-                if pl.col_visible[2] {
-                    canvas.text_raw(
-                        rect(pl.col_rects[2].x + 8.0, y, pl.col_rects[2].w - 12.0, LIST_ROW_H),
-                        &entry.type_label,
-                        11.5,
-                        pal.text2,
-                        Align::Left,
-                        Weight::Regular,
-                    );
-                }
-
-                if pl.col_visible[3] {
-                    let size_text = if entry.is_drive && entry.drive_total_bytes > 0 {
-                        format!(
-                            "{} / {}",
-                            format_size(entry.size),
-                            format_size(entry.drive_total_bytes)
-                        )
-                    } else if entry.is_dir {
-                        if entry.folder_size_known {
-                            format_size(entry.size)
-                        } else if state.auto_folder_sizes && !entry.is_reparse_surrogate {
-                            "…".to_string()
-                        } else {
-                            String::new()
-                        }
-                    } else {
-                        format_size(entry.size)
-                    };
-                    if !size_text.is_empty() {
-                        canvas.text_raw(
-                            rect(pl.col_rects[3].x + 4.0, y, pl.col_rects[3].w - 10.0, LIST_ROW_H),
-                            &size_text,
-                            11.5,
-                            if entry.is_dir { pal.accent } else { pal.text2 },
-                            Align::Right,
-                            Weight::Regular,
-                        );
-                    }
-                }
-            }
+            ViewMode::Icons => draw_view_icons(
+                canvas,
+                pl.list_rect,
+                &pl.view_metrics,
+                state.icon_size_dip,
+                tab,
+                hov_row,
+                thumbs,
+                pal,
+            ),
+            ViewMode::Tiles => draw_view_tiles(
+                canvas,
+                pl.list_rect,
+                &pl.view_metrics,
+                tab,
+                hov_row,
+                thumbs,
+                pal,
+            ),
         }
     }
 
+    // Rubber-band marquee rectangle.
     if let Some(mq) = marquee {
-        let rx = mq.start_x.min(mq.cur_x);
-        let ry = mq.start_y.min(mq.cur_y);
-        let rw = (mq.cur_x - mq.start_x).abs();
-        let rh = (mq.cur_y - mq.start_y).abs();
-        if rw > 2.0 && rh > 2.0 {
-            let mr = rect(rx, ry, rw, rh);
+        let mr = rect(
+            mq.start_x.min(mq.cur_x),
+            mq.start_y.min(mq.cur_y),
+            (mq.cur_x - mq.start_x).abs(),
+            (mq.cur_y - mq.start_y).abs(),
+        );
+        if mr.w > 2.0 || mr.h > 2.0 {
+            canvas.push_clip(pl.list_rect);
             canvas.round(mr, 3.0, pal.accent.alpha(0.18));
             canvas.round_line(mr, 3.0, pal.accent.alpha(0.85), 1.0);
+            canvas.pop_clip();
         }
     }
-    canvas.pop_clip();
 
-    // Virtualized scrollbar thumb.
-    let total_h = tab.display_rows.len() as f32 * LIST_ROW_H;
-    if total_h > pl.list_rect.h && pl.list_rect.h > 0.0 {
-        let frac = (pl.list_rect.h / total_h).clamp(0.05, 1.0);
-        let thumb_h = (pl.scrollbar_rect.h * frac).max(20.0);
+    // Minimalist scrollbar thumb.
+    let total_h = pl.view_metrics.total_height;
+    if total_h > pl.list_rect.h + 1.0 {
+        let track = pl.scrollbar_rect;
+        let frac = (pl.list_rect.h / total_h).clamp(0.08, 1.0);
+        let thumb_h = (track.h * frac).max(20.0);
         let max_scroll = (total_h - pl.list_rect.h).max(1.0);
-        let top_frac = (tab.scroll_y / max_scroll).clamp(0.0, 1.0);
-        let thumb_y = pl.scrollbar_rect.y + top_frac * (pl.scrollbar_rect.h - thumb_h);
+        let pos_frac = (tab.scroll_y / max_scroll).clamp(0.0, 1.0);
+        let thumb_y = track.y + (track.h - thumb_h) * pos_frac;
         canvas.round(
-            rect(pl.scrollbar_rect.x, thumb_y, pl.scrollbar_rect.w, thumb_h),
+            rect(track.x, thumb_y, track.w, thumb_h),
             2.5,
             pal.muted.alpha(0.55),
         );
-    }
-
-    if show_active_border {
-        canvas.line(
-            pl.bounds.x,
-            pl.bounds.y + 1.0,
-            pl.bounds.right(),
-            pl.bounds.y + 1.0,
-            pal.accent,
-            2.0,
-        );
-    }
-}
-
-fn draw_entry_glyph(canvas: &Canvas, x: f32, y: f32, entry: &FsEntry, pal: &ResolvedShellPalette) {
-    if entry.is_drive {
-        let r = rect(x, y + 2.0, 14.0, 10.0);
-        canvas.round(r, 2.0, pal.accent.alpha(0.25));
-        canvas.round_line(r, 2.0, pal.accent, 1.2);
-    } else if entry.is_dir {
-        canvas.round(rect(x, y + 2.0, 14.0, 11.0), 2.5, pal.accent.alpha(0.82));
-        canvas.round(rect(x, y, 7.0, 4.0), 1.5, pal.accent);
-    } else {
-        let r = rect(x + 2.0, y, 11.0, 14.0);
-        canvas.round(r, 2.0, pal.card);
-        canvas.round_line(r, 2.0, pal.text2.alpha(0.7), 1.1);
     }
 }
 
@@ -3761,7 +4676,8 @@ fn draw_miller_columns(
         } else if hov {
             canvas.round(r, 5.0, pal.card_hover.alpha(0.7));
         }
-        draw_entry_glyph(canvas, r.x + 6.0, y + 7.0, entry, pal);
+        let (ic, col) = entry_matte_icon(entry, pal);
+        draw_matte_icon(canvas, ic, r.x + 6.0, y + 6.0, 15.0, col);
         canvas.text_raw(
             rect(r.x + 26.0, y, (r.w - 42.0).max(20.0), LIST_ROW_H),
             &entry.name,
@@ -3862,7 +4778,8 @@ fn draw_miller_list_col(
         } else if hov {
             canvas.round(r, 5.0, pal.card_hover.alpha(0.7));
         }
-        draw_entry_glyph(canvas, r.x + 6.0, y + 7.0, entry, pal);
+        let (ic, col) = entry_matte_icon(entry, pal);
+        draw_matte_icon(canvas, ic, r.x + 6.0, y + 6.0, 15.0, col);
         canvas.text_raw(
             rect(r.x + 26.0, y, (r.w - 42.0).max(20.0), LIST_ROW_H),
             &entry.name,
@@ -4087,8 +5004,14 @@ unsafe extern "system" fn files_wnd_proc(
                 with_files_host_reentrant_safe(hwnd, |h| {
                     let (x, y) = (h.mouse_x, h.mouse_y);
                     if h.workspace.splitter_dragging
+                        || h.sidebar_resizing
+                        || h.col_resizing.is_some()
                         || (h.workspace.pane_mode == PaneMode::DualPane
                             && h.layout.splitter_rect.contains(x, y))
+                        || matches!(
+                            h.hover_target,
+                            HoverTarget::SidebarResize | HoverTarget::ColResize(_, _)
+                        )
                     {
                         cur_id = IDC_SIZEWE;
                     } else if (h.workspace.active_tab().address_editing
@@ -4299,12 +5222,12 @@ unsafe extern "system" fn files_wnd_proc(
                             Some(&h.drivefs),
                             &mut h.size_engine,
                         );
-                        let vh = h
+                        let max_s = h
                             .layout
                             .pane_layouts
                             .get(pane_idx)
-                            .map_or(420.0, |pl| pl.list_rect.h);
-                        pane.active_mut().clamp_scroll(LIST_ROW_H, vh);
+                            .map_or(0.0, |pl| (pl.view_metrics.total_height - pl.list_rect.h).max(0.0));
+                        pane.active_mut().scroll_y = pane.active().scroll_y.clamp(0.0, max_s);
                         h.workspace.sync_miller(Some(&h.drivefs));
                         h.mark_dirty();
                         h.paint();
@@ -4366,6 +5289,50 @@ unsafe extern "system" fn files_wnd_proc(
                     h.mark_dirty();
                     h.paint();
                 }
+            });
+            LRESULT(0)
+        }
+        WM_FILES_SIDEBAR_READY => {
+            with_files_host_reentrant_safe(hwnd, |h| {
+                h.sidebar_snap = h.sidebar.snapshot();
+                h.mark_layout_dirty();
+                h.paint();
+            });
+            LRESULT(0)
+        }
+        WM_FILES_THUMB_READY => {
+            with_files_host_reentrant_safe(hwnd, |h| {
+                if h.thumbs.drain_completed() {
+                    h.mark_dirty();
+                    h.paint();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_FILES_ASYNC_ACTION_DONE => {
+            with_files_host_reentrant_safe(hwnd, |h| {
+                if let Some(msg) = h.sidebar.take_action_notice() {
+                    h.set_notice_timed(msg);
+                }
+                // Refresh recycle bin / drives after restore, empty, or BitLocker unlock.
+                h.sidebar.trigger_refresh(
+                    hwnd,
+                    WM_FILES_SIDEBAR_READY,
+                    h.workspace.state.pinned_smb_shares.clone(),
+                );
+                for p_idx in 0..h.workspace.panes.len() {
+                    let p = h.workspace.panes[p_idx].active().path.clone();
+                    if is_recycle_bin_path(&p) || is_this_pc_path(&p) {
+                        h.workspace.panes[p_idx].active_mut().reload(
+                            p_idx,
+                            &h.workspace.state,
+                            Some(&h.drivefs),
+                            &mut h.size_engine,
+                        );
+                    }
+                }
+                h.mark_layout_dirty();
+                h.paint();
             });
             LRESULT(0)
         }
@@ -4451,6 +5418,7 @@ unsafe extern "system" fn files_wnd_proc(
         WM_DESTROY => {
             let mut host = FILES_HOST.with(|cell| cell.borrow_mut().take());
             if let Some(ref mut h) = host {
+                h.dismiss_sidebar_prompts();
                 h.ensure_anim_timer(false);
                 h.ensure_xfer_timer(false);
                 if h.notice_timer_on {
@@ -4594,6 +5562,13 @@ pub fn run_files_window(initial_path: Option<PathBuf>, select: bool) -> i32 {
 
     let drivefs = DriveFsCache::spawn_background_load(hwnd, WM_FILES_DRIVEFS_READY);
     let mut size_engine = FolderSizeEngine::new(hwnd, WM_FILES_SIZE_READY);
+    let sidebar = SidebarEngine::spawn(
+        hwnd,
+        WM_FILES_SIDEBAR_READY,
+        files_state.pinned_smb_shares.clone(),
+    );
+    let sidebar_snap = sidebar.snapshot();
+    let thumbs = ThumbnailEngine::spawn(hwnd, WM_FILES_THUMB_READY);
     let workspace = FilesWorkspace::new(
         files_state,
         initial_path,
@@ -4612,6 +5587,16 @@ pub fn run_files_window(initial_path: Option<PathBuf>, select: bool) -> i32 {
         surface: Some(surface),
         drivefs,
         size_engine,
+        sidebar,
+        sidebar_snap,
+        sidebar_scroll_y: 0.0,
+        sidebar_resizing: false,
+        col_resizing: None,
+        folder_drag_to_sidebar: None,
+        thumbs,
+        smb_pin_editor: None,
+        bitlocker_prompt: None,
+        recycle_confirm_empty: false,
         workspace,
         watchers: Vec::new(),
         layout: FilesLayout::default(),
@@ -4726,12 +5711,22 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_mtp_filename_blocks_path_traversal_and_reserved_names() {
+        assert_eq!(sanitize_mtp_filename(r"..\..\Startup\pwn.bat"), "pwn.bat");
+        assert_eq!(sanitize_mtp_filename("../etc/passwd"), "passwd");
+        assert_eq!(sanitize_mtp_filename(".."), "mtp_file.bin");
+        assert_eq!(sanitize_mtp_filename("CON.txt"), "mtp_CON.txt");
+        assert_eq!(sanitize_mtp_filename("IMG_2026.jpg"), "IMG_2026.jpg");
+    }
+
+    #[test]
     fn narrow_dual_pane_columns_never_exceed_pane_bounds() {
         let tab = FileTab::new(1, r"C:\".into());
         let pane = FilePane::new(0, tab);
+        let st = FilesState::default();
         for w in [160.0f32, 223.0, 320.0, 480.0, 900.0] {
             let bounds = rect(100.0, 76.0, w, 500.0);
-            let pl = build_pane_layout(0, bounds, false, &pane);
+            let pl = build_pane_layout(0, bounds, false, &pane, &st, false, 3);
             for i in 0..4 {
                 if pl.col_visible[i] {
                     assert!(
