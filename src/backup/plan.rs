@@ -185,6 +185,42 @@ fn char_eq_fold(a: char, b: char) -> bool {
     a == b || a.to_lowercase().eq(b.to_lowercase())
 }
 
+/// Case-insensitive Unicode equality matching [`inside`] semantics.
+pub fn eq_fold(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(b);
+    }
+    let mut ac = a.chars();
+    let mut bc = b.chars();
+    loop {
+        match (ac.next(), bc.next()) {
+            (Some(x), Some(y)) if char_eq_fold(x, y) => continue,
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// Strips a matching directory prefix `dir` (plus `'\\'`) from `path` using Unicode
+/// case-folding, always slicing on an exact UTF-8 character boundary.
+pub fn strip_inside_prefix<'a>(path: &'a str, dir: &str) -> Option<&'a str> {
+    if dir.is_empty() {
+        return Some(path);
+    }
+    let mut pc = path.char_indices();
+    for dc in dir.chars() {
+        let (_, ch) = pc.next()?;
+        if !char_eq_fold(ch, dc) {
+            return None;
+        }
+    }
+    let (sep_idx, sep_ch) = pc.next()?;
+    if sep_ch != '\\' {
+        return None;
+    }
+    Some(&path[sep_idx + 1..])
+}
+
 fn glob_utf8(p: &str, s: &str) -> bool {
     let (mut pi, mut si, mut star, mut mark) = (0usize, 0usize, None::<usize>, 0usize);
     while si < s.len() {
@@ -588,6 +624,32 @@ pub fn conflict_name(name: &str, date: &str) -> String {
     }
 }
 
+/// Particiona arquivos locais já varridos entre unidades compactadas `.tar.lz4`
+/// (agrupadas pela regra ancestral mais alta em `compress_rules`) e arquivos soltos.
+pub fn partition_compressed_local<'a>(
+    disk: &'a [Local],
+    compress_rules: &[super::compress::CompressRule],
+) -> (std::collections::BTreeMap<String, Vec<&'a Local>>, Vec<&'a Local>) {
+    let active = super::compress::active_compress_units(compress_rules);
+    if active.is_empty() {
+        return (std::collections::BTreeMap::new(), disk.iter().collect());
+    }
+    let mut grouped: std::collections::BTreeMap<String, Vec<&'a Local>> =
+        std::collections::BTreeMap::new();
+    for rule in &active {
+        grouped.insert(rule.rel.clone(), Vec::new());
+    }
+    let mut loose = Vec::new();
+    for l in disk {
+        if let Some((owner, _)) = super::compress::effective_compress_owner(&active, &l.rel) {
+            grouped.entry(owner.rel.clone()).or_default().push(l);
+        } else {
+            loose.push(l);
+        }
+    }
+    (grouped, loose)
+}
+
 pub fn plan(ix: &Index, disk: Option<&[Local]>, rules: Rules, excl: &[String]) -> Plan {
     plan_ex(ix, disk, rules, excl, &|_| false)
 }
@@ -617,6 +679,18 @@ pub fn plan_with_matcher(
     extra_skip: &dyn Fn(&str) -> bool,
     disk_prescanned: bool,
 ) -> Plan {
+    plan_with_matcher_ex(ix, disk, rules, matcher, extra_skip, disk_prescanned, false)
+}
+
+pub fn plan_with_matcher_ex(
+    ix: &Index,
+    disk: Option<&[Local]>,
+    rules: Rules,
+    matcher: &ExclusionMatcher,
+    extra_skip: &dyn Fn(&str) -> bool,
+    disk_prescanned: bool,
+    has_any_local_files: bool,
+) -> Plan {
     let mut p = Plan::default();
     let mut known: Vec<(&String, &super::index::Entry)> = Vec::with_capacity(ix.files.len());
     for (r, e) in &ix.files {
@@ -645,7 +719,7 @@ pub fn plan_with_matcher(
     }
 
     let count = known.len();
-    p.absent = missing || (disk_len == 0 && count >= MANY);
+    p.absent = missing || (!has_any_local_files && disk_len == 0 && count >= MANY);
     if p.absent {
         p.items = known.iter().filter(|(_, e)| !e.gone).map(|(r, e)| Item { rel: (*r).clone(), size: e.size, status: Status::RemoteOnly }).collect();
         return p;

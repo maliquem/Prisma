@@ -7001,3 +7001,32 @@ VB-CABLE não está instalado. Instale o cabo virtual abaixo primeiro.	VB-CABLE 
 A saída HDMI de destino não pode ser o próprio CABLE Input	Target HDMI output cannot be CABLE Input itself
 Saída HDMI recusou DTS IEC 61937 exclusivo (48 kHz)	HDMI output refused exclusive IEC 61937 DTS (48 kHz)
 Dispositivo HDMI perdido durante o teste	HDMI device lost during test
+Comprimir pasta inteira em .tar.lz4	Compress entire folder as .tar.lz4
+Empacota toda a pasta selecionada em um único arquivo .tar.lz4 antes de enviar para o Drive	Packs the entire selected folder into a single .tar.lz4 archive before uploading to Drive
+Com data	Dated
+Substituir atualiza o mesmo .tar.lz4 no Drive; Com data envia um novo arquivo com data e hora	Replace updates the same .tar.lz4 on Drive; Dated uploads a new timestamped archive
+Itens marcados abaixo entram nesse .tar.lz4	Checked items below are included in this .tar.lz4
+No .tar.lz4	In .tar.lz4
+Incluído automaticamente no .tar.lz4 da pasta-mãe	Automatically included in parent folder's .tar.lz4
+Desativar compactação .tar.lz4 neste item	Disable .tar.lz4 compression for this item
+Alternar entre Substituir e Com data	Switch between Replace and Dated
+Empacotar este item em .tar.lz4 antes de enviar	Pack this item as .tar.lz4 before uploading
+Restaurando .tar.lz4 na pasta escolhida…	Restoring .tar.lz4 to selected folder…
+Unidade .tar.lz4 restaurada:	Restored .tar.lz4 unit:
+Restaurar…	Restore…
+Compactação .tar.lz4	.tar.lz4 Compression
+Empacota todos os arquivos marcados em um único .tar.lz4 rápido antes de enviar	Packs all checked files into a single fast .tar.lz4 archive before uploading
+Retenção:	Retention:
+Últimos 3	Last 3
+Últimos 5	Last 5
+Últimos 10	Last 10
+1 item ou subpasta configurada em .tar.lz4	1 item or subfolder configured as .tar.lz4
+{} itens ou subpastas configurados em .tar.lz4	{} items or subfolders configured as .tar.lz4
+Gerenciar na árvore	Manage in tree
+Compactar em .tar.lz4	Compress to .tar.lz4
+Compactar para	Compress to
+Compactar / Extrair	Compress / Extract
+Extrair	Extract
+Extrair .tar.lz4	Extract .tar.lz4
+Compactando {}	Compressing {}
+Extraindo {}	Extracting {}

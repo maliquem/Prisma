@@ -1751,6 +1751,7 @@ pub enum QuickToggleKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompressTargetKind {
+    TarLz4,
     Zip,
     SevenZip,
     TarGz,
@@ -1841,6 +1842,7 @@ pub enum ContextAction {
     DeleteRecycle,
     DeletePrismaProtected,
     CompressTo(CompressTargetKind),
+    ExtractSmart,
     ExtractHere,
     ExtractToStem,
     ComputeHash(HashAlgo),
@@ -2674,9 +2676,29 @@ impl Direct2DContextMenu {
             action: ContextAction::DeletePrismaProtected,
         });
 
-        // 8.7: Compress to > / Extract & Open in Terminal.
+        // 8.7: 1-click Compress to .tar.lz4 / Extract, Compress to > submenu & Open in Terminal.
         entries.push(ContextEntry::Separator);
+        entries.push(ContextEntry::action(
+            crate::i18n::tr("Compactar em .tar.lz4"),
+            None,
+            ContextIcon::Archive,
+            ContextAction::CompressTo(CompressTargetKind::TarLz4),
+        ));
+        if any_archive {
+            entries.push(ContextEntry::action(
+                crate::i18n::tr("Extrair"),
+                None,
+                ContextIcon::Archive,
+                ContextAction::ExtractSmart,
+            ));
+        }
         let mut comp_children = vec![
+            ContextEntry::action(
+                crate::i18n::tr("Compactar em .tar.lz4"),
+                None,
+                ContextIcon::Archive,
+                ContextAction::CompressTo(CompressTargetKind::TarLz4),
+            ),
             ContextEntry::action(
                 "Compress to .zip",
                 None,
@@ -2697,9 +2719,12 @@ impl Direct2DContextMenu {
             ),
         ];
         if any_archive {
-            let stem = first_path
-                .and_then(|p| p.file_stem())
-                .map(|s| s.to_string_lossy().into_owned())
+            let stem = ctx
+                .selected_paths
+                .iter()
+                .find(|p| archive::is_supported_archive_path(p))
+                .map(|p| archive::archive_stem_clean(p))
+                .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Archive".into());
             comp_children.push(ContextEntry::Separator);
             comp_children.push(ContextEntry::action(
@@ -2718,9 +2743,9 @@ impl Direct2DContextMenu {
         entries.push(ContextEntry::submenu(
             "compress",
             if any_archive {
-                "Compress / Extract"
+                crate::i18n::tr("Compactar / Extrair")
             } else {
-                "Compress to"
+                crate::i18n::tr("Compactar para")
             },
             ContextIcon::Archive,
             comp_children,
@@ -3753,6 +3778,51 @@ mod tests {
         assert!(sub.x >= MENU_VIEWPORT_MARGIN);
         assert!(sub.right() <= 960.0 - MENU_VIEWPORT_MARGIN + 0.5);
         assert!(sub.bottom() <= 600.0 - MENU_VIEWPORT_MARGIN + 0.5);
+
+        // Verify top-level .tar.lz4 compress + ExtractSmart on archives, and .tar.lz4 first in submenu.
+        let arch_ctx = ContextMenuContext {
+            target_dir: PathBuf::from(r"C:\Demo"),
+            selected_paths: vec![PathBuf::from(r"C:\Demo\Fotos.tar.lz4")],
+            selected_is_dir: vec![false],
+            is_real_fs: true,
+            clipboard_has_files: false,
+            clipboard_has_image: false,
+            undo_label: None,
+            redo_label: None,
+        };
+        let mut arch_menu = Direct2DContextMenu::build_selection(
+            arch_ctx,
+            None,
+            &[],
+            1,
+            40.0,
+            40.0,
+            960.0,
+            600.0,
+        );
+        assert!(arch_menu.build_elapsed_us < 4000);
+        assert!(arch_menu.levels[0].entries.iter().any(|e| matches!(
+            e,
+            ContextEntry::Action {
+                action: ContextAction::CompressTo(CompressTargetKind::TarLz4),
+                ..
+            }
+        )));
+        assert!(arch_menu.levels[0].entries.iter().any(|e| matches!(
+            e,
+            ContextEntry::Action {
+                action: ContextAction::ExtractSmart,
+                ..
+            }
+        )));
+        assert!(arch_menu.open_submenu_by_id(0, "compress", 960.0, 600.0));
+        assert!(matches!(
+            arch_menu.levels[1].entries.first(),
+            Some(ContextEntry::Action {
+                action: ContextAction::CompressTo(CompressTargetKind::TarLz4),
+                ..
+            })
+        ));
 
         // Also test background menu with all 9 WinRust quick toggles!
         let bg_ctx = ContextMenuContext {

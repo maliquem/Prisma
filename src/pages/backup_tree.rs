@@ -10,7 +10,10 @@ use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN};
 
 use super::*;
-use crate::backup::{inside, join};
+use crate::backup::{
+    effective_compress_owner, eq_fold, inside, join, normalize_compress_rel, sanitize_compress_rules,
+    CompressRule, CompressUpdateMode,
+};
 use crate::i18n::tr;
 use crate::paste::size_text;
 use crate::ui::a11y::Role;
@@ -49,6 +52,8 @@ pub struct Tree {
     pub root: PathBuf,
     /// As exclusões da pasta como estão ficando: padrões e entradas `\`.
     pub excl: Vec<String>,
+    /// Regras granulares de compactação `.tar.lz4` (raiz `""`, subpasta ou arquivo).
+    pub compress_rules: Vec<CompressRule>,
     /// Subpastas abertas, pelo caminho relativo.
     open: HashSet<String>,
     /// O que já foi lido, pelo caminho relativo ("" é a raiz).
@@ -158,14 +163,70 @@ fn read(dir: &Path) -> Option<Vec<Entry>> {
 }
 
 impl Tree {
-    fn empty(id: Option<u32>, root: PathBuf, excl: Vec<String>) -> Tree {
-        Tree { id, root, excl, open: HashSet::new(), dirs: HashMap::new(), fresh: true }
+    fn empty(
+        id: Option<u32>,
+        root: PathBuf,
+        excl: Vec<String>,
+        compress_rules: Vec<CompressRule>,
+    ) -> Tree {
+        Tree {
+            id,
+            root,
+            excl,
+            compress_rules: sanitize_compress_rules(compress_rules),
+            open: HashSet::new(),
+            dirs: HashMap::new(),
+            fresh: true,
+        }
     }
 
-    pub fn new(id: Option<u32>, root: PathBuf, excl: Vec<String>) -> Tree {
-        let mut t = Tree::empty(id, root, excl);
+    pub fn new(
+        id: Option<u32>,
+        root: PathBuf,
+        excl: Vec<String>,
+        compress_rules: Vec<CompressRule>,
+    ) -> Tree {
+        let mut t = Tree::empty(id, root, excl, compress_rules);
         t.load(String::new());
         t
+    }
+
+    pub fn root_compress_rule(&self) -> Option<&CompressRule> {
+        self.compress_rules.iter().find(|r| r.rel.is_empty())
+    }
+
+    pub fn toggle_compress_rule(&mut self, rel: &str) {
+        let norm = normalize_compress_rel(rel);
+        if let Some(pos) = self
+            .compress_rules
+            .iter()
+            .position(|r| eq_fold(&r.rel, &norm))
+        {
+            self.compress_rules.remove(pos);
+        } else {
+            self.compress_rules.push(CompressRule {
+                rel: norm,
+                mode: CompressUpdateMode::ReplaceLatest,
+            });
+            self.compress_rules =
+                sanitize_compress_rules(std::mem::take(&mut self.compress_rules));
+        }
+    }
+
+    pub fn toggle_compress_mode(&mut self, rel: &str) {
+        let norm = normalize_compress_rel(rel);
+        if let Some(rule) = self
+            .compress_rules
+            .iter_mut()
+            .find(|r| eq_fold(&r.rel, &norm))
+        {
+            rule.mode = match rule.mode {
+                CompressUpdateMode::ReplaceLatest => {
+                    CompressUpdateMode::DatedHistory { keep_last: 5 }
+                }
+                CompressUpdateMode::DatedHistory { .. } => CompressUpdateMode::ReplaceLatest,
+            };
+        }
     }
 
     /// Lê uma pasta em segundo plano: um disco dormindo ou de rede não trava a janela.
@@ -217,6 +278,10 @@ impl Tree {
             Some(Kids::Ready(list)) => list.iter().map(|e| e.name.clone()).collect(),
             _ => Vec::new(),
         });
+        if mark(&self.excl, rel) == Mark::Off {
+            self.compress_rules
+                .retain(|r| r.rel.is_empty() || !inside(&r.rel, rel));
+        }
     }
 
     /// Abre ou fecha uma subpasta; abrir lê o disco de novo.
@@ -278,14 +343,79 @@ pub fn draw(ui: &mut Ui, t: &mut Tree, a: Rect) -> Option<bool> {
     let sub_h = measure(sub, 12.0, Weight::Regular, Some(w.max(120.0))).1.ceil().max(18.0);
     ui.c.text_wrap(rect(x, a.y + 63.0, w, sub_h + 2.0), sub, 12.0, MUTED, Weight::Regular);
 
-    let box_y = a.y + 72.0 + sub_h;
+    // Barra compacta de 1 linha acima da árvore para compactar a pasta inteira em `.tar.lz4`.
+    let bar_y = a.y + 70.0 + sub_h;
+    let bar_r = rect(x, bar_y, w, 32.0);
+    let root_rule = t.root_compress_rule().cloned();
+    let whole_on = root_rule.is_some();
+    ui.c.round(bar_r, 8.0, if whole_on { ACCENT.alpha(0.08) } else { BG });
+    ui.c.round_line(
+        bar_r,
+        8.0,
+        if whole_on { ACCENT.alpha(0.38) } else { BORDER },
+        1.0,
+    );
+    let root_lbl = "Comprimir pasta inteira em .tar.lz4";
+    let mode_reserve = if let Some(ref rule) = root_rule {
+        let mode_lbl = match rule.mode {
+            CompressUpdateMode::ReplaceLatest => "Substituir",
+            CompressUpdateMode::DatedHistory { .. } => "Com data",
+        };
+        (measure(mode_lbl, 12.0, Weight::Semibold, None).0 + 22.0).max(76.0) + 18.0
+    } else {
+        12.0
+    };
+    let root_pill_w =
+        (measure(root_lbl, 12.0, Weight::Semibold, None).0 + 28.0).min((w - mode_reserve).max(120.0));
+    let root_pill_r = rect(bar_r.x + 6.0, bar_r.y + 4.0, root_pill_w.max(120.0), 24.0);
+    if ui.pill_chip("bk-tree-root-lz4", root_pill_r, root_lbl, whole_on, ACCENT) {
+        t.toggle_compress_rule("");
+        ui.s.needs_redraw = true;
+    }
+    ui.tip(
+        root_pill_r,
+        "Empacota toda a pasta selecionada em um único arquivo .tar.lz4 antes de enviar para o Drive",
+    );
+    if let Some(rule) = root_rule {
+        let mode_lbl = match rule.mode {
+            CompressUpdateMode::ReplaceLatest => "Substituir",
+            CompressUpdateMode::DatedHistory { .. } => "Com data",
+        };
+        let mode_w = (measure(mode_lbl, 12.0, Weight::Semibold, None).0 + 22.0).max(76.0);
+        let mode_r = rect(root_pill_r.right() + 6.0, bar_r.y + 4.0, mode_w, 24.0);
+        let mode_col = match rule.mode {
+            CompressUpdateMode::ReplaceLatest => TEXT2,
+            CompressUpdateMode::DatedHistory { .. } => OK,
+        };
+        if ui.pill_chip("bk-tree-root-mode", mode_r, mode_lbl, true, mode_col) {
+            t.toggle_compress_mode("");
+            ui.s.needs_redraw = true;
+        }
+        ui.tip(
+            mode_r,
+            "Substituir atualiza o mesmo .tar.lz4 no Drive; Com data envia um novo arquivo com data e hora",
+        );
+        let hint_x = mode_r.right() + 10.0;
+        if bar_r.right() - hint_x >= 90.0 {
+            ui.c.text_fit(
+                rect(hint_x, bar_r.y, bar_r.right() - hint_x - 8.0, bar_r.h),
+                "Itens marcados abaixo entram nesse .tar.lz4",
+                11.5,
+                MUTED,
+                Align::Left,
+                Weight::Regular,
+            );
+        }
+    }
+
+    let box_y = bar_y + 38.0;
     let foot_h = 62.0;
     let box_r = rect(x, box_y, w, (a.bottom() - box_y - foot_h - 8.0).max(100.0));
     ui.c.round(box_r, 10.0, BG);
     ui.c.round_line(box_r, 10.0, BORDER, 1.0);
 
     let list = rect(box_r.x + 6.0, box_r.y + 6.0, box_r.w - 16.0, (box_r.h - 12.0).max(40.0));
-    let (mut flip, mut grow) = (None, None);
+    let (mut flip, mut grow, mut comp_toggle, mut mode_toggle) = (None, None, None, None);
     let mut rows = Vec::new();
     t.rows("", 0, &mut rows);
     ui.begin_rows("bk-tree", list, rows.len() as f32 * ROW);
@@ -320,8 +450,81 @@ pub fn draw(ui: &mut Ui, t: &mut Tree, a: Rect) -> Option<bool> {
                 if ui.hit_as(&format!("bk-tc{rel}"), bx, &e.name, Role::Check, Some(m == Mark::On)) {
                     flip = Some(rel.clone());
                 }
-                // O nome abre a pasta, ou marca o arquivo.
-                let name = rect(bx.right() + 4.0, r.y, (r.right() - bx.right() - 4.0).max(40.0), r.h);
+
+                // Pílulas de compactação `.tar.lz4` na direita da linha (antes do tamanho do arquivo).
+                let size_w = if e.dir { 0.0 } else { 84.0 };
+                let right_edge = r.right() - 10.0 - size_w - if e.dir { 0.0 } else { 8.0 };
+                let mut pills_left = right_edge;
+                if m != Mark::Off {
+                    let owner = effective_compress_owner(&t.compress_rules, rel);
+                    match owner {
+                        Some((_, true)) => {
+                            let lbl = tr("No .tar.lz4");
+                            let pw = (measure_raw(&lbl, 11.0, Weight::Semibold) + 16.0).max(66.0);
+                            let pr = rect(right_edge - pw, r.y + (r.h - 22.0) / 2.0, pw, 22.0);
+                            if pr.x > bx.right() + 60.0 {
+                                ui.c.round(pr, 11.0, ACCENT.alpha(0.10));
+                                ui.c.round_line(pr, 11.0, ACCENT.alpha(0.28), 1.0);
+                                ui.c.text_raw(pr, &lbl, 11.0, TEXT2, Align::Center, Weight::Semibold);
+                                ui.tip(pr, "Incluído automaticamente no .tar.lz4 da pasta-mãe");
+                                pills_left = pr.x - 6.0;
+                            }
+                        }
+                        Some((rule, false)) => {
+                            let mode_lbl = match rule.mode {
+                                CompressUpdateMode::ReplaceLatest => tr("Substituir"),
+                                CompressUpdateMode::DatedHistory { .. } => tr("Com data"),
+                            };
+                            let mw = (measure_raw(&mode_lbl, 11.0, Weight::Semibold) + 16.0).max(68.0);
+                            let mr = rect(right_edge - mw, r.y + (r.h - 22.0) / 2.0, mw, 22.0);
+                            let lw = (measure_raw(".tar.lz4", 11.0, Weight::Semibold) + 16.0).max(58.0);
+                            let lr = rect(mr.x - 4.0 - lw, mr.y, lw, 22.0);
+                            if lr.x > bx.right() + 60.0 {
+                                let mode_col = match rule.mode {
+                                    CompressUpdateMode::ReplaceLatest => TEXT2,
+                                    CompressUpdateMode::DatedHistory { .. } => OK,
+                                };
+                                let lz_hov = ui.is_hover(lr);
+                                ui.c.round(lr, 11.0, ACCENT.alpha(if lz_hov { 0.24 } else { 0.16 }));
+                                ui.c.round_line(lr, 11.0, ACCENT.alpha(0.55), 1.0);
+                                ui.c.text_raw(lr, ".tar.lz4", 11.0, ACCENT, Align::Center, Weight::Semibold);
+                                ui.tip(lr, "Desativar compactação .tar.lz4 neste item");
+                                if ui.hit_as(&format!("bk-tlz{rel}"), lr, ".tar.lz4", Role::Button, Some(true)) {
+                                    comp_toggle = Some(rel.clone());
+                                }
+
+                                let m_hov = ui.is_hover(mr);
+                                ui.c.round(mr, 11.0, mode_col.alpha(if m_hov { 0.22 } else { 0.12 }));
+                                ui.c.round_line(mr, 11.0, mode_col.alpha(0.45), 1.0);
+                                ui.c.text_raw(mr, &mode_lbl, 11.0, mode_col, Align::Center, Weight::Semibold);
+                                ui.tip(mr, "Alternar entre Substituir e Com data");
+                                if ui.hit_as(&format!("bk-tmd{rel}"), mr, &mode_lbl, Role::Button, None) {
+                                    mode_toggle = Some(rel.clone());
+                                }
+                                pills_left = lr.x - 6.0;
+                            }
+                        }
+                        None if e.dir || hov => {
+                            let lw = (measure_raw(".tar.lz4", 11.0, Weight::Regular) + 16.0).max(58.0);
+                            let lr = rect(right_edge - lw, r.y + (r.h - 22.0) / 2.0, lw, 22.0);
+                            if lr.x > bx.right() + 60.0 {
+                                let lz_hov = ui.is_hover(lr);
+                                ui.c.round(lr, 11.0, if lz_hov { CARD } else { BG });
+                                ui.c.round_line(lr, 11.0, if lz_hov { ACCENT.alpha(0.75) } else { BORDER2 }, 1.0);
+                                ui.c.text_raw(lr, ".tar.lz4", 11.0, if lz_hov { ACCENT } else { MUTED }, Align::Center, Weight::Regular);
+                                ui.tip(lr, "Empacotar este item em .tar.lz4 antes de enviar");
+                                if ui.hit_as(&format!("bk-tlz{rel}"), lr, ".tar.lz4", Role::Button, Some(false)) {
+                                    comp_toggle = Some(rel.clone());
+                                }
+                                pills_left = lr.x - 6.0;
+                            }
+                        }
+                        None => {}
+                    }
+                }
+
+                // O nome abre a pasta, ou marca o arquivo (para antes das pílulas).
+                let name = rect(bx.right() + 4.0, r.y, (pills_left - bx.right() - 4.0).max(40.0), r.h);
                 if ui.hit(&format!("bk-tn{rel}"), name) {
                     if e.dir {
                         grow = Some(rel.clone());
@@ -335,10 +538,9 @@ pub fn draw(ui: &mut Ui, t: &mut Tree, a: Rect) -> Option<bool> {
                 } else {
                     0.0
                 };
-                let size_w = if e.dir { 0.0 } else { 96.0 };
                 let color = if m == Mark::Off { MUTED } else { TEXT };
                 let tx = name.x + icon_pad;
-                let tw = (name.w - icon_pad - size_w - 10.0).max(40.0);
+                let tw = (name.w - icon_pad - 4.0).max(40.0);
                 ui.c.text_raw(rect(tx, r.y, tw, r.h), &e.name, 13.0, color, Align::Left, if e.dir && m != Mark::Off { Weight::Semibold } else { Weight::Regular });
                 if !e.dir {
                     ui.c.text_raw(rect(r.right() - 10.0 - size_w, r.y, size_w, r.h), &size_text(e.size), 12.0, TEXT2, Align::Right, Weight::Regular);
@@ -355,6 +557,14 @@ pub fn draw(ui: &mut Ui, t: &mut Tree, a: Rect) -> Option<bool> {
     }
     if let Some(rel) = grow {
         t.expand(rel);
+        ui.s.needs_redraw = true;
+    }
+    if let Some(rel) = comp_toggle {
+        t.toggle_compress_rule(&rel);
+        ui.s.needs_redraw = true;
+    }
+    if let Some(rel) = mode_toggle {
+        t.toggle_compress_mode(&rel);
         ui.s.needs_redraw = true;
     }
 
@@ -420,7 +630,15 @@ pub fn test_tree(adding: bool, patterns: Vec<String>) -> Tree {
     if !adding {
         excl.extend([r"\Contratos\Antigos", r"\Contratos\2026\rascunho.docx", r"\instalador.iso"].map(String::from));
     }
-    let mut t = Tree::empty((!adding).then_some(1), r"C:\Users\a\Documents".into(), excl);
+    let compress_rules = if !adding {
+        vec![CompressRule {
+            rel: "Contratos".into(),
+            mode: CompressUpdateMode::DatedHistory { keep_last: 5 },
+        }]
+    } else {
+        Vec::new()
+    };
+    let mut t = Tree::empty((!adding).then_some(1), r"C:\Users\a\Documents".into(), excl, compress_rules);
     let mut put = |rel: &str, k: Kids| {
         if !rel.is_empty() {
             t.open.insert(rel.into());
@@ -501,7 +719,7 @@ mod tests {
         assert_eq!(got, [("zeta".to_string(), true, 0), ("A.txt".to_string(), false, 0), ("b.txt".to_string(), false, 3)]);
         assert!(read(&root.join("nao existe")).is_none());
         // Ler ao abrir: a raiz vem sozinha, a subpasta só quando aberta.
-        let mut t = Tree::new(None, root.clone(), Vec::new());
+        let mut t = Tree::new(None, root.clone(), Vec::new(), Vec::new());
         let wait = |t: &mut Tree| {
             for _ in 0..500 {
                 if !t.poll() {
@@ -518,6 +736,41 @@ mod tests {
         let mut rows = Vec::new();
         t.rows("", 0, &mut rows);
         assert_eq!(rows.len(), 4);
+
+        // Regras .tar.lz4: alternar raiz/subpasta, herança nos filhos e alternância de modo.
+        assert!(t.root_compress_rule().is_none());
+        t.toggle_compress_rule("zeta");
+        assert!(effective_compress_owner(&t.compress_rules, "zeta").is_some_and(|(_, inh)| !inh));
+        assert!(effective_compress_owner(&t.compress_rules, r"zeta\dentro").is_some_and(|(_, inh)| inh));
+        t.toggle_compress_mode("zeta");
+        assert_eq!(
+            t.compress_rules.iter().find(|r| r.rel == "zeta").unwrap().mode,
+            CompressUpdateMode::DatedHistory { keep_last: 5 }
+        );
+        t.toggle_compress_rule("");
+        assert!(t.root_compress_rule().is_some());
+        assert!(effective_compress_owner(&t.compress_rules, "b.txt").is_some_and(|(_, inh)| inh));
+        t.toggle_compress_mode("");
+        assert_eq!(
+            t.root_compress_rule().unwrap().mode,
+            CompressUpdateMode::DatedHistory { keep_last: 5 }
+        );
+        t.toggle_compress_rule("");
+        assert!(t.root_compress_rule().is_none());
+
+        // Unicode case-folding + poda automática ao desmarcar item na árvore.
+        t.toggle_compress_rule("Ação");
+        t.toggle_compress_mode("AÇÃO");
+        assert_eq!(
+            t.compress_rules.iter().find(|r| eq_fold(&r.rel, "Ação")).unwrap().mode,
+            CompressUpdateMode::DatedHistory { keep_last: 5 }
+        );
+        t.toggle_compress_rule("AÇÃO");
+        assert!(t.compress_rules.iter().all(|r| !eq_fold(&r.rel, "Ação")));
+        t.toggle_compress_rule(r"zeta\dentro");
+        t.click("zeta");
+        assert!(t.compress_rules.is_empty());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

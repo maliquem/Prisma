@@ -14,6 +14,18 @@ const VERBS: [(&str, &str, &str); 2] = [
 const ITEM_BASES: [&str; 2] = ["*", "Directory"];
 const SHARE_VERB: (&str, &str, &str) = ("PrismaShareFile", "--share-file=", "Compartilhar no Prisma");
 const DRIVE_VERB: (&str, &str, &str) = ("PrismaBackupDrive", "--backup-drive=", "Subir para o Drive");
+const COMPRESS_LZ4_VERB: (&str, &str, &str) = (
+    "PrismaCompressLz4",
+    "--compress-lz4=",
+    "Compactar em .tar.lz4",
+);
+const EXTRACT_LZ4_VERB: (&str, &str, &str) = (
+    "PrismaExtractLz4",
+    "--extract-lz4=",
+    "Extrair .tar.lz4",
+);
+const EXTRACT_LZ4_APPLIES_TO: &str =
+    "System.FileName:~\"*.tar.lz4\" OR System.FileName:~\"*.tlz4\"";
 
 /// O que o menu pede: abrir Pesquisar, Espaço em disco, Compartilhar ou Backup no Drive neste caminho.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -65,14 +77,24 @@ fn entries(exe: &str, label: impl Fn(&str) -> String) -> Vec<(String, &'static s
     }
     let (verb, flag, text) = DRIVE_VERB;
     push_verb(&mut out, &ITEM_BASES, verb, flag, text, "%1", exe, &label);
+    let (verb, flag, text) = COMPRESS_LZ4_VERB;
+    push_verb(&mut out, &ITEM_BASES, verb, flag, text, "%1", exe, &label);
+    let (verb, flag, text) = EXTRACT_LZ4_VERB;
+    push_verb(&mut out, &["*"], verb, flag, text, "%1", exe, &label);
+    out.push((
+        format!("Software\\Classes\\*\\shell\\{verb}"),
+        "AppliesTo",
+        EXTRACT_LZ4_APPLIES_TO.to_string(),
+    ));
     out
 }
 
 fn verb_keys() -> impl Iterator<Item = String> {
     let base = BASES.into_iter().flat_map(|b| VERBS.into_iter().map(move |(v, _, _)| format!("Software\\Classes\\{b}\\shell\\{v}")));
-    let item_verbs = [SHARE_VERB.0, DRIVE_VERB.0];
+    let item_verbs = [SHARE_VERB.0, DRIVE_VERB.0, COMPRESS_LZ4_VERB.0];
     let items = ITEM_BASES.into_iter().flat_map(move |b| item_verbs.into_iter().map(move |v| format!("Software\\Classes\\{b}\\shell\\{v}")));
-    base.chain(items)
+    let extract = std::iter::once(format!("Software\\Classes\\*\\shell\\{}", EXTRACT_LZ4_VERB.0));
+    base.chain(items).chain(extract)
 }
 
 /// Grava (no idioma atual e com o caminho deste .exe) ou apaga as entradas.
@@ -167,7 +189,7 @@ mod tests {
     #[test]
     fn builds_the_keys() {
         let e = entries(r"C:\Program Files\Prisma\prisma.exe", |t| t.to_string());
-        let expected_len = if cfg!(feature = "stream") { 30 } else { 24 };
+        let expected_len = if cfg!(feature = "stream") { 40 } else { 34 };
         assert_eq!(e.len(), expected_len);
         assert!(e.iter().any(|(k, n, v)| k == r"Software\Classes\Drive\shell\PrismaSpace\command"
             && n.is_empty()
@@ -185,7 +207,18 @@ mod tests {
             && v == r#""C:\Program Files\Prisma\prisma.exe" --backup-drive="%1""#));
         assert!(e.iter().any(|(k, n, v)| k == r"Software\Classes\Directory\shell\PrismaBackupDrive" && n.is_empty() && v == "Subir para o Drive"));
         assert!(!e.iter().any(|(k, _, _)| k.contains("Drive\\shell\\PrismaBackupDrive") || k.contains("Background\\shell\\PrismaBackupDrive")));
-        assert_eq!(verb_keys().count(), 10);
+        assert!(e.iter().any(|(k, n, v)| k == r"Software\Classes\*\shell\PrismaCompressLz4\command"
+            && n.is_empty()
+            && v == r#""C:\Program Files\Prisma\prisma.exe" --compress-lz4="%1""#));
+        assert!(e.iter().any(|(k, n, v)| k == r"Software\Classes\Directory\shell\PrismaCompressLz4" && n.is_empty() && v == "Compactar em .tar.lz4"));
+        assert!(e.iter().any(|(k, n, v)| k == r"Software\Classes\*\shell\PrismaExtractLz4\command"
+            && n.is_empty()
+            && v == r#""C:\Program Files\Prisma\prisma.exe" --extract-lz4="%1""#));
+        assert!(e.iter().any(|(k, n, v)| k == r"Software\Classes\*\shell\PrismaExtractLz4"
+            && *n == "AppliesTo"
+            && v == r#"System.FileName:~"*.tar.lz4" OR System.FileName:~"*.tlz4""#));
+        assert!(!e.iter().any(|(k, _, _)| k.contains("Directory\\shell\\PrismaExtractLz4")));
+        assert_eq!(verb_keys().count(), 13);
     }
 
     #[test]

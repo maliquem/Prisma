@@ -7,6 +7,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use super::compress::{self, CompressedUnitsStore};
 use super::crypto;
 use super::gdrive;
 use super::index::Index;
@@ -22,6 +23,7 @@ pub struct SnapshotEntry {
     pub sha: String,
     pub drive_id: String,
     pub rev_id: String,
+    pub compressed_unit_rel: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,13 +69,27 @@ fn stamp_from_unix(unix_secs: u64) -> String {
 
 /// Grava um manifesto de ponto no tempo a partir do `Index` atual e poda os mais antigos acima de 60.
 pub fn save_snapshot(base_dir: &Path, folder_id: u32, folder_name: &str, ix: &Index, unix_secs: u64) -> std::io::Result<PathBuf> {
+    save_snapshot_with_units(base_dir, folder_id, folder_name, ix, None, None, unix_secs)
+}
+
+/// Como [`save_snapshot`], incluindo também unidades compactadas `.tar.lz4` ativas no manifesto.
+pub fn save_snapshot_with_units(
+    base_dir: &Path,
+    folder_id: u32,
+    folder_name: &str,
+    ix: &Index,
+    units: Option<&CompressedUnitsStore>,
+    active_rules: Option<&[compress::CompressRule]>,
+    unix_secs: u64,
+) -> std::io::Result<PathBuf> {
     let dir = folder_snapshots_dir(base_dir, folder_id);
     std::fs::create_dir_all(&dir)?;
     let stamp = stamp_from_unix(unix_secs);
     let path = dir.join(format!("{stamp}.tsv"));
     let mut file_count = 0usize;
     let mut total_bytes = 0u64;
-    let mut body = String::with_capacity(ix.files.len() * 80);
+    let extra_cap = units.map_or(0, |u| u.units.len());
+    let mut body = String::with_capacity((ix.files.len() + extra_cap) * 80);
     for (rel, e) in &ix.files {
         if e.gone || e.id.is_empty() {
             continue;
@@ -81,6 +97,27 @@ pub fn save_snapshot(base_dir: &Path, folder_id: u32, folder_name: &str, ix: &In
         file_count += 1;
         total_bytes = total_bytes.saturating_add(e.size);
         body += &format!("f\t{rel}\t{}\t{}\t{}\t{}\t\n", e.size, e.mtime, e.sha, e.id);
+    }
+    if let Some(store) = units {
+        for u in store.units.values() {
+            if u.gone || u.latest_drive_id.is_empty() || u.latest_remote_name.is_empty() {
+                continue;
+            }
+            if let Some(rules) = active_rules {
+                if !rules.iter().any(|r| super::plan::eq_fold(&r.rel, &u.unit_rel)) {
+                    continue;
+                }
+            }
+            let (parent_rel, _) = compress::unit_remote_parent_and_base(folder_name, &u.unit_rel);
+            let remote_rel = super::plan::join(&parent_rel, &u.latest_remote_name);
+            let mtime_ft = compress::unix_to_filetime(u.updated_at);
+            file_count += 1;
+            total_bytes = total_bytes.saturating_add(u.latest_size);
+            body += &format!(
+                "f\t{remote_rel}\t{}\t{mtime_ft}\t{}\t{}\t\tlz4unit:{}\n",
+                u.latest_size, u.latest_sha256, u.latest_drive_id, u.unit_rel
+            );
+        }
     }
     let out = format!("# snapshot\t{unix_secs}\t{folder_name}\t{file_count}\t{total_bytes}\n{body}");
     let tmp = append_suffix(&path, ".tmp");
@@ -178,6 +215,10 @@ pub fn parse_snapshot(text: &str) -> Vec<SnapshotEntry> {
                 sha: cols[4].to_string(),
                 drive_id: cols[5].to_string(),
                 rev_id: cols.get(6).copied().unwrap_or_default().to_string(),
+                compressed_unit_rel: cols
+                    .get(7)
+                    .and_then(|c| c.strip_prefix("lz4unit:"))
+                    .map(str::to_string),
             });
         }
     }
@@ -226,7 +267,7 @@ fn is_name_surrogate_reparse_tag(tag: u32) -> bool {
     (tag & 0x2000_0000) != 0 || matches!(tag, MOUNT_POINT | SYMLINK)
 }
 
-fn has_reparse_point(path: &Path) -> bool {
+pub(crate) fn has_reparse_point(path: &Path) -> bool {
     use std::os::windows::fs::MetadataExt;
     use windows::core::HSTRING;
     use windows::Win32::Foundation::HANDLE;
@@ -485,6 +526,32 @@ pub fn restore_snapshot_to(
             let sz = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
             (tmp, sz)
         };
+
+        if act.entry.compressed_unit_rel.is_some() {
+            if !compress::is_lz4_frame_file(&ready_tmp) {
+                let _ = std::fs::remove_file(&ready_tmp);
+                sum.errors.push((
+                    act.entry.rel,
+                    "pacote .tar.lz4 corrompido ou sem cabeçalho LZ4 Frame v1.9 válido".into(),
+                ));
+                continue;
+            }
+            let extract_res = compress::extract_tar_lz4_smart(&ready_tmp, parent);
+            let _ = std::fs::remove_file(&ready_tmp);
+            match extract_res {
+                Ok(out) => {
+                    if used_fallback {
+                        sum.fallback_revisions.push(act.entry.rel);
+                    }
+                    sum.restored += out.files.max(1);
+                    sum.bytes = sum.bytes.saturating_add(out.bytes);
+                }
+                Err(e) => {
+                    sum.errors.push((act.entry.rel, format!("extração .tar.lz4: {e}")));
+                }
+            }
+            continue;
+        }
 
         let final_dest = match non_colliding_dest(&act.dest) {
             Ok(p) => p,

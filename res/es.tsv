@@ -7000,3 +7000,32 @@ VB-CABLE não está instalado. Instale o cabo virtual abaixo primeiro.	VB-CABLE 
 A saída HDMI de destino não pode ser o próprio CABLE Input	La salida HDMI de destino no puede ser el propio CABLE Input
 Saída HDMI recusou DTS IEC 61937 exclusivo (48 kHz)	La salida HDMI rechazó DTS IEC 61937 exclusivo (48 kHz)
 Dispositivo HDMI perdido durante o teste	Dispositivo HDMI perdido durante la prueba
+Comprimir pasta inteira em .tar.lz4	Comprimir toda la carpeta en .tar.lz4
+Empacota toda a pasta selecionada em um único arquivo .tar.lz4 antes de enviar para o Drive	Empaqueta toda la carpeta seleccionada en un único archivo .tar.lz4 antes de subir a Drive
+Com data	Con fecha
+Substituir atualiza o mesmo .tar.lz4 no Drive; Com data envia um novo arquivo com data e hora	Reemplazar actualiza el mismo .tar.lz4 en Drive; Con fecha sube un archivo nuevo con fecha y hora
+Itens marcados abaixo entram nesse .tar.lz4	Los elementos marcados abajo entran en este .tar.lz4
+No .tar.lz4	En .tar.lz4
+Incluído automaticamente no .tar.lz4 da pasta-mãe	Incluido automáticamente en el .tar.lz4 de la carpeta principal
+Desativar compactação .tar.lz4 neste item	Desactivar compresión .tar.lz4 en este elemento
+Alternar entre Substituir e Com data	Alternar entre Reemplazar y Con fecha
+Empacotar este item em .tar.lz4 antes de enviar	Empaquetar este elemento en .tar.lz4 antes de subir
+Restaurando .tar.lz4 na pasta escolhida…	Restaurando .tar.lz4 en la carpeta elegida…
+Unidade .tar.lz4 restaurada:	Unidad .tar.lz4 restaurada:
+Restaurar…	Restaurar…
+Compactação .tar.lz4	Compresión .tar.lz4
+Empacota todos os arquivos marcados em um único .tar.lz4 rápido antes de enviar	Empaqueta todos los archivos marcados en un único .tar.lz4 rápido antes de subir
+Retenção:	Retención:
+Últimos 3	Últimos 3
+Últimos 5	Últimos 5
+Últimos 10	Últimos 10
+1 item ou subpasta configurada em .tar.lz4	1 elemento o subcarpeta configurado en .tar.lz4
+{} itens ou subpastas configurados em .tar.lz4	{} elementos o subcarpetas configurados en .tar.lz4
+Gerenciar na árvore	Gestionar en el árbol
+Compactar em .tar.lz4	Comprimir en .tar.lz4
+Compactar para	Comprimir en
+Compactar / Extrair	Comprimir / Extraer
+Extrair	Extraer
+Extrair .tar.lz4	Extraer .tar.lz4
+Compactando {}	Comprimiendo {}
+Extraindo {}	Extrayendo {}

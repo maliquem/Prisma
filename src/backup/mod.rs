@@ -35,6 +35,7 @@
 // A página usa snapshot(); has_client, logged_in, next_run e COUNTING ficam na API sem chamador.
 #![allow(dead_code)]
 
+pub mod compress;
 pub mod crypto;
 pub mod drivefs;
 pub(crate) mod gdrive;
@@ -57,7 +58,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
-pub use plan::{inside, join, Item, Rules, Sim, Status, DEFAULT_EXCL};
+#[allow(unused_imports)]
+pub use compress::{
+    active_compress_units, archive_stem_clean, compute_unit_merkle_digest,
+    effective_compress_owner, extract_tar_lz4_smart, extract_tar_lz4_to_dir, is_precompressed_ext,
+    is_tar_lz4_name, list_tar_lz4_entries, normalize_compress_rel, pack_dir_to_tar_lz4,
+    pack_entries_to_tar_lz4, pack_file_to_tar_lz4, sanitize_compress_rules,
+    unit_remote_parent_and_base, CompressRule, CompressUpdateMode, CompressedRevisionRecord,
+    CompressedUnitState, CompressedUnitsStore, ExtractOutcome, PackSource, PackStats, TarLz4Entry,
+};
+pub use plan::{eq_fold, inside, join, Item, Rules, Sim, Status, DEFAULT_EXCL};
 pub use provider::Revision;
 pub use run::{AuditReport, Progress, Summary};
 pub use scan::Skipped;
@@ -85,6 +95,8 @@ pub struct Folder {
     pub ignore_build: bool,
     /// Criptografia ponta a ponta (AES-256-GCM) antes de enviar ao Google Drive.
     pub encrypted: bool,
+    /// Regras granulares de empacotamento `.tar.lz4` (raiz `""`, subpasta `"Sub\\Pasta"`, ou arquivo).
+    pub compress_rules: Vec<CompressRule>,
 }
 
 impl Folder {
@@ -132,6 +144,8 @@ pub struct FolderView {
     pub sched: Schedule,
     pub next: Option<i64>,
     pub encrypted: bool,
+    /// Quantidade de unidades ativas de compactação `.tar.lz4` nesta pasta.
+    pub compressed_units: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -226,16 +240,31 @@ fn bad_path(p: &Path) -> bool {
 
 /// Põe uma pasta no backup (ex.: menu do Explorer) e pede a primeira rodada imediatamente.
 pub fn add(root: &Path) -> Result<u32, &'static str> {
-    add_inner(root, DEFAULT_EXCL.iter().map(|s| s.to_string()).collect(), Schedule::default(), true)
+    add_inner(root, DEFAULT_EXCL.iter().map(|s| s.to_string()).collect(), Vec::new(), Schedule::default(), true)
 }
 
 /// `add` pela árvore da tela: entra em `Manual` e só varre localmente (sem enviar antes de ela ajustar
 /// regras e exclusões em "Regras e agenda").
 pub fn add_with(root: &Path, excl: Vec<String>) -> Result<u32, &'static str> {
-    add_inner(root, excl, Schedule::Manual, false)
+    add_inner(root, excl, Vec::new(), Schedule::Manual, false)
 }
 
-fn add_inner(root: &Path, excl: Vec<String>, sched: Schedule, start_now: bool) -> Result<u32, &'static str> {
+/// `add_with` com regras granulares de compactação `.tar.lz4`.
+pub fn add_with_full(
+    root: &Path,
+    excl: Vec<String>,
+    compress_rules: Vec<CompressRule>,
+) -> Result<u32, &'static str> {
+    add_inner(root, excl, compress_rules, Schedule::Manual, false)
+}
+
+fn add_inner(
+    root: &Path,
+    excl: Vec<String>,
+    compress_rules: Vec<CompressRule>,
+    sched: Schedule,
+    start_now: bool,
+) -> Result<u32, &'static str> {
     if !root.is_absolute() || !root.is_dir() || bad_path(root) {
         return Err("pasta não encontrada");
     }
@@ -248,13 +277,15 @@ fn add_inner(root: &Path, excl: Vec<String>, sched: Schedule, start_now: bool) -
         let name = unique_name(&list, root, false);
         let id = e.next_id.fetch_add(1, Relaxed);
         let excl = clean(excl);
-        list.push(Folder { id, root: root.to_path_buf(), name, rules: Rules::default(), excl, sched, last: 0, is_file: false, ignore_build: true, encrypted: false });
+        let compress_rules = compress::sanitize_compress_rules(compress_rules);
+        list.push(Folder { id, root: root.to_path_buf(), name, rules: Rules::default(), excl, sched, last: 0, is_file: false, ignore_build: true, encrypted: false, compress_rules });
         id
     };
     e.save_folders();
     let idx = e.idx_path(id);
     let _ = std::fs::remove_file(&idx);
     let _ = std::fs::remove_file(index::wal_path(&idx));
+    let _ = std::fs::remove_file(CompressedUnitsStore::store_path(&idx));
     if start_now {
         e.kick_one(id);
     } else {
@@ -276,13 +307,14 @@ pub fn add_file(path: &Path) -> Result<u32, &'static str> {
         }
         let name = unique_name(&list, path, true);
         let id = e.next_id.fetch_add(1, Relaxed);
-        list.push(Folder { id, root: path.to_path_buf(), name, rules: Rules::default(), excl: Vec::new(), sched: Schedule::default(), last: 0, is_file: true, ignore_build: false, encrypted: false });
+        list.push(Folder { id, root: path.to_path_buf(), name, rules: Rules::default(), excl: Vec::new(), sched: Schedule::default(), last: 0, is_file: true, ignore_build: false, encrypted: false, compress_rules: Vec::new() });
         id
     };
     e.save_folders();
     let idx = e.idx_path(id);
     let _ = std::fs::remove_file(&idx);
     let _ = std::fs::remove_file(index::wal_path(&idx));
+    let _ = std::fs::remove_file(CompressedUnitsStore::store_path(&idx));
     e.kick_one(id);
     Ok(id)
 }
@@ -296,6 +328,7 @@ pub fn remove(id: u32) {
     let idx = e.idx_path(id);
     let _ = std::fs::remove_file(&idx);
     let _ = std::fs::remove_file(index::wal_path(&idx));
+    let _ = std::fs::remove_file(CompressedUnitsStore::store_path(&idx));
 }
 
 fn change(id: u32, f: impl FnOnce(&mut Folder)) {
@@ -335,6 +368,40 @@ pub fn set_excl(id: u32, excl: Vec<String>) {
 
 pub fn set_ignore_build(id: u32, on: bool) {
     change_excl(id, |f| f.ignore_build = on);
+}
+
+/// Atualiza as regras granulares de compactação `.tar.lz4` desta pasta (normalizadas e deduplicadas).
+pub fn set_compress_rules(id: u32, rules: Vec<CompressRule>) {
+    let clean_rules = compress::sanitize_compress_rules(rules);
+    // Retém entradas de unidades cuja regra ainda existe em `clean_rules` (preservando histórico de
+    // subpastas temporariamente sombreadas pela regra raiz `""`).
+    engine().prune_inactive_units(id, &clean_rules);
+    change_excl(id, |f| f.compress_rules = clean_rules);
+}
+
+/// Baixa, verifica SHA-256, descriptografa (se necessário) e extrai com segurança uma unidade compactada `.tar.lz4`.
+pub fn restore_compressed_unit(
+    folder_id: u32,
+    unit_rel: &str,
+    dest_dir: PathBuf,
+) -> Result<ExtractOutcome, String> {
+    if !oauth::logged_in() {
+        return Err(oauth::NEED_LOGIN.into());
+    }
+    let e = engine();
+    let drive = e.drive().ok_or("rede: WinHTTP não abriu")?;
+    let key = crypto::read_vault_key();
+    e.restore_compressed_unit_with(&*drive, folder_id, unit_rel, &dest_dir, key.as_ref())
+}
+
+/// Lista as unidades `.tar.lz4` já enviadas e restauráveis para a pasta informada.
+pub fn list_compressed_units(folder_id: u32) -> Vec<CompressedUnitState> {
+    let store = CompressedUnitsStore::load(&engine().idx_path(folder_id));
+    store
+        .units
+        .into_values()
+        .filter(|u| !u.gone && !u.latest_drive_id.is_empty())
+        .collect()
 }
 
 /// Liga ou desliga criptografia ponta a ponta (AES-256-GCM) para esta pasta; ao ligar, garante a chave no Cofre do Windows.
@@ -455,6 +522,7 @@ pub fn snapshot() -> Snapshot {
                 next: f.sched.next(f.last),
                 sched: f.sched,
                 encrypted: f.encrypted,
+                compressed_units: active_compress_units(&f.compress_rules).len(),
                 name: f.name,
                 root: f.root,
             }
@@ -766,7 +834,7 @@ mod test {
             e.lim_files.store(f, Relaxed);
             e.lim_pct.store(p, Relaxed);
         }
-        *e.folders.lock().unwrap() = vec![Folder { id: 1, root: root.into(), name, rules, excl, sched: Schedule::Manual, last: 0, is_file: false, ignore_build: true, encrypted: false }];
+        *e.folders.lock().unwrap() = vec![Folder { id: 1, root: root.into(), name, rules, excl, sched: Schedule::Manual, last: 0, is_file: false, ignore_build: true, encrypted: false, compress_rules: Vec::new() }];
         let Some(drive) = e.drive() else { return 2 };
         let check = std::env::args().any(|a| a == "--backup-check");
         let s = e.round(Some(&*drive as &dyn Provider), check, None);
@@ -855,6 +923,7 @@ mod tests {
             is_file,
             ignore_build: !is_file,
             encrypted: false,
+            compress_rules: Vec::new(),
         };
         let list = vec![
             f(1, r"C:\A\relatorio.pdf", "relatorio.pdf", true),

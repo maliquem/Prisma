@@ -19,7 +19,7 @@
 //!   5. PDF (`.pdf`) via `crate::sys::safeupd::pdf_text`, `/Count` page counter, and Shell poster.
 //!   6. Custom Fonts (`.ttf`, `.otf`, `.ttc`) live typeface waterfall (`14/22/34/48 pt`) via
 //!      DirectWrite custom font set (`IDWriteFactory5`) + `AddFontResourceExW(..., FR_PRIVATE)` RAII.
-//!   7. Archives (`.zip`, `.7z`, `.tar.gz`, `.tgz`, `.tar`, `.rar`) entry tree, compression ratio,
+//!   7. Archives (`.tar.lz4`, `.tlz4`, `.zip`, `.7z`, `.tar.gz`, `.tgz`, `.tar`, `.rar`) entry tree, compression ratio,
 //!      and `"Browse inside archive (Enter)"` / `"Extract here"` actions.
 
 use std::cell::RefCell;
@@ -111,7 +111,7 @@ pub fn classify_quickview_format(ext_lower: &str, is_dir: bool, is_cloud_only: b
         "md" | "markdown" => QuickViewFormat::Markdown,
         "pdf" => QuickViewFormat::Pdf,
         "ttf" | "otf" | "ttc" => QuickViewFormat::Font,
-        "zip" | "7z" | "tar" | "tgz" | "gz" | "rar" => QuickViewFormat::Archive,
+        "zip" | "7z" | "tar" | "tgz" | "gz" | "rar" | "tlz4" => QuickViewFormat::Archive,
         "rs" | "c" | "cpp" | "cc" | "cxx" | "h" | "hpp" | "hxx" | "cs" | "py" | "js" | "mjs"
         | "cjs" | "ts" | "tsx" | "jsx" | "json" | "toml" | "yaml" | "yml" | "ini" | "cfg"
         | "conf" | "ps1" | "bat" | "cmd" | "sh" | "bash" | "zsh" | "html" | "htm" | "css"

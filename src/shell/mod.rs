@@ -8,7 +8,7 @@ pub mod comp;
 pub mod ipc;
 pub mod theme;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
@@ -65,6 +65,39 @@ pub enum ShellCli {
     SmokeTest,
     FilesSmokeTest,
     FilesQaCapture(PathBuf),
+    CompressLz4(PathBuf),
+    ExtractLz4(PathBuf),
+    InvalidVerbArg(&'static str),
+}
+
+fn clean_shell_item_arg(raw: &str) -> Option<PathBuf> {
+    if raw.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let clean = raw.trim().trim_matches('"').trim_end_matches(['\\', '/']);
+    if clean.is_empty() || clean.contains('"') || clean.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let b = clean.as_bytes();
+    let drive_root = b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    if drive_root {
+        return None;
+    }
+    let drive_item =
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+    let unc_item =
+        clean.starts_with("\\\\") && clean[2..].split('\\').filter(|s| !s.is_empty()).count() >= 3;
+    if !drive_item && !unc_item {
+        return None;
+    }
+    let path = PathBuf::from(clean);
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    Some(path)
 }
 
 /// Parses Prisma Shell CLI flags from an iterator of arguments (skipping `argv[0]`).
@@ -128,6 +161,20 @@ where
     if items.iter().any(|a| a == "--run") {
         return Some(ShellCli::Run);
     }
+    for a in &items {
+        if let Some(raw) = a.strip_prefix("--compress-lz4=") {
+            return Some(match clean_shell_item_arg(raw) {
+                Some(path) => ShellCli::CompressLz4(path),
+                None => ShellCli::InvalidVerbArg("--compress-lz4"),
+            });
+        }
+        if let Some(raw) = a.strip_prefix("--extract-lz4=") {
+            return Some(match clean_shell_item_arg(raw) {
+                Some(path) => ShellCli::ExtractLz4(path),
+                None => ShellCli::InvalidVerbArg("--extract-lz4"),
+            });
+        }
+    }
     let parsed = crate::files::shell_hooks::parse_explorer_files_cli(&items)?;
     Some(ShellCli::Files {
         path: parsed.path,
@@ -159,8 +206,168 @@ pub fn run_args() -> Option<i32> {
             select,
             force_new_window,
         } => crate::files::run_files_window(path, select, force_new_window),
+        ShellCli::CompressLz4(path) => run_compress_lz4(&path),
+        ShellCli::ExtractLz4(path) => run_extract_lz4(&path),
+        ShellCli::InvalidVerbArg(flag) => {
+            crate::config::log(&format!("shell: argumento inválido para {flag}"));
+            1
+        }
     };
     Some(code)
+}
+
+struct IslandHeartbeat {
+    stop: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl IslandHeartbeat {
+    fn start(label: String, detail: String) -> Self {
+        use crate::bar::island::{publish_island_activity, IslandActivityKind, PrismaIslandActivitySnapshot};
+        let snap = PrismaIslandActivitySnapshot {
+            active: true,
+            kind: IslandActivityKind::VerifiedCopy,
+            label,
+            detail,
+            progress: None,
+            elapsed_secs: 0,
+            updated_unix_ms: 0,
+            owner_pid: std::process::id(),
+            ..Default::default()
+        };
+        publish_island_activity(&snap);
+
+        let stop = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let stop_bg = std::sync::Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("prisma-island-hb".into())
+            .spawn(move || {
+                let started = std::time::Instant::now();
+                let (mtx, cv) = &*stop_bg;
+                let mut done = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                while !*done {
+                    let (next, _) = cv
+                        .wait_timeout(done, std::time::Duration::from_secs(3))
+                        .unwrap_or_else(|e| e.into_inner());
+                    done = next;
+                    if *done {
+                        break;
+                    }
+                    let mut hb = snap.clone();
+                    hb.elapsed_secs = started.elapsed().as_secs() as u32;
+                    hb.updated_unix_ms = 0;
+                    publish_island_activity(&hb);
+                }
+            })
+            .ok();
+        Self { stop, thread }
+    }
+}
+
+impl Drop for IslandHeartbeat {
+    fn drop(&mut self) {
+        {
+            let (mtx, cv) = &*self.stop;
+            let mut done = mtx.lock().unwrap_or_else(|e| e.into_inner());
+            *done = true;
+            cv.notify_all();
+        }
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+        let path = crate::bar::island::PrismaIslandActivitySnapshot::default_path();
+        let owned_by_me = crate::bar::island::PrismaIslandActivitySnapshot::load_from(&path)
+            .is_some_and(|s| s.owner_pid == std::process::id());
+        if owned_by_me {
+            crate::bar::island::clear_island_activity();
+        }
+    }
+}
+
+fn run_compress_lz4(src: &Path) -> i32 {
+    crate::i18n::set_lang(crate::i18n::system_lang());
+    let Ok(meta) = std::fs::symlink_metadata(src) else {
+        crate::config::log(&format!("compress-lz4: origem não encontrada: {}", src.display()));
+        return 1;
+    };
+    if meta.file_type().is_symlink() || crate::backup::snapshots::has_reparse_point(src) {
+        return 1;
+    }
+    let Some(parent) = src.parent() else {
+        return 1;
+    };
+    let stem = if meta.is_dir() {
+        src.file_name()
+    } else {
+        src.file_stem()
+    }
+    .and_then(|s| s.to_str())
+    .filter(|s| !s.is_empty())
+    .unwrap_or("Archive");
+    let src_name = src
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| stem.to_string());
+    let label = crate::i18n::tr(&format!("Compactando {src_name}")).into_owned();
+
+    let _power = crate::start::power_run::InProcessTransferGuard::begin(&label);
+    let _island = IslandHeartbeat::start(label, format!("{stem}.tar.lz4"));
+
+    match crate::files::archive::create_tar_lz4_archive_unique(
+        std::slice::from_ref(&src.to_path_buf()),
+        parent,
+        stem,
+    ) {
+        Ok(_) => 0,
+        Err(e) => {
+            crate::config::log(&format!("compress-lz4 falhou ({}): {e}", src.display()));
+            1
+        }
+    }
+}
+
+fn run_extract_lz4(archive_path: &Path) -> i32 {
+    crate::i18n::set_lang(crate::i18n::system_lang());
+    let Ok(meta) = std::fs::symlink_metadata(archive_path) else {
+        crate::config::log(&format!(
+            "extract-lz4: arquivo não encontrado: {}",
+            archive_path.display()
+        ));
+        return 1;
+    };
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || crate::backup::snapshots::has_reparse_point(archive_path)
+    {
+        crate::config::log(&format!(
+            "extract-lz4: caminho inválido ou link simbólico recusado: {}",
+            archive_path.display()
+        ));
+        return 1;
+    }
+    let Some(parent) = archive_path.parent() else {
+        return 1;
+    };
+    let name = archive_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Archive.tar.lz4".into());
+    let stem = crate::files::archive::archive_stem_clean(archive_path);
+    let label = crate::i18n::tr(&format!("Extraindo {name}")).into_owned();
+
+    let _power = crate::start::power_run::InProcessTransferGuard::begin(&label);
+    let _island = IslandHeartbeat::start(label, stem);
+
+    match crate::files::archive::extract_archive_smart(archive_path, parent) {
+        Ok(_) => 0,
+        Err(e) => {
+            crate::config::log(&format!(
+                "extract-lz4 falhou ({}): {e}",
+                archive_path.display()
+            ));
+            1
+        }
+    }
 }
 
 /// Immediately restores visibility (`SW_SHOW`) of the primary `Shell_TrayWnd` and all
@@ -405,6 +612,26 @@ mod tests {
                 select: false,
                 force_new_window: true,
             })
+        );
+        assert_eq!(
+            parse_args([r#"--compress-lz4="C:\Demo\Fotos""#]),
+            Some(ShellCli::CompressLz4(PathBuf::from(r"C:\Demo\Fotos")))
+        );
+        assert_eq!(
+            parse_args([r"--extract-lz4=D:\Backups\Fotos.tar.lz4"]),
+            Some(ShellCli::ExtractLz4(PathBuf::from(r"D:\Backups\Fotos.tar.lz4")))
+        );
+        assert_eq!(
+            parse_args([r"--compress-lz4=C:\"]),
+            Some(ShellCli::InvalidVerbArg("--compress-lz4"))
+        );
+        assert_eq!(
+            parse_args([r"--extract-lz4="]),
+            Some(ShellCli::InvalidVerbArg("--extract-lz4"))
+        );
+        assert_eq!(
+            parse_args([r"--extract-lz4=C:\Demo\..\evil.tar.lz4"]),
+            Some(ShellCli::InvalidVerbArg("--extract-lz4"))
         );
     }
 

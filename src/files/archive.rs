@@ -13,15 +13,17 @@ use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use windows::core::{s, w, GUID, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, FreeLibrary, HANDLE};
+use windows::Win32::Foundation::{
+    CloseHandle, FreeLibrary, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, HANDLE,
+};
 use windows::Win32::Storage::FileSystem::{
     CreateDirectoryW, GetLogicalDrives, MoveFileExW, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_REPLACE_EXISTING,
+    FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_REPLACE_EXISTING, MOVE_FILE_FLAGS,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 
@@ -78,20 +80,25 @@ pub fn normalize_inner_prefix(raw: &str) -> String {
     parts.join("/")
 }
 
+pub use crate::backup::compress::{archive_stem_clean, ExtractOutcome};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArchiveFormat {
     Zip,
     Tar,
     TarGz,
+    TarLz4,
     SevenZip,
     Rar,
     TarOther,
 }
 
-/// Identifies supported archive formats by filename (including compound `.tar.gz`/`.tar.xz`/`.tar.zst`).
+/// Identifies supported archive formats by filename (including compound `.tar.lz4`/`.tar.gz`/`.tar.xz`/`.tar.zst`).
 pub fn detect_archive_format(path: &Path) -> Option<ArchiveFormat> {
     let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
-    if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+    if name.ends_with(".tar.lz4") || name.ends_with(".tlz4") {
+        Some(ArchiveFormat::TarLz4)
+    } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
         Some(ArchiveFormat::TarGz)
     } else if name.ends_with(".tar.xz")
         || name.ends_with(".txz")
@@ -973,6 +980,24 @@ fn atomic_replace_file(src_tmp: &Path, dst: &Path) -> Result<(), String> {
         .map_err(|e| e.message())
 }
 
+/// Moves `src_tmp` to `dst` without overwriting an existing destination.
+/// Returns `Ok(true)` on move, `Ok(false)` on `ERROR_ALREADY_EXISTS`/`ERROR_FILE_EXISTS`.
+fn rename_no_replace(src_tmp: &Path, dst: &Path) -> Result<bool, String> {
+    let ws = HSTRING::from(src_tmp.as_os_str());
+    let wd = HSTRING::from(dst.as_os_str());
+    // SAFETY: `ws` and `wd` are valid NUL-terminated UTF-16 `HSTRING`s living for the entire call.
+    match unsafe { MoveFileExW(PCWSTR(ws.as_ptr()), PCWSTR(wd.as_ptr()), MOVE_FILE_FLAGS(0)) } {
+        Ok(()) => Ok(true),
+        Err(e)
+            if e.code() == ERROR_ALREADY_EXISTS.into()
+                || e.code() == ERROR_FILE_EXISTS.into() =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e.message()),
+    }
+}
+
 // ---------- Backend 2: Pure-Rust TAR & TAR.GZ / TGZ (USTAR + GNU LongName + PAX) ----------
 
 fn gunzip_bytes(gz: &[u8]) -> Result<Vec<u8>, String> {
@@ -1422,6 +1447,83 @@ pub fn create_tar_archive(sources: &[PathBuf], output_path: &Path, gzip: bool) -
     }
 }
 
+fn pack_tar_lz4_to_temp(
+    sources: &[PathBuf],
+    parent_dir: &Path,
+    stem_hint: &str,
+) -> Result<(PathBuf, crate::backup::compress::PackStats), String> {
+    if sources.is_empty() {
+        return Err("No source files provided for .tar.lz4 creation".into());
+    }
+    let mut work: Vec<(String, PathBuf, bool, u64)> = Vec::new();
+    collect_inputs_for_archive(sources, &mut work)?;
+
+    let entries: Vec<crate::backup::compress::PackSource> = work
+        .into_iter()
+        .map(|(archive_rel, disk_path, is_dir, mtime_unix)| crate::backup::compress::PackSource {
+            archive_rel,
+            disk_path,
+            is_dir,
+            size: 0,
+            mtime_unix,
+        })
+        .collect();
+
+    fs::create_dir_all(parent_dir).map_err(|e| format!("Create archive folder failed: {e}"))?;
+    static TMP_SEQ: AtomicU32 = AtomicU32::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent_dir.join(format!(
+        "{stem_hint}.prisma-tmp-{}-{seq}",
+        std::process::id()
+    ));
+
+    match crate::backup::compress::pack_entries_to_tar_lz4(&entries, &tmp_path) {
+        Ok(stats) => Ok((tmp_path, stats)),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(e)
+        }
+    }
+}
+
+/// Multi-core streaming `.tar.lz4` archive creator with atomic temp-to-final replacement.
+pub fn create_tar_lz4_archive(sources: &[PathBuf], output_path: &Path) -> Result<usize, String> {
+    let parent_dir = output_path.parent().unwrap_or_else(|| Path::new("."));
+    let hint = output_path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let (tmp_path, stats) = pack_tar_lz4_to_temp(sources, parent_dir, &hint)?;
+    if let Err(e) = atomic_replace_file(&tmp_path, output_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Finalize .tar.lz4 rename failed: {e}"));
+    }
+    Ok(stats.files + stats.dirs)
+}
+
+/// Multi-core streaming `.tar.lz4` archive creator that atomically claims a collision-safe
+/// `<stem>.tar.lz4` / `<stem> (N).tar.lz4` destination without overwriting concurrent jobs.
+pub fn create_tar_lz4_archive_unique(
+    sources: &[PathBuf],
+    dst_dir: &Path,
+    stem: &str,
+) -> Result<PathBuf, String> {
+    let (tmp_path, _) = pack_tar_lz4_to_temp(sources, dst_dir, stem)?;
+    for _ in 0..64 {
+        let cand = crate::files::context_menu::next_collision_safe_path(dst_dir, stem, ".tar.lz4");
+        match rename_no_replace(&tmp_path, &cand) {
+            Ok(true) => return Ok(cand),
+            Ok(false) => continue,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("Finalize .tar.lz4 rename failed: {e}"));
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp_path);
+    Err("Too many concurrent destination collisions for .tar.lz4".into())
+}
+
 // ---------- Backend 3: External Adapter (`System32\tar.exe` & optional `7z.exe`) ----------
 
 pub fn system_tar_exe() -> Option<PathBuf> {
@@ -1758,6 +1860,20 @@ fn list_archive_entries_inner(
             let buf = load_tar_buffer(archive_path, true)?;
             read_tar_stream(&buf).into_iter().map(|(e, _, _)| e).collect()
         }
+        ArchiveFormat::TarLz4 => crate::backup::compress::list_tar_lz4_entries(archive_path)?
+            .into_iter()
+            .map(|e| ArchiveEntry {
+                rel_path: e.path,
+                is_dir: e.is_dir,
+                uncompressed_size: e.size,
+                compressed_size: 0,
+                mtime_unix: e.mtime_unix,
+                is_symlink: false,
+                method: 0x04,
+                crc32: 0,
+                local_header_offset: 0,
+            })
+            .collect(),
         ArchiveFormat::SevenZip | ArchiveFormat::Rar | ArchiveFormat::TarOther => {
             if let Some(exe) = detect_7z_exe() {
                 list_via_7z(&exe, archive_path, strict_reject_unsafe)?
@@ -1960,6 +2076,10 @@ pub fn extract_archive_all(archive_path: &Path, dst_dir: &Path) -> Result<usize,
             }
             Ok(count)
         }
+        ArchiveFormat::TarLz4 => {
+            let outcome = crate::backup::compress::extract_tar_lz4_to_dir(archive_path, dst_dir)?;
+            Ok(outcome.files)
+        }
         ArchiveFormat::SevenZip | ArchiveFormat::Rar | ArchiveFormat::TarOther => {
             // Strict pre-validation: ANY unsafe/traversal/ADS/reserved/unparseable entry aborts before extraction!
             let entries = list_archive_entries_inner(archive_path, true)?;
@@ -1993,6 +2113,120 @@ pub fn extract_archive_all(archive_path: &Path, dst_dir: &Path) -> Result<usize,
             Err("No archive extractor backend available".into())
         }
     }
+}
+
+/// Smart 1-click extraction across all supported archive formats:
+/// - **1 root item** (single folder or single file): extracts collision-safely beside the archive
+///   inside `parent_dir` (zero double-folder nesting).
+/// - **`>= 2` root items**: extracts into a collision-safe `<clean_stem>\` subfolder using
+///   [`archive_stem_clean`] (`Fotos.tar.lz4` -> `Fotos\`).
+pub fn extract_archive_smart(
+    archive_path: &Path,
+    parent_dir: &Path,
+) -> Result<ExtractOutcome, String> {
+    let fmt = detect_archive_format(archive_path)
+        .ok_or_else(|| "Unsupported archive format".to_string())?;
+    if fmt == ArchiveFormat::TarLz4 {
+        return crate::backup::compress::extract_tar_lz4_smart(archive_path, parent_dir);
+    }
+
+    if crate::backup::snapshots::has_reparse_point(parent_dir) {
+        return Err("Refusing to extract into symlink or junction".into());
+    }
+    if let Ok(meta) = fs::symlink_metadata(parent_dir) {
+        if !meta.is_dir() {
+            return Err("Extraction target is not a directory".into());
+        }
+    } else {
+        fs::create_dir_all(parent_dir).map_err(|e| format!("Create extract dir failed: {e}"))?;
+    }
+
+    let mut staging = crate::backup::compress::TempDirGuard::create_under(parent_dir)?;
+    let files = extract_archive_all(archive_path, staging.path())?;
+
+    let mut top_items: Vec<(String, bool)> = Vec::new();
+    for entry in fs::read_dir(staging.path())
+        .map_err(|e| format!("Read staging dir failed: {e}"))?
+        .flatten()
+    {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        top_items.push((name, is_dir));
+    }
+
+    if top_items.is_empty() {
+        return Ok(ExtractOutcome {
+            extracted_root: parent_dir.to_path_buf(),
+            files: 0,
+            dirs: 0,
+            bytes: 0,
+            created_wrapper_dir: false,
+            remapped_root: None,
+        });
+    }
+
+    if top_items.len() == 1 {
+        let (root_seg, is_dir) = top_items.into_iter().next().unwrap();
+        let is_single_file = !is_dir;
+        let src = staging.path().join(&root_seg);
+        for _ in 0..32 {
+            let final_seg = crate::backup::compress::non_colliding_segment(
+                parent_dir,
+                &root_seg,
+                is_single_file,
+            )?;
+            let dst = parent_dir.join(&final_seg);
+            match rename_no_replace(&src, &dst) {
+                Ok(true) => {
+                    return Ok(ExtractOutcome {
+                        extracted_root: dst,
+                        files,
+                        dirs: usize::from(is_dir),
+                        bytes: 0,
+                        created_wrapper_dir: false,
+                        remapped_root: (final_seg != root_seg).then_some(final_seg),
+                    });
+                }
+                Ok(false) => continue,
+                Err(e) => {
+                    return Err(format!("Move '{}' to '{}': {e}", src.display(), dst.display()));
+                }
+            }
+        }
+        return Err(format!("Too many collisions moving '{root_seg}'"));
+    }
+
+    let raw_stem = archive_stem_clean(archive_path);
+    let safe_stem = sanitize_archive_rel_path(&raw_stem)
+        .ok()
+        .filter(|s| !s.contains('/'))
+        .unwrap_or_else(|| "Archive".into());
+    for _ in 0..32 {
+        let folder_name =
+            crate::backup::compress::non_colliding_segment(parent_dir, &safe_stem, false)?;
+        let target_sub = parent_dir.join(&folder_name);
+        match rename_no_replace(staging.path(), &target_sub) {
+            Ok(true) => {
+                staging.disarm();
+                return Ok(ExtractOutcome {
+                    extracted_root: target_sub,
+                    files,
+                    dirs: 0,
+                    bytes: 0,
+                    created_wrapper_dir: true,
+                    remapped_root: (folder_name != safe_stem).then_some(folder_name),
+                });
+            }
+            Ok(false) => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Move extracted folder to '{}': {e}",
+                    target_sub.display()
+                ));
+            }
+        }
+    }
+    Err(format!("Too many collisions moving '{safe_stem}'"))
 }
 
 /// Returns the per-session restrictive-DACL preview directory (`%TEMP%\PrismaFiles_Preview_<pid>\`).
@@ -2086,6 +2320,10 @@ pub fn extract_single_entry_to_preview(
                 .ok_or_else(|| format!("Entry '{clean}' not found in TAR"))?;
             fs::write(&target, &buf[start..end])
                 .map_err(|e| format!("Write preview file: {e}"))?;
+            Ok(target)
+        }
+        ArchiveFormat::TarLz4 => {
+            crate::backup::compress::extract_tar_lz4_single_entry(archive_path, &clean, &target)?;
             Ok(target)
         }
         ArchiveFormat::SevenZip | ArchiveFormat::Rar | ArchiveFormat::TarOther => {
@@ -2563,10 +2801,14 @@ mod tests {
         assert_eq!(parsed_p, p);
         assert_eq!(inner, "src/ui");
 
+        assert_eq!(detect_archive_format(Path::new("a.tar.lz4")), Some(ArchiveFormat::TarLz4));
+        assert_eq!(detect_archive_format(Path::new("a.TLZ4")), Some(ArchiveFormat::TarLz4));
         assert_eq!(detect_archive_format(Path::new("a.tar.gz")), Some(ArchiveFormat::TarGz));
         assert_eq!(detect_archive_format(Path::new("a.TGZ")), Some(ArchiveFormat::TarGz));
         assert_eq!(detect_archive_format(Path::new("a.7z")), Some(ArchiveFormat::SevenZip));
         assert_eq!(detect_archive_format(Path::new("a.rar")), Some(ArchiveFormat::Rar));
+        assert_eq!(archive_stem_clean(Path::new("Fotos.tar.lz4")), "Fotos");
+        assert_eq!(archive_stem_clean(Path::new("Fotos.tlz4")), "Fotos");
         assert_eq!(detect_disk_image_kind(Path::new("win11.iso")), Some(DiskImageKind::Iso));
         assert_eq!(detect_disk_image_kind(Path::new("disk.vhdx")), Some(DiskImageKind::Vhdx));
     }
@@ -2645,6 +2887,61 @@ mod tests {
             fs::read_to_string(out.join("bundle").join("deep").join("sub").join("data.txt")).unwrap(),
             payload
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pure_rust_tar_lz4_roundtrip_smart_extract_and_preview() {
+        let root = std::env::temp_dir().join(format!("prisma-tarlz4-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("Fotos");
+        fs::create_dir_all(src.join("2026")).unwrap();
+        let payload = "Prisma .tar.lz4 Phase 2 Archive Test! ".repeat(200);
+        fs::write(src.join("2026").join("album.txt"), payload.as_bytes()).unwrap();
+
+        // 1. Single-root folder archive -> virtual listing + preview + smart extract beside archive.
+        let tlz = root.join("Fotos.tar.lz4");
+        let packed = create_tar_lz4_archive(&[src.clone()], &tlz).unwrap();
+        assert!(packed >= 2);
+        assert!(is_supported_archive_path(&tlz));
+
+        let lvl = enumerate_archive_dir(&tlz, "Fotos/2026").unwrap();
+        assert_eq!(lvl.len(), 1);
+        assert_eq!(lvl[0].name, "album.txt");
+
+        let preview = extract_single_entry_to_preview(&tlz, "Fotos/2026/album.txt").unwrap();
+        assert_eq!(fs::read_to_string(&preview).unwrap(), payload);
+        cleanup_session_preview_dir();
+
+        // Remove original `Fotos`? Keep it so smart extract proves collision-safe `Fotos (2)`!
+        let out_one = extract_archive_smart(&tlz, &root).unwrap();
+        assert!(!out_one.created_wrapper_dir);
+        assert_eq!(out_one.extracted_root, root.join("Fotos (2)"));
+        assert_eq!(
+            fs::read_to_string(out_one.extracted_root.join("2026").join("album.txt")).unwrap(),
+            payload
+        );
+
+        // 2. Multi-root loose ZIP archive -> smart extract creates `<clean_stem>\` collision-safely.
+        let f1 = root.join("a.txt");
+        let f2 = root.join("b.txt");
+        fs::write(&f1, b"alpha").unwrap();
+        fs::write(&f2, b"beta").unwrap();
+        let multi_zip = root.join("Pacote.tar.zip");
+        create_zip_multicore(&[f1, f2], &multi_zip).unwrap();
+        let out_multi = extract_archive_smart(&multi_zip, &root).unwrap();
+        assert!(out_multi.created_wrapper_dir);
+        assert_eq!(out_multi.extracted_root, root.join("Pacote.tar"));
+        assert_eq!(fs::read(out_multi.extracted_root.join("a.txt")).unwrap(), b"alpha");
+        assert_eq!(fs::read(out_multi.extracted_root.join("b.txt")).unwrap(), b"beta");
+
+        // 3. Collision-safe concurrent `.tar.lz4` archive creation without overwriting.
+        let c1 = create_tar_lz4_archive_unique(&[src.clone()], &root, "Fotos").unwrap();
+        let c2 = create_tar_lz4_archive_unique(&[src.clone()], &root, "Fotos").unwrap();
+        assert_eq!(c1, root.join("Fotos (2).tar.lz4"));
+        assert_eq!(c2, root.join("Fotos (3).tar.lz4"));
+        assert!(c1.is_file() && c2.is_file());
 
         let _ = fs::remove_dir_all(&root);
     }

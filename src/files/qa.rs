@@ -1110,6 +1110,59 @@ pub fn run_files_smoke_test() -> i32 {
             return 12;
         }
 
+        // .tar.lz4 creation, listing, smart extraction & context-menu latency check.
+        let tlz_path = fixture.root.join("smoke_pack.tar.lz4");
+        if let Err(e) = archive::create_tar_lz4_archive(&[fixture.code_rs.clone()], &tlz_path) {
+            eprintln!("files-smoke: tar.lz4 create failed: {e}");
+            return 16;
+        }
+        if archive::detect_archive_format(&tlz_path) != Some(archive::ArchiveFormat::TarLz4) {
+            eprintln!("files-smoke: tar.lz4 format detection failed");
+            return 17;
+        }
+        if archive::list_archive_entries(&tlz_path).unwrap_or_default().is_empty() {
+            eprintln!("files-smoke: tar.lz4 listing empty");
+            return 18;
+        }
+        let smart_dir = fixture.root.join("smart_lz4_out");
+        if let Err(e) = archive::extract_archive_smart(&tlz_path, &smart_dir) {
+            eprintln!("files-smoke: tar.lz4 smart extract failed: {e}");
+            return 19;
+        }
+        let menu = context_menu::Direct2DContextMenu::build_selection(
+            context_menu::ContextMenuContext {
+                target_dir: fixture.root.clone(),
+                selected_paths: vec![tlz_path.clone()],
+                selected_is_dir: vec![false],
+                is_real_fs: true,
+                clipboard_has_files: false,
+                clipboard_has_image: false,
+                undo_label: None,
+                redo_label: None,
+            },
+            None,
+            &[],
+            1,
+            40.0,
+            40.0,
+            960.0,
+            600.0,
+        );
+        if menu.build_elapsed_us >= 4000
+            || !menu.levels[0].entries.iter().any(|e| {
+                matches!(
+                    e,
+                    context_menu::ContextEntry::Action {
+                        action: context_menu::ContextAction::ExtractSmart,
+                        ..
+                    }
+                )
+            })
+        {
+            eprintln!("files-smoke: context menu tar.lz4 smart extract missing or slow");
+            return 20;
+        }
+
         // Batch Rename regex + UndoJournal round-trip on temp files.
         let r1 = fixture.root.join("shot_01.txt");
         let r2 = fixture.root.join("shot_02.txt");

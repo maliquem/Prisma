@@ -10,12 +10,16 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use super::compress::{
+    self, CompressUpdateMode, CompressedRevisionRecord, CompressedUnitState, CompressedUnitsStore,
+    ExtractOutcome, PackSource,
+};
 use super::crypto;
 use super::gdrive::{self, Drive, SMALL};
 use super::http::RateLimiter;
 use super::index::{hex, shared_hash_cache, Entry, Index, WalOp};
 use super::oauth;
-use super::plan::{self, inside, join, ExclusionMatcher, Get, Item, Move, Plan, Send, Sim};
+use super::plan::{self, inside, join, ExclusionMatcher, Get, Item, Move, Plan, Send, Sim, Status};
 use super::provider::{Change, Ctl, Provider, Remote, Source, Up, CHANGED};
 use super::scan::{self, Local, Skipped};
 use super::schedule::Schedule;
@@ -234,12 +238,15 @@ pub struct Engine {
     view_gen: AtomicU64,
     /// Sobe quando `round()` atualiza o estado das pastas, evitando que `rescan_one` velho sobrescreva.
     round_gen: AtomicU64,
+    #[cfg(test)]
+    pub(crate) test_vault_key: Mutex<Option<[u8; 32]>>,
 }
 
 /// Uma pasta durante a rodada.
 struct Work {
     f: Folder,
     ix: Mutex<Index>,
+    lz4_units: Mutex<CompressedUnitsStore>,
     disk: Option<Vec<Local>>,
     skipped: Skipped,
     matcher: ExclusionMatcher,
@@ -251,6 +258,8 @@ struct Work {
     wal_lock: Mutex<()>,
     /// Marca atividade real nesta pasta (envio, download, renomeação ou lixeira) para gravar snapshot apenas quando mudou.
     dirty: AtomicBool,
+    /// Marca pasta ausente/desconectada nesta rodada (`p.absent`), bloqueando ações de unidade compactada.
+    absent: AtomicBool,
 }
 
 impl Engine {
@@ -295,7 +304,17 @@ impl Engine {
             rescanning: Mutex::default(),
             view_gen: AtomicU64::new(0),
             round_gen: AtomicU64::new(0),
+            #[cfg(test)]
+            test_vault_key: Mutex::new(None),
         }
+    }
+
+    fn resolve_vault_key(&self) -> Option<[u8; 32]> {
+        #[cfg(test)]
+        if let Some(k) = *self.test_vault_key.lock().unwrap() {
+            return Some(k);
+        }
+        crypto::read_vault_key()
     }
 
     pub fn last_summary(&self) -> Option<Summary> {
@@ -384,7 +403,63 @@ impl Engine {
                 }
             }
         }
+        let active_units = compress::active_compress_units(&f.compress_rules);
+        let units = CompressedUnitsStore::load(&self.idx_path(id));
+        for u in units.units.values() {
+            if u.gone || u.latest_drive_id.is_empty() {
+                continue;
+            }
+            if !active_units.iter().any(|r| plan::eq_fold(&r.rel, &u.unit_rel)) {
+                continue;
+            }
+            rep.total_indexed += 1;
+            let Some(r) = remote_by_id.get(&u.latest_drive_id) else {
+                rep.missing.push(u.latest_remote_name.clone());
+                continue;
+            };
+            if !r.sha256.is_empty() && !u.latest_sha256.is_empty() {
+                if r.sha256.eq_ignore_ascii_case(&u.latest_sha256) {
+                    rep.verified += 1;
+                } else {
+                    rep.mismatched.push(u.latest_remote_name.clone());
+                }
+            } else {
+                rep.unhashed_remote += 1;
+                if r.size != u.latest_size {
+                    rep.mismatched.push(u.latest_remote_name.clone());
+                } else {
+                    rep.verified += 1;
+                }
+            }
+        }
         rep
+    }
+
+    /// Remove unidades compactadas obsoletas do estado persistido `<id>.lz4units.json` após mudança nas regras.
+    pub fn prune_inactive_units(&self, id: u32, active_rules: &[compress::CompressRule]) {
+        let idx_p = self.idx_path(id);
+        let mut store = CompressedUnitsStore::load(&idx_p);
+        if store.retain_active(active_rules) {
+            let _ = store.save(&idx_p);
+        }
+    }
+
+    /// Baixa, verifica SHA-256, descriptografa (quando cifrado) e extrai com segurança uma unidade compactada `.tar.lz4`.
+    pub fn restore_compressed_unit_with(
+        &self,
+        pv: &dyn Provider,
+        folder_id: u32,
+        unit_rel: &str,
+        dest_dir: &Path,
+        vault_key: Option<&[u8; 32]>,
+    ) -> Result<ExtractOutcome, String> {
+        let store = CompressedUnitsStore::load(&self.idx_path(folder_id));
+        let state = store
+            .get_ci(unit_rel)
+            .filter(|u| !u.latest_drive_id.is_empty())
+            .ok_or_else(|| "unidade compactada não encontrada no índice".to_string())?;
+        let resolved_key = vault_key.copied().or_else(|| self.resolve_vault_key());
+        self.download_and_extract_unit(pv, state, dest_dir, resolved_key.as_ref(), false)
     }
 
     /// O que espera confirmação nesta pasta (rodada parada no limite).
@@ -439,9 +514,13 @@ impl Engine {
         let f = self.folders.lock().unwrap().iter().find(|f| f.id == id)?.clone();
         let ix = Index::load(&self.idx_path(f.id));
         let matcher = ExclusionMatcher::new(&f.excl);
+        let active_units = compress::active_compress_units(&f.compress_rules);
         if f.is_file {
             let disk = scan::scan_file(&f.root, &f.name).map(|s| s.files);
-            let p = plan::plan_with_matcher(&ix, disk.as_deref(), rules, &matcher, &|_| false, false);
+            let skip_cmp = |rel: &str| {
+                !active_units.is_empty() && compress::effective_compress_owner(&active_units, rel).is_some()
+            };
+            let p = plan::plan_with_matcher(&ix, disk.as_deref(), rules, &matcher, &skip_cmp, false);
             return Some(p.sim());
         }
         if std::fs::read_dir(&f.root).is_err() {
@@ -451,11 +530,14 @@ impl Engine {
         let build_on = f.ignore_build;
         let cache = scan::BuildCache::for_root(f.root.clone());
 
-        // 1) Filtra exclusões baratas (matcher, `own`, extensões e pastas de build incondicionais) sem syscalls.
+        // 1) Filtra exclusões baratas (matcher, `own`, unidades compactadas e pastas de build) sem syscalls.
         let mut pre_entries: Vec<(&String, &Entry)> = Vec::with_capacity(ix.files.len());
         let mut pre_rels: Vec<&str> = Vec::with_capacity(ix.files.len());
         for (rel, e) in &ix.files {
-            if matcher.is_excluded(rel) || own.as_deref().is_some_and(|o| inside(rel, o)) {
+            if matcher.is_excluded(rel)
+                || own.as_deref().is_some_and(|o| inside(rel, o))
+                || (!active_units.is_empty() && compress::effective_compress_owner(&active_units, rel).is_some())
+            {
                 continue;
             }
             if build_on {
@@ -719,6 +801,10 @@ impl Engine {
                         is_file,
                         ignore_build: !is_file && rest.first() != Some(&"0"),
                         encrypted: rest.get(1) == Some(&"1"),
+                        compress_rules: rest
+                            .get(2)
+                            .map(|s| compress::parse_compress_rules_json(s))
+                            .unwrap_or_default(),
                     });
                 }
                 _ => {}
@@ -737,7 +823,12 @@ impl Engine {
             let kind = if f.is_file { "file" } else { "folder" };
             let ign = u8::from(f.ignore_build);
             let enc = u8::from(f.encrypted);
-            out += &format!("{kind}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{ign}\t{enc}\n", f.id, f.root.display(), f.name, f.rules.text(), f.sched.text(), f.last, f.excl.join("|"));
+            let cmp = compress::encode_compress_rules_json(&f.compress_rules);
+            if cmp.is_empty() {
+                out += &format!("{kind}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{ign}\t{enc}\n", f.id, f.root.display(), f.name, f.rules.text(), f.sched.text(), f.last, f.excl.join("|"));
+            } else {
+                out += &format!("{kind}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{ign}\t{enc}\t{cmp}\n", f.id, f.root.display(), f.name, f.rules.text(), f.sched.text(), f.last, f.excl.join("|"));
+            }
         }
         let _ = std::fs::create_dir_all(&self.dir);
         let path = self.dir.join("folders.tsv");
@@ -912,9 +1003,24 @@ impl Engine {
             // Grava snapshot temporal leve somente quando esta pasta teve atividade real ou ainda não tem snapshot.
             if pv.is_some() && !self.stop.load(Relaxed) {
                 let ix = w.ix.lock().unwrap();
-                let has_files = ix.files.values().any(|e| !e.gone && !e.id.is_empty());
+                let units = w.lz4_units.lock().unwrap();
+                let active_units = compress::active_compress_units(&w.f.compress_rules);
+                let has_files = ix.files.values().any(|e| !e.gone && !e.id.is_empty())
+                    || units.units.values().any(|u| {
+                        !u.gone
+                            && !u.latest_drive_id.is_empty()
+                            && active_units.iter().any(|r| plan::eq_fold(&r.rel, &u.unit_rel))
+                    });
                 if has_files && (w.dirty.load(Relaxed) || snapshots::list_snapshots(&self.dir, w.f.id).is_empty()) {
-                    let _ = snapshots::save_snapshot(&self.dir, w.f.id, &w.f.name, &ix, now_unix);
+                    let _ = snapshots::save_snapshot_with_units(
+                        &self.dir,
+                        w.f.id,
+                        &w.f.name,
+                        &ix,
+                        Some(&units),
+                        Some(&active_units),
+                        now_unix,
+                    );
                 }
             }
         }
@@ -944,8 +1050,8 @@ impl Engine {
         let matcher = ExclusionMatcher::new(&f.excl);
         let build_cache = scan::BuildCache::for_root(f.root.clone());
         let idx_path = self.idx_path(f.id);
-        let (ix, (disk, skipped)) = std::thread::scope(|s| {
-            let ix_handle = s.spawn(|| Index::load(&idx_path));
+        let (ix, lz4_units, (disk, skipped)) = std::thread::scope(|s| {
+            let ix_handle = s.spawn(|| (Index::load(&idx_path), CompressedUnitsStore::load(&idx_path)));
             let scan_res = if f.is_file {
                 match scan::scan_file(&f.root, &f.name) {
                     Some(sc) => (Some(sc.files), sc.skipped),
@@ -964,12 +1070,13 @@ impl Engine {
                     None => (None, Skipped::default()),
                 }
             };
-            let ix = ix_handle.join().unwrap_or_default();
-            (ix, scan_res)
+            let (ix, units) = ix_handle.join().unwrap_or_default();
+            (ix, units, scan_res)
         });
         Work {
             f,
             ix: Mutex::new(ix),
+            lz4_units: Mutex::new(lz4_units),
             disk,
             skipped,
             matcher,
@@ -978,20 +1085,115 @@ impl Engine {
             dir_flight: (Mutex::default(), Condvar::new()),
             wal_lock: Mutex::new(()),
             dirty: AtomicBool::new(false),
+            absent: AtomicBool::new(false),
         }
     }
 
     fn replan(&self, w: &Work) -> Plan {
         let build_on = !w.f.is_file && w.f.ignore_build;
         let own = w.own_rel.as_deref();
+        let active_units = compress::active_compress_units(&w.f.compress_rules);
         let ix = w.ix.lock().unwrap();
         let ix_skip = |rel: &str| {
-            own.is_some_and(|o| inside(rel, o)) || (build_on && w.build_cache.is_build_file(&w.f.root, rel))
+            own.is_some_and(|o| inside(rel, o))
+                || (build_on && w.build_cache.is_build_file(&w.f.root, rel))
+                || (!active_units.is_empty() && compress::effective_compress_owner(&active_units, rel).is_some())
         };
-        if w.f.is_file {
-            plan::plan_with_matcher(&ix, w.disk.as_deref(), w.f.rules, &w.matcher, &ix_skip, false)
+        if active_units.is_empty() {
+            return if w.f.is_file {
+                plan::plan_with_matcher(&ix, w.disk.as_deref(), w.f.rules, &w.matcher, &ix_skip, false)
+            } else {
+                plan::plan_prescanned(&ix, w.disk.as_deref(), w.f.rules, &w.matcher, &ix_skip)
+            };
+        }
+
+        let has_any_local = w.disk.as_ref().is_some_and(|d| !d.is_empty());
+        let loose_owned: Option<Vec<Local>> = w.disk.as_deref().map(|d| {
+            d.iter()
+                .filter(|l| compress::effective_compress_owner(&active_units, &l.rel).is_none())
+                .cloned()
+                .collect()
+        });
+        let mut p = plan::plan_with_matcher_ex(
+            &ix,
+            loose_owned.as_deref(),
+            w.f.rules,
+            &w.matcher,
+            &ix_skip,
+            !w.f.is_file,
+            has_any_local,
+        );
+        drop(ix);
+
+        if let Some(disk_all) = w.disk.as_deref() {
+            let (grouped, _) = plan::partition_compressed_local(disk_all, &active_units);
+            let units_store = w.lz4_units.lock().unwrap();
+            for rule in &active_units {
+                let files = grouped.get(&rule.rel).map(Vec::as_slice).unwrap_or(&[]);
+                let (parent_rel, base_name) = compress::unit_remote_parent_and_base(&w.f.name, &rule.rel);
+                let display_name = match units_store.get_ci(&rule.rel) {
+                    Some(st) if !st.latest_remote_name.is_empty() => join(&parent_rel, &st.latest_remote_name),
+                    _ => join(&parent_rel, &format!("{base_name}.tar.lz4")),
+                };
+                if files.is_empty() {
+                    if let Some(st) = units_store.get_ci(&rule.rel) {
+                        if !st.gone && !st.latest_drive_id.is_empty() {
+                            let status = if w.f.rules.download && !w.f.rules.del_remote {
+                                Status::Pending
+                            } else {
+                                Status::RemoteOnly
+                            };
+                            p.items.push(Item { rel: display_name, size: st.total_plain_bytes.max(st.latest_size), status });
+                        }
+                    }
+                    continue;
+                }
+                let plain_bytes: u64 = files.iter().map(|l| l.size).sum();
+                let merkle_pairs: Vec<(String, u64, u64)> = files
+                    .iter()
+                    .map(|l| (Self::rel_inside_unit(&rule.rel, &l.rel), l.size, l.mtime))
+                    .collect();
+                let refs: Vec<(&str, u64, u64)> = merkle_pairs
+                    .iter()
+                    .map(|(r, sz, mt)| (r.as_str(), *sz, *mt))
+                    .collect();
+                let merkle = compress::compute_unit_merkle_digest(&rule.rel, &refs, w.f.encrypted);
+                let status = match units_store.get_ci(&rule.rel) {
+                    Some(st) if !st.gone && !st.latest_drive_id.is_empty() => {
+                        if st.merkle_hex == merkle && st.encrypted == w.f.encrypted {
+                            Status::Both
+                        } else if w.f.rules.changed {
+                            Status::Pending
+                        } else {
+                            Status::Both
+                        }
+                    }
+                    _ => {
+                        if w.f.rules.new {
+                            Status::Pending
+                        } else {
+                            Status::LocalOnly
+                        }
+                    }
+                };
+                p.items.push(Item { rel: display_name, size: plain_bytes, status });
+            }
+        }
+        p
+    }
+
+    fn rel_inside_unit(unit_rel: &str, file_rel: &str) -> String {
+        if unit_rel.is_empty() {
+            file_rel.replace('\\', "/")
+        } else if plan::eq_fold(file_rel, unit_rel) {
+            file_rel
+                .rsplit_once('\\')
+                .map_or(file_rel, |(_, n)| n)
+                .to_string()
+        } else if let Some(rest) = plan::strip_inside_prefix(file_rel, unit_rel) {
+            rest.replace('\\', "/")
         } else {
-            plan::plan_prescanned(&ix, w.disk.as_deref(), w.f.rules, &w.matcher, &ix_skip)
+            file_rel.replace('\\', "/")
         }
     }
 
@@ -1023,6 +1225,13 @@ impl Engine {
         let ix = w.ix.lock().unwrap();
         if ix.compact(&path).is_err() {
             self.error(&path.display().to_string(), "não consegui gravar o índice");
+        }
+        drop(ix);
+        let units = w.lz4_units.lock().unwrap();
+        if !w.f.compress_rules.is_empty() || !units.units.is_empty() {
+            if units.save(&path).is_err() {
+                self.error(&CompressedUnitsStore::store_path(&path).display().to_string(), "não consegui gravar o índice de pacotes .tar.lz4");
+            }
         }
     }
 
@@ -1081,6 +1290,7 @@ impl Engine {
                 continue;
             }
             let mut p = self.replan(w);
+            w.absent.store(p.absent, Relaxed);
             if p.absent {
                 self.show(w, &mut p);
                 continue;
@@ -1189,10 +1399,14 @@ impl Engine {
                 });
             }
         });
+        // Executa empacotamento e envio/restauração das unidades `.tar.lz4` (granular por pasta/subpasta/arquivo).
+        if !self.stop.load(Relaxed) {
+            self.sync_compressed_units(pv, works);
+        }
+
         if self.stop.load(Relaxed) {
             return;
         }
-        // Pastas tiradas do Drive pela tela: depois dos arquivos, a pasta vazia (cheia dá 403 com `drive.file`).
         for (i, rels) in purged {
             let w = &works[i];
             if let std::collections::hash_map::Entry::Occupied(mut o) = self.purge.lock().unwrap().entry(w.f.id) {
@@ -1256,7 +1470,38 @@ impl Engine {
         }
         for w in works.iter_mut() {
             let mut ix = w.ix.lock().unwrap();
-            let all = [ch.as_slice(), &occupants(pv, &ix, &ch)].concat();
+            let tracked_unit_ids: HashSet<String> = {
+                let mut units = w.lz4_units.lock().unwrap();
+                let mut ids = HashSet::new();
+                for u in units.units.values_mut() {
+                    if !u.latest_drive_id.is_empty() {
+                        ids.insert(u.latest_drive_id.clone());
+                    }
+                    for h in &u.history {
+                        if !h.drive_id.is_empty() {
+                            ids.insert(h.drive_id.clone());
+                        }
+                    }
+                }
+                for c in &ch {
+                    for u in units.units.values_mut() {
+                        if !u.latest_drive_id.is_empty() && u.latest_drive_id == c.id && u.gone != c.gone {
+                            u.gone = c.gone;
+                            w.dirty.store(true, Relaxed);
+                        }
+                    }
+                }
+                ids
+            };
+            let all_raw = [ch.as_slice(), &occupants(pv, &ix, &ch)].concat();
+            let all: Vec<Change> = if tracked_unit_ids.is_empty() {
+                all_raw
+            } else {
+                all_raw
+                    .into_iter()
+                    .filter(|c| !tracked_unit_ids.contains(&c.id))
+                    .collect()
+            };
             if ix.apply_for_folder(&all, w.f.is_file.then_some(w.f.name.as_str()), w.f.encrypted) {
                 w.dirty.store(true, Relaxed);
             }
@@ -1267,8 +1512,43 @@ impl Engine {
         }
         let enc_by_id: HashMap<u32, bool> = self.folders.lock().unwrap().iter().map(|f| (f.id, f.encrypted)).collect();
         for (id, only) in &rest {
-            let mut ix = Index::load(&self.idx_path(*id));
-            let all = [ch.as_slice(), &occupants(pv, &ix, &ch)].concat();
+            let idx_p = self.idx_path(*id);
+            let mut ix = Index::load(&idx_p);
+            let mut units = CompressedUnitsStore::load(&idx_p);
+            let mut tracked_unit_ids = HashSet::new();
+            let mut units_dirty = false;
+            for u in units.units.values_mut() {
+                if !u.latest_drive_id.is_empty() {
+                    tracked_unit_ids.insert(u.latest_drive_id.clone());
+                }
+                for h in &u.history {
+                    if !h.drive_id.is_empty() {
+                        tracked_unit_ids.insert(h.drive_id.clone());
+                    }
+                }
+            }
+            if !tracked_unit_ids.is_empty() {
+                for c in &ch {
+                    for u in units.units.values_mut() {
+                        if !u.latest_drive_id.is_empty() && u.latest_drive_id == c.id && u.gone != c.gone {
+                            u.gone = c.gone;
+                            units_dirty = true;
+                        }
+                    }
+                }
+                if units_dirty {
+                    let _ = units.save(&idx_p);
+                }
+            }
+            let all_raw = [ch.as_slice(), &occupants(pv, &ix, &ch)].concat();
+            let all: Vec<Change> = if tracked_unit_ids.is_empty() {
+                all_raw
+            } else {
+                all_raw
+                    .into_iter()
+                    .filter(|c| !tracked_unit_ids.contains(&c.id))
+                    .collect()
+            };
             let enc = enc_by_id.get(id).copied().unwrap_or(false);
             if ix.apply_for_folder(&all, only.as_deref(), enc) {
                 self.write_idx(*id, &ix);
@@ -1485,7 +1765,20 @@ impl Engine {
         let mut dirs = BTreeMap::new();
         let mut remote: HashMap<String, (String, Remote)> = HashMap::new();
         if w.f.is_file {
-            let known_ids: HashSet<String> = w.ix.lock().unwrap().files.values().filter(|e| !e.id.is_empty()).map(|e| e.id.clone()).collect();
+            let mut known_ids: HashSet<String> = w.ix.lock().unwrap().files.values().filter(|e| !e.id.is_empty()).map(|e| e.id.clone()).collect();
+            {
+                let units = w.lz4_units.lock().unwrap();
+                for u in units.units.values() {
+                    if !u.latest_drive_id.is_empty() {
+                        known_ids.insert(u.latest_drive_id.clone());
+                    }
+                    for h in &u.history {
+                        if !h.drive_id.is_empty() {
+                            known_ids.insert(h.drive_id.clone());
+                        }
+                    }
+                }
+            }
             dirs.insert(String::new(), base.to_string());
             for r in pv.list(base)? {
                 if !r.dir {
@@ -1516,6 +1809,30 @@ impl Engine {
         let mut ix = w.ix.lock().unwrap();
         let mut st = self.stats.lock().unwrap();
         ix.dirs = dirs;
+        // Reconcilia unidades compactadas `.tar.lz4` e remove seus IDs de `remote` para não duplicar no índice solto.
+        {
+            let mut units = w.lz4_units.lock().unwrap();
+            for u in units.units.values_mut() {
+                for h in &u.history {
+                    if !h.drive_id.is_empty() && h.drive_id != u.latest_drive_id {
+                        remote.remove(&h.drive_id);
+                    }
+                }
+                if u.latest_drive_id.is_empty() {
+                    u.gone = true;
+                    continue;
+                }
+                if let Some((_, r)) = remote.remove(&u.latest_drive_id) {
+                    st.checked += 1;
+                    u.gone = false;
+                    if u.latest_sha256.is_empty() && !r.sha256.is_empty() {
+                        u.latest_sha256 = r.sha256;
+                    }
+                } else {
+                    u.gone = true;
+                }
+            }
+        }
         for e in ix.files.values_mut() {
             let Some((_, r)) = remote.remove(&e.id) else {
                 e.gone = true;
@@ -1583,7 +1900,7 @@ impl Engine {
                 return Err("o arquivo baixado não confere com o hash do Drive".into());
             }
             let (ready_src, final_size) = if crypto::is_encrypted_file(&tmp) {
-                let key = crypto::read_vault_key().ok_or_else(|| "arquivo cifrado: chave do cofre ausente".to_string())?;
+                let key = self.resolve_vault_key().ok_or_else(|| "arquivo cifrado: chave do cofre ausente".to_string())?;
                 let plain_len = crypto::decrypt_file(&tmp, &dec_tmp, &key)?;
                 let _ = std::fs::remove_file(&tmp);
                 (dec_tmp.as_path(), plain_len)
@@ -1839,7 +2156,7 @@ impl Engine {
         let hold = || self.hold();
         let mut enc_tmp: Option<PathBuf> = None;
         let (up_path, up_size) = if w.f.encrypted {
-            let key = match crypto::read_vault_key() {
+            let key = match self.resolve_vault_key() {
                 Some(k) => k,
                 None => {
                     self.trouble(w, &shown, "pasta cifrada sem chave no Cofre do Windows");
@@ -1914,6 +2231,358 @@ impl Engine {
                 finish(0);
                 None
             }
+        }
+    }
+
+    /// Empacota, envia e/ou restaura unidades `.tar.lz4` configuradas em `Folder::compress_rules`.
+    fn sync_compressed_units(&self, pv: &dyn Provider, works: &[Work]) {
+        for w in works {
+            if self.stop.load(Relaxed) {
+                return;
+            }
+            if w.absent.load(Relaxed) {
+                continue;
+            }
+            let active = compress::active_compress_units(&w.f.compress_rules);
+            if w.lz4_units.lock().unwrap().retain_active(&active) {
+                w.dirty.store(true, Relaxed);
+            }
+            if active.is_empty() {
+                continue;
+            }
+            let Some(disk_all) = w.disk.as_deref() else {
+                continue;
+            };
+            let (grouped, _) = plan::partition_compressed_local(disk_all, &active);
+
+            for rule in &active {
+                self.hold();
+                if self.stop.load(Relaxed) {
+                    return;
+                }
+                let files = grouped.get(&rule.rel).map(Vec::as_slice).unwrap_or(&[]);
+                let (parent_rel, base_name) = compress::unit_remote_parent_and_base(&w.f.name, &rule.rel);
+                let prev = w.lz4_units.lock().unwrap().get_ci(&rule.rel).cloned();
+
+                // Caso A: unidade ausente no disco local, presente no Drive e regra `download` ligada -> restaurar.
+                if files.is_empty() {
+                    if let Some(st) = prev.filter(|p| !p.gone && !p.latest_drive_id.is_empty()) {
+                        if w.f.rules.download && !w.f.rules.del_remote && w.f.parent_present() {
+                            let (dest_target, into_empty_dir) = if rule.rel.is_empty() {
+                                if w.f.is_file {
+                                    (w.f.root.parent().unwrap_or_else(|| Path::new("")).to_path_buf(), false)
+                                } else {
+                                    (w.f.root.clone(), true)
+                                }
+                            } else {
+                                let unit_path = w.f.root.join(&rule.rel);
+                                if unit_path.is_dir() {
+                                    (unit_path, true)
+                                } else {
+                                    let pdir = if parent_rel.is_empty() {
+                                        w.f.root.clone()
+                                    } else {
+                                        w.f.root.join(&parent_rel)
+                                    };
+                                    (pdir, false)
+                                }
+                            };
+                            let key = self.resolve_vault_key();
+                            self.files.fetch_add(1, Relaxed);
+                            match self.download_and_extract_unit(pv, &st, &dest_target, key.as_ref(), into_empty_dir) {
+                                Ok(_) => {
+                                    self.stats.lock().unwrap().downloaded += 1;
+                                    self.done.fetch_add(1, Relaxed);
+                                    w.dirty.store(true, Relaxed);
+                                }
+                                Err(e) => {
+                                    self.trouble(w, &w.f.shown(&st.latest_remote_name), &e);
+                                    self.done.fetch_add(1, Relaxed);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // Caso B: `< 0.5 ms` Merkle manifest digest sem ler nenhum conteúdo de arquivo.
+                let plain_bytes: u64 = files.iter().map(|l| l.size).sum();
+                let merkle_pairs: Vec<(String, u64, u64)> = files
+                    .iter()
+                    .map(|l| (Self::rel_inside_unit(&rule.rel, &l.rel), l.size, l.mtime))
+                    .collect();
+                let merkle_refs: Vec<(&str, u64, u64)> = merkle_pairs
+                    .iter()
+                    .map(|(r, sz, mt)| (r.as_str(), *sz, *mt))
+                    .collect();
+                let merkle_hex = compress::compute_unit_merkle_digest(&rule.rel, &merkle_refs, w.f.encrypted);
+
+                let is_existing_remote = prev
+                    .as_ref()
+                    .is_some_and(|p| !p.gone && !p.latest_drive_id.is_empty());
+                if is_existing_remote {
+                    let p = prev.as_ref().unwrap();
+                    if p.merkle_hex == merkle_hex && p.encrypted == w.f.encrypted {
+                        // Zero-read skip: 0 leituras de disco, 0 envios!
+                        continue;
+                    }
+                    if !w.f.rules.changed {
+                        continue;
+                    }
+                } else if !w.f.rules.new {
+                    continue;
+                }
+
+                // Monta lista determinística de fontes preservando 1 raiz limpa dentro do `.tar.lz4`.
+                let is_single_file_unit = files.len() == 1
+                    && ((w.f.is_file && rule.rel.is_empty())
+                        || (!rule.rel.is_empty() && plan::eq_fold(&files[0].rel, &rule.rel)));
+                let mut pack_sources = Vec::with_capacity(files.len());
+                for (l, (inside_rel, _, _)) in files.iter().zip(&merkle_pairs) {
+                    let archive_rel = if is_single_file_unit {
+                        base_name.clone()
+                    } else {
+                        format!("{base_name}/{inside_rel}")
+                    };
+                    pack_sources.push(PackSource {
+                        archive_rel,
+                        disk_path: w.f.local_path(&l.rel),
+                        is_dir: false,
+                        size: l.size,
+                        mtime_unix: compress::filetime_to_unix(l.mtime),
+                    });
+                }
+
+                let shown_label = w.f.shown(&join(&parent_rel, &format!("{base_name}.tar.lz4")));
+                let parent_id = match self.ensure_dir(pv, w, &parent_rel) {
+                    Ok(pid) => pid,
+                    Err(e) => {
+                        self.trouble(w, &shown_label, &e);
+                        continue;
+                    }
+                };
+
+                let tmp_dir = self.dir.join("tmp");
+                let tar_guard = match compress::create_private_temp_file(&tmp_dir, "lz4", "tar.lz4") {
+                    Ok(g) => g,
+                    Err(e) => {
+                        self.trouble(w, &shown_label, &e);
+                        continue;
+                    }
+                };
+                if let Err(e) = compress::pack_entries_to_tar_lz4(&pack_sources, tar_guard.path()) {
+                    self.trouble(w, &shown_label, &e);
+                    continue;
+                }
+
+                let (enc_guard, up_path, up_size) = if w.f.encrypted {
+                    let Some(key) = self.resolve_vault_key() else {
+                        self.trouble(w, &shown_label, "pasta cifrada sem chave no Cofre do Windows");
+                        continue;
+                    };
+                    let eg = match compress::create_private_temp_file(&tmp_dir, "lz4enc", "tmp") {
+                        Ok(g) => g,
+                        Err(e) => {
+                            self.trouble(w, &shown_label, &e);
+                            continue;
+                        }
+                    };
+                    match crypto::encrypt_file(tar_guard.path(), eg.path(), &key) {
+                        Ok(n) => {
+                            let p = eg.path().to_path_buf();
+                            drop(tar_guard); // Apaga o `.tar.lz4` em claro imediatamente após cifrar!
+                            (eg, p, n)
+                        }
+                        Err(e) => {
+                            self.trouble(w, &shown_label, &e);
+                            continue;
+                        }
+                    }
+                } else {
+                    let sz = std::fs::metadata(tar_guard.path()).map(|m| m.len()).unwrap_or(0);
+                    let p = tar_guard.path().to_path_buf();
+                    (tar_guard, p, sz)
+                };
+
+                let mut now_unix = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let (remote_name, update_id) = match rule.mode {
+                    CompressUpdateMode::ReplaceLatest => {
+                        let name = compress::format_unit_archive_name(&base_name, rule.mode, now_unix);
+                        let mut existing_id = prev
+                            .as_ref()
+                            .filter(|p| {
+                                !p.gone
+                                    && !p.latest_drive_id.is_empty()
+                                    && p.latest_remote_name.eq_ignore_ascii_case(&name)
+                            })
+                            .map(|p| p.latest_drive_id.clone());
+                        if let Some(ref oid) = existing_id {
+                            if let Ok(None) = pv.current(oid) {
+                                existing_id = None;
+                            }
+                        }
+                        (name, existing_id)
+                    }
+                    CompressUpdateMode::DatedHistory { .. } => {
+                        let mut cand = compress::format_unit_archive_name(&base_name, rule.mode, now_unix);
+                        if let Some(ref p) = prev {
+                            while p.latest_remote_name.eq_ignore_ascii_case(&cand)
+                                || p.history.iter().any(|h| h.remote_name.eq_ignore_ascii_case(&cand))
+                            {
+                                now_unix = now_unix.saturating_add(1);
+                                cand = compress::format_unit_archive_name(&base_name, rule.mode, now_unix);
+                            }
+                        }
+                        (cand, None)
+                    }
+                };
+
+                self.files.fetch_add(1, Relaxed);
+                self.total.fetch_add(up_size, Relaxed);
+                let mine = AtomicI64::new(0);
+                let sent_cb = |n: i64| {
+                    mine.fetch_add(n, Relaxed);
+                    self.sent.fetch_add(n, Relaxed);
+                };
+                let hold_cb = || self.hold();
+                let up = Up {
+                    path: &up_path,
+                    name: &remote_name,
+                    parent: &parent_id,
+                    id: update_id.as_deref(),
+                    size: up_size,
+                    mtime: compress::unix_to_filetime(now_unix),
+                    digest: Some(&merkle_hex),
+                };
+                let res = pv.upload(&up, &Ctl { sent: &sent_cb, hold: &hold_cb });
+                drop(enc_guard); // Garante limpeza imediata do arquivo temporário após upload.
+
+                match res {
+                    Ok((r, sha)) => {
+                        let local_sha = hex(&sha);
+                        if !r.sha256.is_empty() && !r.sha256.eq_ignore_ascii_case(&local_sha) {
+                            self.sent.fetch_sub(mine.load(Relaxed), Relaxed);
+                            self.done.fetch_add(1, Relaxed);
+                            self.trouble(w, &shown_label, "verificação SHA-256 pós-envio do pacote .tar.lz4 falhou");
+                            continue;
+                        }
+                        {
+                            let mut st = self.stats.lock().unwrap();
+                            st.files += 1;
+                            st.bytes += up_size;
+                            st.small += (up_size <= SMALL) as u64;
+                            if r.sha256.is_empty() {
+                                st.hash_missing += 1;
+                            } else {
+                                st.hash_now += 1;
+                            }
+                        }
+
+                        let mut new_state = prev.unwrap_or_default();
+                        new_state.unit_rel = rule.rel.clone();
+                        new_state.merkle_hex = merkle_hex.clone();
+                        new_state.mode = rule.mode;
+                        new_state.latest_drive_id = r.id.clone();
+                        new_state.latest_remote_name = remote_name.clone();
+                        new_state.latest_sha256 = local_sha.clone();
+                        new_state.latest_size = up_size;
+                        new_state.file_count = files.len();
+                        new_state.total_plain_bytes = plain_bytes;
+                        new_state.updated_at = now_unix;
+                        new_state.encrypted = w.f.encrypted;
+                        new_state.gone = false;
+
+                        if let CompressUpdateMode::DatedHistory { keep_last } = rule.mode {
+                            new_state.history.push(CompressedRevisionRecord {
+                                drive_id: r.id.clone(),
+                                remote_name,
+                                sha256: local_sha,
+                                size: up_size,
+                                merkle_hex,
+                                created_at: now_unix,
+                            });
+                            let excess_ids = CompressedUnitsStore::excess_history_ids(&new_state, keep_last);
+                            if !excess_ids.is_empty() {
+                                let trash_results = pv.batch_trash(&excess_ids);
+                                let mut removed_ids: HashSet<String> = HashSet::new();
+                                for (id, tr) in excess_ids.into_iter().zip(trash_results) {
+                                    match tr {
+                                        Ok(()) => {
+                                            removed_ids.insert(id);
+                                            self.stats.lock().unwrap().trashed_drive += 1;
+                                        }
+                                        Err(e) if e.starts_with("Drive 404") => {
+                                            removed_ids.insert(id);
+                                        }
+                                        Err(e) => {
+                                            self.trouble(w, &shown_label, &e);
+                                        }
+                                    }
+                                }
+                                new_state.history.retain(|h| !removed_ids.contains(&h.drive_id));
+                            }
+                        }
+
+                        w.lz4_units.lock().unwrap().upsert(new_state);
+                        w.dirty.store(true, Relaxed);
+                        self.done.fetch_add(1, Relaxed);
+                    }
+                    Err(e) => {
+                        self.sent.fetch_sub(mine.load(Relaxed), Relaxed);
+                        self.done.fetch_add(1, Relaxed);
+                        self.trouble(w, &shown_label, &e);
+                    }
+                }
+            }
+        }
+    }
+
+    fn download_and_extract_unit(
+        &self,
+        pv: &dyn Provider,
+        state: &CompressedUnitState,
+        dest_target: &Path,
+        vault_key: Option<&[u8; 32]>,
+        into_empty_dir: bool,
+    ) -> Result<ExtractOutcome, String> {
+        let tmp_dir = self.dir.join("tmp");
+        let dl_guard = compress::create_private_temp_file(&tmp_dir, "dl-lz4", "tmp")?;
+        pv.download(&state.latest_drive_id, dl_guard.path())?;
+        // Reaplica DACL restrita ao usuário atual caso o provedor tenha substituído via `.part` + `rename`.
+        let _ = crate::sys::restrict_path_to_current_user(dl_guard.path());
+        let dl_size = std::fs::metadata(dl_guard.path())
+            .map_err(|e| format!("gravação: {e}"))?
+            .len();
+        if !state.latest_sha256.is_empty() {
+            let dl_sha = hex(&Source::hash(dl_guard.path(), dl_size).map_err(|e| format!("leitura: {e}"))?);
+            if !dl_sha.eq_ignore_ascii_case(&state.latest_sha256) {
+                return Err("verificação SHA-256 falhou para o pacote .tar.lz4 baixado".into());
+            }
+        }
+        let _dec_guard;
+        let archive_path = if crypto::is_encrypted_file(dl_guard.path()) || state.encrypted {
+            let key = vault_key
+                .copied()
+                .ok_or_else(|| "pacote cifrado: chave do cofre ausente".to_string())?;
+            let dec = compress::create_private_temp_file(&tmp_dir, "dec-lz4", "tar.lz4")?;
+            crypto::decrypt_file(dl_guard.path(), dec.path(), &key)?;
+            let p = dec.path().to_path_buf();
+            _dec_guard = Some(dec);
+            p
+        } else {
+            _dec_guard = None;
+            dl_guard.path().to_path_buf()
+        };
+        if !compress::is_lz4_frame_file(&archive_path) {
+            return Err("arquivo baixado não é um pacote .tar.lz4 válido".into());
+        }
+        if into_empty_dir {
+            compress::extract_tar_lz4_into_empty_dir(&archive_path, dest_target)
+        } else {
+            compress::extract_tar_lz4_smart(&archive_path, dest_target)
         }
     }
 
@@ -2147,14 +2816,14 @@ mod tests {
         let e = Engine::new(base.join("dados"), "Prisma Backup Teste");
         e.threads.store(4, Relaxed);
         let excl = DEFAULT_EXCL.iter().map(|s| s.to_string()).collect();
-        e.folders.lock().unwrap().push(Folder { id: 1, root: root.clone(), name: "Pasta".into(), rules: Rules::default(), excl, sched: Schedule::OnChange, last: 0, is_file: false, ignore_build: true, encrypted: false });
+        e.folders.lock().unwrap().push(Folder { id: 1, root: root.clone(), name: "Pasta".into(), rules: Rules::default(), excl, sched: Schedule::OnChange, last: 0, is_file: false, ignore_build: true, encrypted: false, compress_rules: Vec::new() });
         (base, e)
     }
 
     #[test]
     fn quem_roda() {
         let e = Engine::new(std::env::temp_dir().join("prisma-backup-due"), "T");
-        let f = |id, sched, last| Folder { id, root: PathBuf::new(), name: String::new(), rules: Rules::default(), excl: vec![], sched, last, is_file: false, ignore_build: true, encrypted: false };
+        let f = |id, sched, last| Folder { id, root: PathBuf::new(), name: String::new(), rules: Rules::default(), excl: vec![], sched, last, is_file: false, ignore_build: true, encrypted: false, compress_rules: Vec::new() };
         let (now, old) = (1 + 10 * 1440, Instant::now().checked_sub(SETTLE + Duration::from_secs(1)).unwrap());
         *e.folders.lock().unwrap() = vec![f(1, Schedule::OnChange, 0), f(2, Schedule::Manual, 0), f(3, Schedule::Daily(0), 1), f(4, Schedule::OnChange, 0)];
         let sorted = |s: HashSet<u32>| {
@@ -2429,9 +3098,9 @@ mod tests {
 
         let e = Engine::new(base.join("dados"), "Prisma Backup Teste");
         *e.folders.lock().unwrap() = vec![
-            Folder { id: 1, root: pasta, name: "Pasta".into(), rules: Rules::default(), excl: vec![], sched: Schedule::OnChange, last: 0, is_file: false, ignore_build: true, encrypted: false },
-            Folder { id: 2, root: f1.clone(), name: "unico.txt".into(), rules: Rules::default(), excl: vec![], sched: Schedule::OnChange, last: 0, is_file: true, ignore_build: false, encrypted: false },
-            Folder { id: 3, root: f2.clone(), name: "irmao.txt".into(), rules: Rules::default(), excl: vec![], sched: Schedule::OnChange, last: 0, is_file: true, ignore_build: false, encrypted: false },
+            Folder { id: 1, root: pasta, name: "Pasta".into(), rules: Rules::default(), excl: vec![], sched: Schedule::OnChange, last: 0, is_file: false, ignore_build: true, encrypted: false, compress_rules: Vec::new() },
+            Folder { id: 2, root: f1.clone(), name: "unico.txt".into(), rules: Rules::default(), excl: vec![], sched: Schedule::OnChange, last: 0, is_file: true, ignore_build: false, encrypted: false, compress_rules: Vec::new() },
+            Folder { id: 3, root: f2.clone(), name: "irmao.txt".into(), rules: Rules::default(), excl: vec![], sched: Schedule::OnChange, last: 0, is_file: true, ignore_build: false, encrypted: false, compress_rules: Vec::new() },
         ];
         e.save_folders();
         let e2 = Engine::new(base.join("dados"), "Prisma Backup Teste");
@@ -2522,6 +3191,7 @@ mod tests {
             is_file: false,
             ignore_build: false,
             encrypted: false,
+            compress_rules: Vec::new(),
         }];
         e.save_folders();
         let e2 = Engine::new(base.join("dados"), "Prisma Backup Teste");
@@ -2744,6 +3414,7 @@ mod tests {
             is_file: false,
             ignore_build: true,
             encrypted: false,
+            compress_rules: Vec::new(),
         });
         ix.compact(&e.idx_path(1)).unwrap();
 
@@ -3344,6 +4015,7 @@ mod tests {
             is_file: false,
             ignore_build: true,
             encrypted: false,
+            compress_rules: Vec::new(),
         };
         e.folders.lock().unwrap().push(folder.clone());
 
@@ -3450,6 +4122,216 @@ mod tests {
         eprintln!(
             "[BENCH-SIMULATE 20k] baseline={base2_ms:.2}ms optimized={opt2_ms:.2}ms speedup={speedup2:.2}x throughput={entries_per_sec2:.0} entries/s"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn granular_tar_lz4_persistence_merkle_replace_dated_and_encrypted_restore() {
+        use super::compress::{CompressRule, CompressUpdateMode, CompressedUnitsStore};
+
+        let base = std::env::temp_dir().join(format!(
+            "prisma-backup-lz4-e2e-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("MeuProjeto");
+        std::fs::create_dir_all(root.join("Fotos\\Viagem")).unwrap();
+        std::fs::create_dir_all(root.join("Logs")).unwrap();
+        std::fs::write(root.join("solto.txt"), b"arquivo solto normal").unwrap();
+        std::fs::write(root.join("Fotos\\a.txt"), b"foto meta A".repeat(80)).unwrap();
+        std::fs::write(root.join("Fotos\\Viagem\\b.txt"), b"foto meta B".repeat(80)).unwrap();
+        std::fs::write(root.join("Logs\\app.log"), b"log line 1\n".repeat(120)).unwrap();
+        std::fs::write(root.join("dados.db"), b"sqlite-mock-payload-v1".repeat(60)).unwrap();
+
+        let e = Engine::new(base.join("dados"), "Prisma Backup Teste");
+        let rules = vec![
+            CompressRule {
+                rel: "Fotos".into(),
+                mode: CompressUpdateMode::ReplaceLatest,
+            },
+            // Regra redundante filha sob Fotos: deve ser absorvida pela ancestral `Fotos`.
+            CompressRule {
+                rel: r"Fotos\Viagem".into(),
+                mode: CompressUpdateMode::DatedHistory { keep_last: 2 },
+            },
+            CompressRule {
+                rel: "Logs".into(),
+                mode: CompressUpdateMode::DatedHistory { keep_last: 2 },
+            },
+            CompressRule {
+                rel: "dados.db".into(),
+                mode: CompressUpdateMode::ReplaceLatest,
+            },
+        ];
+        *e.folders.lock().unwrap() = vec![Folder {
+            id: 1,
+            root: root.clone(),
+            name: "MeuProjeto".into(),
+            rules: Rules::default(),
+            excl: vec![],
+            sched: Schedule::Manual,
+            last: 0,
+            is_file: false,
+            ignore_build: true,
+            encrypted: false,
+            compress_rules: rules.clone(),
+        }];
+
+        // 1) Persistência em `folders.tsv` (rest[2] JSON) + retrocompatibilidade com 8/9/10 colunas.
+        e.save_folders();
+        let e_reloaded = Engine::new(base.join("dados"), "Prisma Backup Teste");
+        e_reloaded.load_folders();
+        let loaded_rules = &e_reloaded.folders.lock().unwrap()[0].compress_rules;
+        assert_eq!(loaded_rules.len(), 4);
+        assert!(loaded_rules.iter().any(|r| r.rel == "Fotos" && r.mode == CompressUpdateMode::ReplaceLatest));
+        assert!(loaded_rules.iter().any(|r| r.rel == "Logs" && r.mode == CompressUpdateMode::DatedHistory { keep_last: 2 }));
+
+        // 2) Rodada 1: `solto.txt` sobe solto; `Fotos`, `Logs` e `dados.db` sobem como `.tar.lz4` (3 unidades).
+        let fake = Fake::default();
+        let s1 = e.round(Some(&fake), false, None);
+        assert!(s1.errors.is_empty(), "errors: {:?}", s1.errors);
+        assert_eq!(s1.files, 4, "1 loose + 3 compressed units expected: {s1:?}");
+
+        let remote_names: Vec<String> = fake
+            .items
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, r, _)| !r.dir)
+            .map(|(_, r, _)| r.name.clone())
+            .collect();
+        assert!(remote_names.iter().any(|n| n == "solto.txt"));
+        assert!(remote_names.iter().any(|n| n == "Fotos.tar.lz4"));
+        assert!(remote_names.iter().any(|n| n == "dados.db.tar.lz4"));
+        assert!(remote_names.iter().any(|n| n.starts_with("Logs_") && n.ends_with(".tar.lz4")));
+        // Arquivos internos de unidades compactadas NÃO podem subir soltos!
+        assert!(!remote_names.iter().any(|n| n == "a.txt" || n == "b.txt" || n == "app.log" || n == "dados.db"));
+
+        let store1 = CompressedUnitsStore::load(&e.idx_path(1));
+        let fotos_id_v1 = store1.get_ci("Fotos").unwrap().latest_drive_id.clone();
+        let logs_id_v1 = store1.get_ci("Logs").unwrap().latest_drive_id.clone();
+
+        // 3) Rodada 2 sem mudanças: 0 envios (Merkle zero-read skip)!
+        let s2 = e.round(Some(&fake), false, None);
+        assert!(s2.errors.is_empty());
+        assert_eq!(s2.files, 0, "unchanged units must upload 0 files: {s2:?}");
+
+        // 4) Altera `Fotos\a.txt` -> `ReplaceLatest` atualiza o MESMO Drive fileId in-place!
+        std::fs::write(root.join("Fotos\\a.txt"), b"foto meta A - revisao 2".repeat(90)).unwrap();
+        let s3 = e.round(Some(&fake), false, None);
+        assert!(s3.errors.is_empty());
+        assert_eq!(s3.files, 1);
+        let store3 = CompressedUnitsStore::load(&e.idx_path(1));
+        assert_eq!(store3.get_ci("Fotos").unwrap().latest_drive_id, fotos_id_v1);
+
+        // 5) Altera `Logs\app.log` 2x seguidas -> `DatedHistory { keep_last: 2 }` cria v2 e v3 e manda v1 para a lixeira!
+        std::fs::write(root.join("Logs\\app.log"), b"log line 2\n".repeat(130)).unwrap();
+        let s4 = e.round(Some(&fake), false, None);
+        assert_eq!(s4.files, 1);
+        assert_eq!(s4.trashed_drive, 0);
+
+        std::fs::write(root.join("Logs\\app.log"), b"log line 3\n".repeat(140)).unwrap();
+        let s5 = e.round(Some(&fake), false, None);
+        assert_eq!(s5.files, 1);
+        assert_eq!(s5.trashed_drive, 1, "oldest excess dated archive must be trashed after upload");
+        let store5 = CompressedUnitsStore::load(&e.idx_path(1));
+        let logs_st = store5.get_ci("Logs").unwrap();
+        assert_eq!(logs_st.history.len(), 2);
+        assert!(!logs_st.history.iter().any(|h| h.drive_id == logs_id_v1));
+
+        // 6) Restauração de unidade compactada + auditoria de integridade.
+        let restore_dir = base.join("Restaurado");
+        let out = e
+            .restore_compressed_unit_with(&fake, 1, "Fotos", &restore_dir, None)
+            .unwrap();
+        assert_eq!(out.extracted_root, restore_dir.join("Fotos"));
+        assert_eq!(
+            std::fs::read(restore_dir.join("Fotos\\a.txt")).unwrap(),
+            b"foto meta A - revisao 2".repeat(90)
+        );
+        assert_eq!(
+            std::fs::read(restore_dir.join("Fotos\\Viagem\\b.txt")).unwrap(),
+            b"foto meta B".repeat(80)
+        );
+
+        let audit = e.audit_integrity_with(&fake, 1);
+        assert!(audit.error.is_none());
+        assert!(audit.missing.is_empty());
+        assert!(audit.mismatched.is_empty());
+        assert_eq!(audit.verified, 4);
+
+        // 7) Round-trip cifrado AES-256-GCM (`folder.encrypted = true`) + restauração de snapshot temporal!
+        let enc_key = [0x5Au8; 32];
+        *e.test_vault_key.lock().unwrap() = Some(enc_key);
+        e.folders.lock().unwrap()[0].encrypted = true;
+        let s6 = e.round(Some(&fake), false, None);
+        assert!(s6.errors.is_empty(), "encrypted round errors: {:?}", s6.errors);
+        let store6 = CompressedUnitsStore::load(&e.idx_path(1));
+        assert!(store6.get_ci("Fotos").unwrap().encrypted);
+
+        // Confirma que o blob armazenado no Drive começa com cabeçalho E2EE `PRISMAE1`!
+        let enc_fotos_id = store6.get_ci("Fotos").unwrap().latest_drive_id.clone();
+        let raw_blob = fake
+            .items
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, r, _)| r.id == enc_fotos_id)
+            .unwrap()
+            .2
+            .clone();
+        assert_eq!(&raw_blob[..8], &crypto::MAGIC);
+
+        let restore_enc = base.join("RestauradoEnc");
+        let out_enc = e
+            .restore_compressed_unit_with(&fake, 1, "Fotos", &restore_enc, Some(&enc_key))
+            .unwrap();
+        assert_eq!(out_enc.files, 2);
+        assert_eq!(
+            std::fs::read(restore_enc.join("Fotos\\a.txt")).unwrap(),
+            b"foto meta A - revisao 2".repeat(90)
+        );
+
+        // Restaura pelo snapshot temporal: deve descriptografar e descompactar automaticamente!
+        let snaps = snapshots::list_snapshots(&e.dir, 1);
+        assert!(!snaps.is_empty());
+        let snap_restore = base.join("SnapRestore");
+        let snap_sum = snapshots::restore_snapshot_to(&fake, &snaps[0].path, &snap_restore, Some(&enc_key)).unwrap();
+        assert!(snap_sum.errors.is_empty(), "snap errors: {:?}", snap_sum.errors);
+        assert!(snap_restore.join("Fotos\\a.txt").exists());
+        assert!(snap_restore.join("solto.txt").exists());
+
+        // 8) Auto-restauração de pasta vazia (sem loop `(2)`), Unicode `Ação`/`AÇÃO`, `simulate`, e poda de regras removidas.
+        assert_eq!(Engine::rel_inside_unit("Ação", r"AÇÃO\rel.txt"), "rel.txt");
+        // `İ` (U+0130, 2 bytes UTF-8) expande para 3 bytes em `to_lowercase()` e não equivale a `i` no NTFS.
+        assert_eq!(Engine::rel_inside_unit("İ", "İ\\doc.txt"), "doc.txt");
+        assert_eq!(Engine::rel_inside_unit("İ", "i\\doc.txt"), "i/doc.txt");
+
+        // Esvazia `root\Fotos` mantendo a pasta vazia no disco, liga `download` e roda 2x:
+        // rodada 1 restaura direto dentro de `root\Fotos` (sem `Fotos (2)`), rodada 2 faz 0 downloads!
+        std::fs::remove_dir_all(root.join("Fotos")).unwrap();
+        std::fs::create_dir_all(root.join("Fotos")).unwrap();
+        e.folders.lock().unwrap()[0].rules.download = true;
+        let s_auto1 = e.round(Some(&fake), false, None);
+        assert!(s_auto1.errors.is_empty(), "auto-restore errors: {:?}", s_auto1.errors);
+        assert_eq!(s_auto1.downloaded, 1);
+        assert!(root.join("Fotos\\a.txt").exists());
+        assert!(!root.join("Fotos (2)").exists());
+        let s_auto2 = e.round(Some(&fake), false, None);
+        assert_eq!(s_auto2.downloaded, 0, "second round after auto-restore must not loop");
+
+        // `simulate()` ignora arquivos cobertos por `compress_rules` e não reporta deleção falsa.
+        let del_rules = Rules { del_remote: true, ..Rules::default() };
+        let sim = e.simulate(1, del_rules).unwrap();
+        assert!(!sim.trash_drive.iter().any(|r| r.starts_with("Fotos\\")));
+
+        // Remover a regra `Logs` poda `Logs` de `.lz4units.json` e da auditoria.
+        e.folders.lock().unwrap()[0].compress_rules.retain(|r| r.rel != "Logs");
+        let active_now = compress::active_compress_units(&e.folders.lock().unwrap()[0].compress_rules);
+        e.prune_inactive_units(1, &active_now);
+        let store_pruned = CompressedUnitsStore::load(&e.idx_path(1));
+        assert!(store_pruned.get_ci("Logs").is_none());
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -16,7 +16,11 @@ use super::backup_tree::{self, Tree};
 use super::*;
 use crate::backup::snapshots::{RestoreSummary, SnapshotMeta};
 use crate::backup::stream::StreamStatus;
-use crate::backup::{self, AuditReport, Folder, FolderView, Item, Rules, Schedule, Sim, Skipped, Snapshot, SpeedTestSnapshot, Status, DEFAULT_EXCL};
+use crate::backup::{
+    self, join, unit_remote_parent_and_base, AuditReport, CompressRule, CompressUpdateMode,
+    CompressedUnitState, ExtractOutcome, Folder, FolderView, Item, Rules, Schedule, Sim, Skipped,
+    Snapshot, SpeedTestSnapshot, Status, DEFAULT_EXCL,
+};
 use crate::i18n::tr;
 use crate::paste::size_text;
 use crate::sys::copylist;
@@ -35,6 +39,8 @@ pub const PICK_SNAPSHOT_DEST: usize = 5;
 pub const PICK_RECOVERY_DIR: usize = 6;
 /// Arquivo `.txt` de chave de recuperação do cofre E2EE para importar.
 pub const PICK_RECOVERY_FILE: usize = 7;
+/// Pasta de destino para extrair uma unidade compactada `.tar.lz4`.
+pub const PICK_COMPRESSED_RESTORE: usize = 8;
 
 const TAB_SAVES: usize = 2;
 const TAB_DRIVEFS: usize = 3;
@@ -127,6 +133,11 @@ pub struct Data {
     snapshots_folder: u32,
     pending_snapshot_restore: Option<PathBuf>,
     snapshot_restore_rx: Option<Receiver<Result<RestoreSummary, String>>>,
+    /// Unidades compactadas `.tar.lz4` restauráveis da pasta selecionada.
+    compressed_units: Vec<CompressedUnitState>,
+    compressed_units_folder: u32,
+    pending_compressed_restore: Option<(u32, String)>,
+    compressed_restore_rx: Option<Receiver<Result<ExtractOutcome, String>>>,
     /// Estado do Prisma Drive (cfapi streaming) e chave do cofre E2EE.
     stream_status: StreamStatus,
     stream_op_rx: Option<Receiver<Result<String, String>>>,
@@ -154,6 +165,13 @@ impl Data {
         self.speedtest = Some(backup::speed_test_snapshot());
         self.stream_status = backup::stream::status();
         self.vault_has_key = backup::crypto::has_vault_key();
+        if self.sel != 0 {
+            self.compressed_units = backup::list_compressed_units(self.sel);
+            self.compressed_units_folder = self.sel;
+        } else {
+            self.compressed_units.clear();
+            self.compressed_units_folder = 0;
+        }
         self.saves.refresh();
     }
 
@@ -212,6 +230,19 @@ pub fn picked(app: &mut App, kind: usize, path: &str) {
         app.bk.stale();
         return;
     }
+    if kind == PICK_COMPRESSED_RESTORE {
+        if let Some((fid, unit_rel)) = app.bk.pending_compressed_restore.take() {
+            let dest = PathBuf::from(path);
+            let (tx, rx) = channel();
+            let _ = std::thread::Builder::new().name("backup-lz4-restore".into()).spawn(move || {
+                let _ = tx.send(backup::restore_compressed_unit(fid, &unit_rel, dest));
+            });
+            app.bk.compressed_restore_rx = Some(rx);
+            app.toast.info("Restaurando .tar.lz4 na pasta escolhida…");
+        }
+        app.bk.stale();
+        return;
+    }
     if kind == PICK_RECOVERY_DIR {
         match backup::crypto::export_recovery_key(Path::new(path)) {
             Ok(p) => app.toast.info(&format!("{} {}", tr("Chave salva em"), p.display())),
@@ -246,7 +277,7 @@ pub fn picked(app: &mut App, kind: usize, path: &str) {
         });
     } else {
         let excl = DEFAULT_EXCL.iter().map(|s| s.to_string()).collect();
-        app.bk.tree = Some(Tree::new(None, path.to_path_buf(), excl));
+        app.bk.tree = Some(Tree::new(None, path.to_path_buf(), excl, Vec::new()));
     }
     app.bk.stale();
 }
@@ -349,8 +380,17 @@ pub fn open_from_explorer(app: &mut App, raw: &str) {
 /// Grava o que a árvore deixou marcado; pasta nova entra no backup agora.
 fn confirm(app: &mut App) {
     let Some(t) = &app.bk.tree else { return };
-    match t.id {
-        None => match backup::add_with(&t.root, t.excl.clone()) {
+    let (t_id, t_root, t_excl, mut t_compress) = (
+        t.id,
+        t.root.clone(),
+        t.excl.clone(),
+        t.compress_rules.clone(),
+    );
+    t_compress.retain(|r| {
+        r.rel.is_empty() || backup_tree::mark(&t_excl, &r.rel) != backup_tree::Mark::Off
+    });
+    match t_id {
+        None => match backup::add_with_full(&t_root, t_excl, t_compress) {
             Ok(id) => {
                 app.bk.sel = id;
                 app.bk.tab = 1;
@@ -362,12 +402,17 @@ fn confirm(app: &mut App) {
             }
         },
         Some(id) => {
-            if let Some(f) = backup::folders().into_iter().find(|f| f.id == id && f.excl != t.excl) {
-                let rels = backup_tree::newly_out(&f.excl, &t.excl);
-                // A exclusão primeiro: a rodada que apaga já não envia de novo.
-                backup::set_excl(id, t.excl.clone());
-                let (files, bytes) = backup::remote_under(id, &rels);
-                app.bk.purge = (files > 0).then_some(Purge { id, rels, files, bytes });
+            if let Some(f) = backup::folders().into_iter().find(|f| f.id == id) {
+                if f.excl != t_excl {
+                    let rels = backup_tree::newly_out(&f.excl, &t_excl);
+                    // A exclusão primeiro: a rodada que apaga já não envia de novo.
+                    backup::set_excl(id, t_excl);
+                    let (files, bytes) = backup::remote_under(id, &rels);
+                    app.bk.purge = (files > 0).then_some(Purge { id, rels, files, bytes });
+                }
+                if f.compress_rules != t_compress {
+                    backup::set_compress_rules(id, t_compress);
+                }
             }
         }
     }
@@ -644,6 +689,29 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             Err(TryRecvError::Empty) => {}
         }
     }
+    if let Some(rx) = &app.bk.compressed_restore_rx {
+        match rx.try_recv() {
+            Ok(Ok(out)) => {
+                app.bk.compressed_restore_rx = None;
+                let msg = format!(
+                    "{} {} {} ({})",
+                    tr("Unidade .tar.lz4 restaurada:"),
+                    out.files,
+                    tr("arquivos"),
+                    size_text(out.bytes)
+                );
+                app.toast.info(&msg);
+                ui.s.needs_redraw = true;
+            }
+            Ok(Err(e)) => {
+                app.bk.compressed_restore_rx = None;
+                app.toast.info(&e);
+                ui.s.needs_redraw = true;
+            }
+            Err(TryRecvError::Disconnected) => app.bk.compressed_restore_rx = None,
+            Err(TryRecvError::Empty) => {}
+        }
+    }
     if let Some(rx) = &app.bk.stream_op_rx {
         match rx.try_recv() {
             Ok(Ok(msg)) => {
@@ -813,6 +881,7 @@ fn folder_list(ui: &mut Ui, app: &mut App, s: &Snapshot, l: Rect) {
             app.bk.sel = f.id;
             app.bk.pattern.clear();
             app.bk.show_snapshots = false;
+            app.bk.stale();
         }
         let name_txt = if f.encrypted { format!("{} · E2EE", f.name) } else { f.name.clone() };
         ui.c.text_fit_raw(rect(r.x + 12.0, r.y + 6.0, r.w - 24.0, 19.0), &name_txt, 13.5, TEXT, Align::Left, if sel { Weight::Semibold } else { Weight::Regular });
@@ -827,7 +896,10 @@ fn folder_list(ui: &mut Ui, app: &mut App, s: &Snapshot, l: Rect) {
         } else {
             (tr("Nada pendente").into_owned(), OK)
         };
-        let sub = if f.is_file { format!("{} · {note}", tr("Arquivo")) } else { note };
+        let mut sub = if f.is_file { format!("{} · {note}", tr("Arquivo")) } else { note };
+        if f.compressed_units > 0 {
+            sub.push_str(" · .tar.lz4");
+        }
         ui.c.text_fit_raw(rect(r.x + 12.0, r.y + 26.0, r.w - 24.0, 17.0), &sub, 11.5, color, Align::Left, Weight::Regular);
         ui.tip(r, &f.root.display().to_string());
     }
@@ -1066,7 +1138,12 @@ fn state(ui: &mut Ui, app: &mut App, f: &FolderView, r: Rect) {
             ui.reset_scroll("bk-items");
         }
         d.items = backup::items(f.id, FILTERS[d.filter].1, &d.search);
+        d.compressed_units = backup::list_compressed_units(f.id);
+        d.compressed_units_folder = f.id;
         d.key = Some(key);
+    } else if !d.test && d.compressed_units_folder != f.id {
+        d.compressed_units = backup::list_compressed_units(f.id);
+        d.compressed_units_folder = f.id;
     }
 
     let list = rect(r.x + 8.0, top, r.w - 16.0, (r.bottom() - top - 8.0).max(40.0));
@@ -1088,6 +1165,19 @@ fn state(ui: &mut Ui, app: &mut App, f: &FolderView, r: Rect) {
         };
         ui.c.text_wrap(rect(x, list.y + 8.0, w, 60.0), why, 13.5, MUTED, Weight::Regular);
     }
+    let mut restore_unit_req: Option<String> = None;
+    let restoring_unit = d.compressed_restore_rx.is_some();
+    let unit_lookup: Vec<(String, String)> = if d.compressed_units_folder == f.id {
+        d.compressed_units
+            .iter()
+            .map(|u| {
+                let (parent_rel, _) = unit_remote_parent_and_base(&f.name, &u.unit_rel);
+                (join(&parent_rel, &u.latest_remote_name), u.unit_rel.clone())
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     ui.begin_rows("bk-items", list, d.items.len() as f32 * ROW);
     let first = (ui.scroll_y() / ROW).max(0.0) as usize;
     let shown = (list.h / ROW) as usize + 2;
@@ -1103,20 +1193,49 @@ fn state(ui: &mut Ui, app: &mut App, f: &FolderView, r: Rect) {
             Status::RemoteOnly => ("Só no Drive", WARN),
             Status::Pending => ("Pendente", ACCENT),
         };
+        let unit_rel = unit_lookup
+            .iter()
+            .find(|(disp, _)| crate::backup::eq_fold(disp, &it.rel))
+            .map(|(_, ur)| ur.as_str());
+        let rst_lbl = "Restaurar…";
+        let rst_w = if unit_rel.is_some() {
+            (measure(rst_lbl, 13.5, Weight::Regular, None).0 + 22.0).clamp(88.0, 128.0)
+        } else {
+            0.0
+        };
+        let rst_gap = if unit_rel.is_some() { 6.0 } else { 0.0 };
         let pw = (measure(label, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
-        let name_w = (row.w - 10.0 - 86.0 - pw - 22.0).max(80.0);
+        let badge_x = row.right() - pw - 8.0;
+        let rst_x = badge_x - rst_gap - rst_w;
+        let size_x = rst_x - 86.0 - 8.0;
+        let name_w = (size_x - (row.x + 10.0) - 6.0).max(60.0);
         ui.c.text_raw(rect(row.x + 10.0, row.y, name_w, row.h), &it.rel, 13.0, TEXT, Align::Left, Weight::Regular);
-        ui.c.text_raw(rect(row.x + 10.0 + name_w, row.y, 86.0, row.h), &size_text(it.size), 12.0, TEXT2, Align::Right, Weight::Regular);
-        ui.badge(row.right() - pw - 8.0, row.y + (row.h - 20.0) / 2.0, 20.0, label, color);
+        ui.c.text_raw(rect(size_x, row.y, 86.0, row.h), &size_text(it.size), 12.0, TEXT2, Align::Right, Weight::Regular);
+        if let Some(ur) = unit_rel {
+            if ui.button_ex(
+                &format!("bk-rst-lz4-{n}"),
+                rect(rst_x, row.y + (row.h - 24.0) / 2.0, rst_w, 24.0),
+                rst_lbl,
+                false,
+                logged_in && !restoring_unit,
+            ) {
+                restore_unit_req = Some(ur.to_string());
+            }
+        }
+        ui.badge(badge_x, row.y + (row.h - 20.0) / 2.0, 20.0, label, color);
         ui.tip(row, &it.rel);
     }
     ui.end_scroll();
+    if let Some(ur) = restore_unit_req {
+        app.bk.pending_compressed_restore = Some((f.id, ur));
+        pick(app, PICK_COMPRESSED_RESTORE);
+    }
 }
 
 /// Abre a árvore de uma pasta que já está no backup.
 fn open_tree(app: &mut App, id: u32) {
     if let Some(f) = app.bk.folders.iter().find(|f| f.id == id) {
-        app.bk.tree = Some(Tree::new(Some(id), f.root.clone(), f.excl.clone()));
+        app.bk.tree = Some(Tree::new(Some(id), f.root.clone(), f.excl.clone(), f.compress_rules.clone()));
     }
 }
 
@@ -1231,6 +1350,102 @@ fn rules(ui: &mut Ui, app: &mut App, v: &FolderView, r: Rect) {
         }
     }
     y += 68.0;
+
+    // 1c. Compactação automática `.tar.lz4` (pasta inteira, modo e retenção).
+    let mut open_tree_from_rules = false;
+    if !f.is_file {
+        ui.c.line(x, y, x + w, y, LINE, 1.0);
+        y += 12.0;
+        ui.title(rect(x, y, w, 22.0), "Compactação .tar.lz4");
+        y += 28.0;
+
+        let root_rule = f.compress_rules.iter().find(|r| r.rel.is_empty()).cloned();
+        let mut whole_lz4 = root_rule.is_some();
+        if ui.switch_tile(
+            "bk-lz4-whole",
+            rect(x, y, w, 58.0),
+            "Comprimir pasta inteira em .tar.lz4",
+            "Empacota todos os arquivos marcados em um único .tar.lz4 rápido antes de enviar",
+            &mut whole_lz4,
+        ) {
+            let mut next = f.compress_rules.clone();
+            next.retain(|r| !r.rel.is_empty());
+            if whole_lz4 {
+                next.insert(
+                    0,
+                    CompressRule {
+                        rel: String::new(),
+                        mode: CompressUpdateMode::ReplaceLatest,
+                    },
+                );
+            }
+            backup::set_compress_rules(f.id, next);
+            app.bk.stale();
+        }
+        y += 66.0;
+
+        if let Some(rule) = root_rule {
+            let mut cur_mode = rule.mode;
+            let is_dated = matches!(cur_mode, CompressUpdateMode::DatedHistory { .. });
+            let keep_cur = match cur_mode {
+                CompressUpdateMode::DatedHistory { keep_last } => keep_last,
+                CompressUpdateMode::ReplaceLatest => 5,
+            };
+
+            let mut mx = x;
+            let m1_w = Ui::pill_chip_w("Substituir");
+            let m2_w = Ui::pill_chip_w("Com data");
+            if ui.pill_chip("bk-lz4-rep", rect(mx, y, m1_w, 28.0), "Substituir", !is_dated, ACCENT) && is_dated {
+                cur_mode = CompressUpdateMode::ReplaceLatest;
+            }
+            mx += m1_w + 6.0;
+            if ui.pill_chip("bk-lz4-dated", rect(mx, y, m2_w, 28.0), "Com data", is_dated, OK) && !is_dated {
+                cur_mode = CompressUpdateMode::DatedHistory { keep_last: keep_cur };
+            }
+            y += 36.0;
+
+            if let CompressUpdateMode::DatedHistory { keep_last } = cur_mode {
+                let ret_lbl_w = (measure("Retenção:", 12.0, Weight::Regular, None).0 + 10.0).max(76.0);
+                ui.label(rect(x, y + 4.0, ret_lbl_w, 20.0), "Retenção:", MUTED);
+                let mut rx = x + ret_lbl_w;
+                let mut ry = y;
+                for (lbl, k) in [("Todos", 0u16), ("Últimos 3", 3), ("Últimos 5", 5), ("Últimos 10", 10)] {
+                    let cw = Ui::pill_chip_w(lbl);
+                    if rx > x && rx + cw > x + w {
+                        rx = x;
+                        ry += 32.0;
+                    }
+                    if ui.pill_chip(&format!("bk-lz4-ret-{k}"), rect(rx, ry, cw, 26.0), lbl, keep_last == k, ACCENT) && keep_last != k {
+                        cur_mode = CompressUpdateMode::DatedHistory { keep_last: k };
+                    }
+                    rx += cw + 6.0;
+                }
+                y = ry + 34.0;
+            }
+
+            if cur_mode != rule.mode {
+                let mut next = f.compress_rules.clone();
+                if let Some(r) = next.iter_mut().find(|r| r.rel.is_empty()) {
+                    r.mode = cur_mode;
+                }
+                backup::set_compress_rules(f.id, next);
+                app.bk.stale();
+            }
+        } else if !f.compress_rules.is_empty() {
+            let n_sub = f.compress_rules.len();
+            let sub_msg = if n_sub == 1 {
+                tr("1 item ou subpasta configurada em .tar.lz4").into_owned()
+            } else {
+                tr(&format!("{n_sub} itens ou subpastas configurados em .tar.lz4")).into_owned()
+            };
+            let btn_w = (measure("Gerenciar na árvore", 12.5, Weight::Regular, None).0 + 22.0).clamp(138.0, 190.0);
+            ui.c.text_fit_raw(rect(x, y + 4.0, (w - btn_w - 10.0).max(80.0), 22.0), &sub_msg, 12.0, TEXT2, Align::Left, Weight::Regular);
+            if ui.button_ex("bk-lz4-tree", rect(x + w - btn_w, y, btn_w, 30.0), "Gerenciar na árvore", false, !v.absent) {
+                open_tree_from_rules = true;
+            }
+            y += 38.0;
+        }
+    }
 
     // 2. Proteção contra exclusões em massa.
     ui.c.line(x, y, x + w, y, LINE, 1.0);
@@ -1457,6 +1672,9 @@ fn rules(ui: &mut Ui, app: &mut App, v: &FolderView, r: Rect) {
         list.remove(i);
         backup::set_excl(f.id, list);
         app.bk.stale();
+    }
+    if open_tree_from_rules {
+        open_tree(app, f.id);
     }
 
     let by = r.bottom() - 52.0;
@@ -1977,7 +2195,7 @@ fn progress(ui: &mut Ui, app: &mut App, s: &Snapshot, r: Rect) {
 pub fn test_fill(d: &mut Data, page: &str) {
     use crate::backup::{ComboResult, Recommendation};
 
-    let folder = |id, name: &str, root: &str, sched| Folder { id, root: root.into(), name: name.into(), rules: Rules::default(), excl: DEFAULT_EXCL.iter().map(|s| s.to_string()).collect(), sched, last: copylist::now(), is_file: false, ignore_build: true, encrypted: false };
+    let folder = |id, name: &str, root: &str, sched| Folder { id, root: root.into(), name: name.into(), rules: Rules::default(), excl: DEFAULT_EXCL.iter().map(|s| s.to_string()).collect(), sched, last: copylist::now(), is_file: false, ignore_build: true, encrypted: false, compress_rules: Vec::new() };
     d.folders = if page == "backup-empty" {
         Vec::new()
     } else {
@@ -1985,14 +2203,15 @@ pub fn test_fill(d: &mut Data, page: &str) {
             folder(1, "Documentos", r"C:\Users\a\Documents", Schedule::Weekly(0b0111110, 20 * 60 + 30)),
             folder(2, "Fotos da viagem com um nome bem comprido", r"D:\Fotos\Fotos da viagem com um nome bem comprido", Schedule::OnChange),
             folder(3, "Projetos", r"E:\Projetos", Schedule::Manual),
-            Folder { id: 4, root: r"C:\Users\a\Desktop\contrato-2026.pdf".into(), name: "contrato-2026.pdf".into(), rules: Rules::default(), excl: Vec::new(), sched: Schedule::OnChange, last: copylist::now(), is_file: true, ignore_build: false, encrypted: false },
+            Folder { id: 4, root: r"C:\Users\a\Desktop\contrato-2026.pdf".into(), name: "contrato-2026.pdf".into(), rules: Rules::default(), excl: Vec::new(), sched: Schedule::OnChange, last: copylist::now(), is_file: true, ignore_build: false, encrypted: false, compress_rules: Vec::new() },
         ]
     };
     let tree = backup_tree::test_tree(page == "backup-tree-add", d.folders.first().map(|f| f.excl.clone()).unwrap_or_default());
     if tree.id.is_some() && !d.folders.is_empty() {
         d.folders[0].excl = tree.excl.clone();
+        d.folders[0].compress_rules = tree.compress_rules.clone();
     }
-    let view = |f: &Folder, absent, n: [usize; 4], skipped| FolderView { id: f.id, name: f.name.clone(), root: f.root.clone(), is_file: f.is_file, absent, both: n[0], local_only: n[1], remote_only: n[2], pending: n[3], skipped, scanned: true, sched: f.sched, next: f.sched.next(f.last), encrypted: f.encrypted };
+    let view = |f: &Folder, absent, n: [usize; 4], skipped| FolderView { id: f.id, name: f.name.clone(), root: f.root.clone(), is_file: f.is_file, absent, both: n[0], local_only: n[1], remote_only: n[2], pending: n[3], skipped, scanned: true, sched: f.sched, next: f.sched.next(f.last), encrypted: f.encrypted, compressed_units: f.compress_rules.len(), };
     let views = if d.folders.is_empty() {
         Vec::new()
     } else {
@@ -2126,6 +2345,7 @@ mod tests {
             is_file,
             ignore_build: !is_file,
             encrypted: false,
+            compress_rules: Vec::new(),
         };
         let list = vec![
             f(1, r"C:\Users\Ana\Docs\Sub", false),

@@ -5022,8 +5022,18 @@ impl FilesHost {
         let _ = std::thread::Builder::new()
             .name("prisma-files-qv-extract".into())
             .spawn(move || {
-                let msg = match archive::extract_archive_all(&src, &dst_dir) {
-                    Ok(n) => format!("Extracted {n} file(s) from {name}"),
+                let _guard = crate::start::power_run::InProcessTransferGuard::begin(&format!(
+                    "Extraindo {name}"
+                ));
+                let msg = match archive::extract_archive_smart(&src, &dst_dir) {
+                    Ok(out) => format!(
+                        "Extracted {} file(s) from {name} into {}",
+                        out.files,
+                        out.extracted_root
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| dst_dir.display().to_string())
+                    ),
                     Err(e) => format!("Extract failed: {e}"),
                 };
                 if let Ok(mut g) = slot.lock() {
@@ -5793,6 +5803,7 @@ impl FilesHost {
                                 *g = Some(msg);
                             }
                             if hwnd_raw != 0 {
+                                // SAFETY: `hwnd_raw` is the live `PrismaFilesWnd` handle; posting `WM_FILES_ASYNC_ACTION_DONE` is thread-safe.
                                 unsafe {
                                     let _ = PostMessageW(
                                         Some(HWND(hwnd_raw as *mut c_void)),
@@ -5923,10 +5934,19 @@ impl FilesHost {
                     return;
                 }
                 let stem = if sources.len() == 1 {
-                    sources[0]
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "Archive".into())
+                    let single = &sources[0];
+                    let is_dir = ctx.selected_is_dir.first().copied().unwrap_or(false);
+                    if is_dir {
+                        single
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "Archive".into())
+                    } else {
+                        single
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "Archive".into())
+                    }
                 } else {
                     ctx.target_dir
                         .file_name()
@@ -5934,11 +5954,14 @@ impl FilesHost {
                         .unwrap_or_else(|| "Archive".into())
                 };
                 let ext = match kind {
+                    CompressTargetKind::TarLz4 => ".tar.lz4",
                     CompressTargetKind::Zip => ".zip",
                     CompressTargetKind::SevenZip => ".7z",
                     CompressTargetKind::TarGz => ".tar.gz",
                 };
                 let dst = context_menu::next_collision_safe_path(&ctx.target_dir, &stem, ext);
+                let dst_dir = ctx.target_dir.clone();
+                let stem_owned = stem.clone();
                 let hwnd_raw = self.hwnd.0 as usize;
                 let slot = std::sync::Arc::clone(&self.sidebar.async_action_notice);
                 let dst_name = dst
@@ -5949,25 +5972,50 @@ impl FilesHost {
                 let _ = std::thread::Builder::new()
                     .name("prisma-ctx-compress".into())
                     .spawn(move || {
-                        let res = match kind {
+                        let _guard = crate::start::power_run::InProcessTransferGuard::begin(
+                            &format!("Compactando {dst_name}"),
+                        );
+                        let msg = match kind {
+                            CompressTargetKind::TarLz4 => {
+                                match archive::create_tar_lz4_archive_unique(
+                                    &sources,
+                                    &dst_dir,
+                                    &stem_owned,
+                                ) {
+                                    Ok(created) => {
+                                        let created_name = created
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or(dst_name);
+                                        format!("Created {created_name}")
+                                    }
+                                    Err(e) => format!("Compression failed: {e}"),
+                                }
+                            }
                             CompressTargetKind::Zip => {
-                                archive::create_zip_multicore(&sources, &dst).map(|_| ())
+                                match archive::create_zip_multicore(&sources, &dst) {
+                                    Ok(_) => format!("Created {dst_name}"),
+                                    Err(e) => format!("Compression failed: {e}"),
+                                }
                             }
                             CompressTargetKind::SevenZip => {
-                                archive::create_7z_archive(&sources, &dst)
+                                match archive::create_7z_archive(&sources, &dst) {
+                                    Ok(()) => format!("Created {dst_name}"),
+                                    Err(e) => format!("Compression failed: {e}"),
+                                }
                             }
                             CompressTargetKind::TarGz => {
-                                archive::create_tar_archive(&sources, &dst, true).map(|_| ())
+                                match archive::create_tar_archive(&sources, &dst, true) {
+                                    Ok(_) => format!("Created {dst_name}"),
+                                    Err(e) => format!("Compression failed: {e}"),
+                                }
                             }
-                        };
-                        let msg = match res {
-                            Ok(()) => format!("Created {dst_name}"),
-                            Err(e) => format!("Compression failed: {e}"),
                         };
                         if let Ok(mut g) = slot.lock() {
                             *g = Some(msg);
                         }
                         if hwnd_raw != 0 {
+                            // SAFETY: `hwnd_raw` is the live `PrismaFilesWnd` handle; posting `WM_FILES_ASYNC_ACTION_DONE` is thread-safe.
                             unsafe {
                                 let _ = PostMessageW(
                                     Some(HWND(hwnd_raw as *mut c_void)),
@@ -5979,6 +6027,55 @@ impl FilesHost {
                         }
                     });
             }
+            ContextAction::ExtractSmart => {
+                let archives: Vec<PathBuf> = ctx
+                    .selected_paths
+                    .iter()
+                    .filter(|p| archive::is_supported_archive_path(p))
+                    .cloned()
+                    .collect();
+                if !archives.is_empty() {
+                    let dst_parent = ctx.target_dir.clone();
+                    let hwnd_raw = self.hwnd.0 as usize;
+                    let slot = std::sync::Arc::clone(&self.sidebar.async_action_notice);
+                    self.set_notice_timed("Extracting archive…");
+                    let _ = std::thread::Builder::new()
+                        .name("prisma-ctx-extract-smart".into())
+                        .spawn(move || {
+                            let _guard = crate::start::power_run::InProcessTransferGuard::begin(
+                                "Extraindo arquivo",
+                            );
+                            let mut total_files = 0usize;
+                            let mut err_msg: Option<String> = None;
+                            for arch in &archives {
+                                match archive::extract_archive_smart(arch, &dst_parent) {
+                                    Ok(out) => total_files += out.files,
+                                    Err(e) => {
+                                        err_msg = Some(format!("Extract failed: {e}"));
+                                        break;
+                                    }
+                                }
+                            }
+                            let msg = err_msg.unwrap_or_else(|| {
+                                format!("Extracted {total_files} item(s)")
+                            });
+                            if let Ok(mut g) = slot.lock() {
+                                *g = Some(msg);
+                            }
+                            if hwnd_raw != 0 {
+                                // SAFETY: `hwnd_raw` is the live `PrismaFilesWnd` handle; posting `WM_FILES_ASYNC_ACTION_DONE` is thread-safe.
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        Some(HWND(hwnd_raw as *mut c_void)),
+                                        WM_FILES_ASYNC_ACTION_DONE,
+                                        WPARAM(12),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                        });
+                }
+            }
             ContextAction::ExtractHere | ContextAction::ExtractToStem => {
                 let to_stem = matches!(action, ContextAction::ExtractToStem);
                 if let Some(arch) = ctx
@@ -5988,11 +6085,9 @@ impl FilesHost {
                     .cloned()
                 {
                     let dst = if to_stem {
-                        let stem = arch
-                            .file_stem()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "Extracted".into());
-                        ctx.target_dir.join(stem)
+                        let stem = archive::archive_stem_clean(&arch);
+                        let stem = if stem.is_empty() { "Extracted" } else { &stem };
+                        context_menu::next_collision_safe_path(&ctx.target_dir, stem, "")
                     } else {
                         ctx.target_dir.clone()
                     };
@@ -6010,6 +6105,7 @@ impl FilesHost {
                                 *g = Some(msg);
                             }
                             if hwnd_raw != 0 {
+                                // SAFETY: `hwnd_raw` is the live `PrismaFilesWnd` handle; posting `WM_FILES_ASYNC_ACTION_DONE` is thread-safe.
                                 unsafe {
                                     let _ = PostMessageW(
                                         Some(HWND(hwnd_raw as *mut c_void)),
@@ -6068,6 +6164,7 @@ impl FilesHost {
                                 *g = Some(msg);
                             }
                             if hwnd_raw != 0 {
+                                // SAFETY: `hwnd_raw` is the live `PrismaFilesWnd` handle; posting `WM_FILES_ASYNC_ACTION_DONE` is thread-safe.
                                 unsafe {
                                     let _ = PostMessageW(
                                         Some(HWND(hwnd_raw as *mut c_void)),

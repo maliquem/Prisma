@@ -381,7 +381,7 @@ impl Index {
     }
 }
 
-fn atomic_replace(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+pub(crate) fn atomic_replace(tmp: &Path, dst: &Path) -> std::io::Result<()> {
     use windows::core::HSTRING;
     use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING};
     let ok = unsafe { MoveFileExW(&HSTRING::from(tmp.as_os_str()), &HSTRING::from(dst.as_os_str()), MOVEFILE_REPLACE_EXISTING) };
