@@ -7,6 +7,7 @@ pub mod bar;
 mod capture;
 mod cfg_bundle;
 mod config;
+pub mod control;
 mod games;
 mod crash;
 mod downloads;

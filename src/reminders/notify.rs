@@ -485,6 +485,9 @@ fn destroy_popup_hwnds(hwnds: Vec<HWND>) {
 }
 
 pub fn show(payload: NotifPayload) {
+    if !payload.preview_only && crate::control::is_dnd_enabled() {
+        return;
+    }
     ensure_class();
     let size = card_size(&payload);
     let total_dur = (payload.duration_secs > 0).then(|| Duration::from_secs(payload.duration_secs as u64));

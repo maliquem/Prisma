@@ -24,13 +24,14 @@ const MAX_PRE_IMPORT_BACKUPS: usize = 3;
 static UNDO_BACKUP_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Sidecars JSON (`<data_dir>/*.json`) mapeados exatamente para a função dona.
-const EXT_JSON_FILES: [(&str, Feature); 12] = [
+const EXT_JSON_FILES: [(&str, Feature); 13] = [
     ("home_ext.json", Feature::General),
     ("widget_ext.json", Feature::General),
     ("shell_theme.json", Feature::General),
     ("files_state.json", Feature::General),
     ("bar_state.json", Feature::General),
     ("start_state.json", Feature::General),
+    ("control_state.json", Feature::General),
     ("shortcuts_ext.json", Feature::Shortcuts),
     ("fullscreen_ext.json", Feature::Fullscreen),
     ("mic_ext.json", Feature::SoundEq),
@@ -1276,6 +1277,13 @@ fn adapt_ext_json(file_name: &str, raw: &[u8], index: &ProgramIndex, report: &mu
             }
             Err(_) => false,
         },
+        "control_state.json" => match serde_json::from_value::<crate::control::state::ControlState>(val.clone()) {
+            Ok(st) => {
+                val = serde_json::to_value(st.sanitized()).ok()?;
+                true
+            }
+            Err(_) => false,
+        },
         "shortcuts_ext.json" => serde_json::from_value::<crate::sys::quick::ShortcutsExt>(val.clone()).is_ok(),
         "fullscreen_ext.json" => serde_json::from_value::<crate::sys::fullscreen::FullscreenExtConfig>(val.clone()).is_ok(),
         "mic_ext.json" => serde_json::from_value::<crate::sys::audio::MicExtConfig>(val.clone()).is_ok(),
@@ -2492,6 +2500,14 @@ mod tests {
             serde_json::to_vec_pretty(&start_st).unwrap(),
         )
         .unwrap();
+        let mut ctrl_st = crate::control::state::ControlState::default();
+        ctrl_st.dnd_enabled = true;
+        ctrl_st.night_light_kelvin = 3600;
+        std::fs::write(
+            dirs.data.join("control_state.json"),
+            serde_json::to_vec_pretty(&ctrl_st).unwrap(),
+        )
+        .unwrap();
         std::fs::write(
             dirs.data.join("shortcuts_ext.json"),
             r#"{"version":1,"run_opts":{"d:\\old\\7zfm.exe":{"args":"\"D:\\Old\\7zFM.exe\" --flag","working_dir":"","window_mode":1,"quake_toggle":false}}}"#,
@@ -2543,6 +2559,9 @@ mod tests {
         assert_eq!(start_after.grid_columns, 7);
         assert_eq!(start_after.all_apps_view, crate::start::state::AllAppsViewMode::Categories);
         assert_eq!(start_after.run_history, vec!["wt.exe".to_string()]);
+        let ctrl_after = crate::control::state::ControlState::load_from(&dirs_dst.data.join("control_state.json"));
+        assert!(ctrl_after.dnd_enabled);
+        assert_eq!(ctrl_after.night_light_kelvin, 3600);
 
         // Desfaz a última importação -> restaura estado local exato e remove sidecars novos.
         undo_last_import_in(&mut dst, &dirs_dst).unwrap();

@@ -1,8 +1,8 @@
 # Plano: Prisma Shell, Barra de Tarefas e Gerenciador de Arquivos (Paridade 100%)
 
 Serve para: guiar a arquitetura, o roteiro técnico em 8 fases e o checklist de paridade 100% (Windows 11 + WinRust + recursos exclusivos do Prisma) para transformar o Prisma em substituto progressivo, modular e ultraleve do Shell, da Barra de Tarefas e do Explorador de Arquivos em Rust puro (`Direct2D` / `DirectComposition`).
-Estado (2026-12-29): **Fases 1, 2, 3, 4 (core 6.1–6.7, 6.10), 5 e 6 concluídas** (`51/69` itens no checklist mestre: `8/9` Módulo 1 em `src/shell/` + `9/9` Módulo 2 em `src/start/` + `6/6` Módulo 5 em `src/bar/{tray.rs,native_tray.rs,island.rs}` + `8/10` Módulo 6 em `src/bar/{mod.rs,state.rs,appbar.rs,windows.rs,preview.rs,jumplist.rs,render.rs,qa.rs}` + `10/11` Módulo 7 e `10/10` Módulo 8 em `src/files/`); itens `6.8`–`6.9` (Fase 8) e Fases 7–8 pendentes.
-Próximo passo: iniciar a **Fase 7** (Área de Controle, Calendário & Central de Notificações).
+Estado (2026-12-29): **Fases 1, 2, 3, 4 (core 6.1–6.7, 6.10), 5, 6 e 7A concluídas** (`61/69` itens no checklist mestre: `8/9` Módulo 1 em `src/shell/` + `9/9` Módulo 2 em `src/start/` + `10/10` Módulo 3 em `src/control/` + `6/6` Módulo 5 em `src/bar/{tray.rs,native_tray.rs,island.rs}` + `8/10` Módulo 6 em `src/bar/{mod.rs,state.rs,appbar.rs,windows.rs,preview.rs,jumplist.rs,render.rs,qa.rs}` + `10/11` Módulo 7 e `10/10` Módulo 8 em `src/files/`); itens `6.8`–`6.9` (Fase 8), Módulo 4 (Fase 7B) e Fase 8 pendentes.
+Próximo passo: iniciar a **Fase 7B** (Calendário, Relógio & Central de Notificações — Módulo 4).
 
 ---
 
@@ -87,18 +87,18 @@ Legenda de origem: `[Win11]` = paridade nativa com o Windows 11 · `[WinRust]` =
 - [x] **2.8** `[WinRust]` `[Prisma]` Calculadora/conversor inline e comandos operacionais diretos (`kill`, `:porta`) na caixa de busca.
 - [x] **2.9** `[Win11]` `[WinRust]` Modo Executar `Win+R` integrado com histórico persistido, autocompletar por `Tab` e `Ctrl+Shift+Enter` elevado como Administrador.
 
-### Módulo 3 — Área de Controle, Áudio/Surround & Mídia (`0/10`)
+### Módulo 3 — Área de Controle, Áudio/Surround & Mídia (`10/10`)
 
-- [ ] **3.1** `[Win11]` `[WinRust]` Grade fluida de Configurações Rápidas sem truncamento de rótulos + editor para adicionar/reordenar/ocultar blocos.
-- [ ] **3.2** `[Win11]` Subpainel inline de Rede (`Wi-Fi`, `Ethernet` e perfis `VPN`) sem precisar abrir as Configurações do Windows.
-- [ ] **3.3** `[Win11]` `[Prisma]` Subpainel inline de Bluetooth com conectar/desconectar dispositivos pareados e leitura real de bateria `%` (inclusive controles via `pads.rs`).
-- [ ] **3.4** `[Win11]` Conjunto completo de blocos nativos: Modo Avião, Economia de Energia, Luz Noturna (+ temperatura em Kelvin), Ponto de Acesso Móvel, Projetar (`Win+P`), Legendas ao Vivo, Acessibilidade, Transmitir (`Win+K`), Compartilhamento por Proximidade, alternância Tema Claro/Escuro do Windows e Não Perturbe.
-- [ ] **3.5** `[Win11]` `[Prisma]` Controle de Volume Mestre + seletor de dispositivo de saída + Mixer inline de volume e roteamento por aplicativo (`audio.rs`).
-- [ ] **3.6** `[Win11]` `[Prisma]` Controle deslizante de Brilho Híbrido (painel interno + monitores externos DDC/CI + equilíbrio SDR-em-HDR) e alternância `HDR10` (`hdr.rs`).
-- [ ] **3.7** `[Prisma]` Botão ao vivo de `Surround DTS 5.1` e seletor rápido de perfil do `Equalizador 5.1/Estéreo` (`eq.rs`).
-- [ ] **3.8** `[Prisma]` Seletor de Plano de Energia / Modo Jogo, ação `Otimizar RAM` com leitura real em MB liberados e alternância da `Tela Virtual (VDD)`.
-- [ ] **3.9** `[Win11]` Cartão completo de mídia `SMTC` com arte do álbum, metadados e barra de progresso clicável (seek).
-- [ ] **3.10** `[Win11]` `[Prisma]` Rodapé com bateria do sistema e periféricos, atalho `Configurações (Win+I)` e acesso direto às configurações da Barra.
+- [x] **3.1** `[Win11]` `[WinRust]` Grade fluida de Configurações Rápidas sem truncamento de rótulos + editor para adicionar/reordenar/ocultar blocos.
+- [x] **3.2** `[Win11]` Subpainel inline de Rede (`Wi-Fi`, `Ethernet` e perfis `VPN`) sem precisar abrir as Configurações do Windows.
+- [x] **3.3** `[Win11]` `[Prisma]` Subpainel inline de Bluetooth com conectar/desconectar dispositivos pareados e leitura real de bateria `%` (inclusive controles via `pads.rs`).
+- [x] **3.4** `[Win11]` Conjunto completo de blocos nativos: Modo Avião, Economia de Energia, Luz Noturna (+ temperatura em Kelvin), Ponto de Acesso Móvel, Projetar (`Win+P`), Legendas ao Vivo, Acessibilidade, Transmitir (`Win+K`), Compartilhamento por Proximidade, alternância Tema Claro/Escuro do Windows e Não Perturbe.
+- [x] **3.5** `[Win11]` `[Prisma]` Controle de Volume Mestre + seletor de dispositivo de saída + Mixer inline de volume e roteamento por aplicativo (`audio.rs`).
+- [x] **3.6** `[Win11]` `[Prisma]` Controle deslizante de Brilho Híbrido (painel interno + monitores externos DDC/CI + equilíbrio SDR-em-HDR) e alternância `HDR10` (`hdr.rs`).
+- [x] **3.7** `[Prisma]` Botão ao vivo de `Surround DTS 5.1` e seletor rápido de perfil do `Equalizador 5.1/Estéreo` (`eq.rs`).
+- [x] **3.8** `[Prisma]` Seletor de Plano de Energia / Modo Jogo, ação `Otimizar RAM` com leitura real em MB liberados e alternância da `Tela Virtual (VDD)`.
+- [x] **3.9** `[Win11]` Cartão completo de mídia `SMTC` com arte do álbum, metadados e barra de progresso clicável (seek).
+- [x] **3.10** `[Win11]` `[Prisma]` Rodapé com bateria do sistema e periféricos, atalho `Configurações (Win+I)` e acesso direto às configurações da Barra.
 
 ### Módulo 4 — Calendário, Relógio, Lembretes & Notificações (`0/4`)
 

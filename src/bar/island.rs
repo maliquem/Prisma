@@ -348,6 +348,9 @@ pub struct SmtcSnapshot {
     pub can_prev: bool,
     pub can_play_pause: bool,
     pub can_next: bool,
+    pub can_seek: bool,
+    pub position_secs: u64,
+    pub duration_secs: u64,
     pub thumbnail: Option<WindowIconRgba>,
     pub rev: u64,
 }
@@ -365,6 +368,7 @@ pub enum SmtcCommand {
     Previous,
     TogglePlayPause,
     Next,
+    SeekSecs(u64),
 }
 
 struct SmtcSharedState {
@@ -571,6 +575,23 @@ fn query_smtc_session(
         .as_ref()
         .and_then(|c| c.IsNextEnabled().ok())
         .unwrap_or(true);
+    let can_seek = controls
+        .as_ref()
+        .and_then(|c| c.IsPlaybackPositionEnabled().ok())
+        .unwrap_or(false);
+
+    let (position_secs, duration_secs) = session
+        .GetTimelineProperties()
+        .ok()
+        .map(|tl| {
+            let start = tl.StartTime().map(|t| t.Duration).unwrap_or(0).max(0);
+            let end = tl.EndTime().map(|t| t.Duration).unwrap_or(0).max(start);
+            let pos = tl.Position().map(|t| t.Duration).unwrap_or(start).clamp(start, end);
+            let pos_s = ((pos - start) / 10_000_000) as u64;
+            let dur_s = ((end - start) / 10_000_000) as u64;
+            (pos_s, dur_s)
+        })
+        .unwrap_or((0, 0));
 
     let app_id = session
         .SourceAppUserModelId()
@@ -649,6 +670,9 @@ fn query_smtc_session(
         can_prev,
         can_play_pause,
         can_next,
+        can_seek,
+        position_secs,
+        duration_secs,
         thumbnail: last_thumb.clone(),
         rev: 0,
     })
@@ -697,6 +721,16 @@ fn smtc_worker_loop(shared: Arc<SmtcSharedState>, rx: mpsc::Receiver<SmtcCommand
                         SmtcCommand::Previous => session.TrySkipPreviousAsync().ok(),
                         SmtcCommand::TogglePlayPause => session.TryTogglePlayPauseAsync().ok(),
                         SmtcCommand::Next => session.TrySkipNextAsync().ok(),
+                        SmtcCommand::SeekSecs(secs) => {
+                            let start_ticks = session
+                                .GetTimelineProperties()
+                                .ok()
+                                .and_then(|tl| tl.StartTime().ok())
+                                .map(|t| t.Duration)
+                                .unwrap_or(0);
+                            let req = start_ticks.saturating_add((secs as i64).saturating_mul(10_000_000));
+                            session.TryChangePlaybackPositionAsync(req).ok()
+                        }
                     };
                     if let Some(op) = op {
                         let _ = op.join();
@@ -729,6 +763,9 @@ fn smtc_worker_loop(shared: Arc<SmtcSharedState>, rx: mpsc::Receiver<SmtcCommand
                     || guard.can_prev != next_snap.can_prev
                     || guard.can_play_pause != next_snap.can_play_pause
                     || guard.can_next != next_snap.can_next
+                    || guard.can_seek != next_snap.can_seek
+                    || guard.position_secs != next_snap.position_secs
+                    || guard.duration_secs != next_snap.duration_secs
                     || guard.thumbnail.is_some() != next_snap.thumbnail.is_some();
                 if changed {
                     rev = rev.wrapping_add(1).max(1);

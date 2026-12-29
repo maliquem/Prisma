@@ -34,6 +34,7 @@ pub const CLASS_ISLAND_WND: &str = "PrismaIslandWnd";
 pub const CLASS_START_WND: &str = "PrismaStartWnd";
 pub const CLASS_SEARCH_WND: &str = "PrismaSearchWnd";
 pub const CLASS_RUN_WND: &str = "PrismaRunWnd";
+pub const CLASS_CONTROL_WND: &str = "PrismaControlWnd";
 pub const CLASS_FILES_WND: &str = "PrismaFilesWnd";
 #[allow(dead_code)]
 pub const CLASS_HUB_WND: &str = "PrismaHub";
@@ -561,6 +562,7 @@ pub fn notify_shell_windows(seq: u64) -> usize {
                 || name == w!("PrismaStartWnd").as_wide()
                 || name == w!("PrismaSearchWnd").as_wide()
                 || name == w!("PrismaRunWnd").as_wide()
+                || name == w!("PrismaControlWnd").as_wide()
                 || name == w!("PrismaFilesWnd").as_wide()
                 || name == w!("PrismaHub").as_wide()
             {

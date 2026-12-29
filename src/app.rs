@@ -76,6 +76,14 @@ pub(crate) const WM_EQ_OUT: u32 = WM_APP + 102;
 pub(crate) const WM_EQ_DONE: u32 = WM_APP + 103;
 /// Saída padrão de áudio mudou: reavalia o perfil de EQ do jogo aberto.
 pub const WM_EQ_DEVICE: u32 = WM_APP + 114;
+/// Pedidos cross-process da Área de Controle para alternar Surround DTS / Tela Virtual no processo dono do Hub.
+pub const WM_CONTROL_SURROUND_TOGGLE: u32 = WM_APP + 115;
+pub const WM_CONTROL_VDD_TOGGLE: u32 = WM_APP + 116;
+
+static CONTROL_VDD_GUARD: std::sync::Mutex<Option<crate::sys::vdd::Virtual>> =
+    std::sync::Mutex::new(None);
+static CONTROL_VDD_BUSY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 /// Escolher o .exe de um lugar do radial; WPARAM é o lugar.
 pub(crate) const WM_PICK_RADIAL: u32 = WM_APP + 97;
 /// Página Cópias: escolher arquivos (0), pastas (1) ou o destino (2) da lista aberta.
@@ -1324,6 +1332,9 @@ pub fn shutdown() {
         capture::set_paused(false);
         a.stop_engine();
         a.report.window_closed();
+        if let Ok(mut g) = CONTROL_VDD_GUARD.lock() {
+            *g = None;
+        }
         a.cfg.save();
         a.usage.save();
         crate::sys::index::flush();
@@ -5513,6 +5524,87 @@ unsafe extern "system" fn hub_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                     a.log("não consegui reiniciar o Explorer");
                 }
             });
+            LRESULT(0)
+        }
+        WM_CONTROL_SURROUND_TOGGLE => {
+            with(|a| {
+                let hwnd_raw = h.0 as isize;
+                if crate::sys::surround::is_active() {
+                    crate::sys::surround::stop_async(
+                        true,
+                        "Surround DTS 5.1 desligado — saída anterior restaurada",
+                        hwnd_raw,
+                    );
+                } else if !crate::sys::surround::is_transitioning() {
+                    let hdmi_id = if !a.cfg.surround_out.is_empty() {
+                        a.cfg.surround_out.clone()
+                    } else {
+                        crate::sys::audio::devices(false)
+                            .into_iter()
+                            .find(|d| {
+                                let nl = d.name.to_ascii_lowercase();
+                                !nl.contains("cable")
+                                    && (nl.contains("hdmi")
+                                        || nl.contains("avr")
+                                        || nl.contains("denon")
+                                        || nl.contains("lg")
+                                        || nl.contains("samsung")
+                                        || nl.contains("sony"))
+                            })
+                            .map(|d| d.id)
+                            .unwrap_or_default()
+                    };
+                    if hdmi_id.is_empty() {
+                        a.toast.info("Escolha a saída HDMI do Surround no Prisma");
+                    } else {
+                        let (eq_name, eq_prof) =
+                            crate::sys::surround::resolve_eq_for_app(a, &hdmi_id);
+                        crate::sys::surround::start_async(
+                            hdmi_id,
+                            a.cfg.surround_eq,
+                            a.cfg.surround_rear_db,
+                            eq_name,
+                            eq_prof,
+                            hwnd_raw,
+                        );
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_CONTROL_VDD_TOGGLE => {
+            if !CONTROL_VDD_BUSY.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                let _ = std::thread::Builder::new()
+                    .name("prisma-hub-vdd".into())
+                    .spawn(|| {
+                        let was_active = {
+                            let mut g = CONTROL_VDD_GUARD
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            let taken = g.take().is_some();
+                            if !taken && crate::sys::vdd::monitor().is_some() {
+                                crate::sys::vdd::restore();
+                                true
+                            } else {
+                                taken
+                            }
+                        };
+                        if !was_active {
+                            if crate::sys::vdd::present() {
+                                let vdd = crate::sys::vdd::Virtual::start(
+                                    1920, 1080, 60, false, false,
+                                );
+                                if let Some(v) = vdd {
+                                    let mut g = CONTROL_VDD_GUARD
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    *g = Some(v);
+                                }
+                            }
+                        }
+                        CONTROL_VDD_BUSY.store(false, std::sync::atomic::Ordering::Release);
+                    });
+            }
             LRESULT(0)
         }
         WM_UPDATED => {

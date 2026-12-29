@@ -97,6 +97,7 @@ use crate::bar::windows::{
     TestModeController, WindowEventSubscriptions, WindowTracker, MAX_TASKBAR_COPYDATA_BYTES,
     TASKBAR_COPYDATA_MAGIC, WM_APP_BAR_MIDDLE_DRAG_HOP, WM_APP_BAR_WINEVENT,
 };
+use crate::control::{ControlCenterPopup, ControlSubView};
 use crate::shell::comp::{
     apply_window_backdrop, enable_per_monitor_dpi_v2, probe_direct_composition_available,
     ShellSurface,
@@ -614,6 +615,7 @@ struct BarLiveHost {
     tray_tooltip: TrayTooltipPopup,
     usb_eject_popup: UsbEjectMenuPopup,
     start_popup: StartMenuPopup,
+    control_popup: Option<ControlCenterPopup>,
     island: Option<PrismaIsland>,
     shell_tray_host: Option<ShellTrayHostWindow>,
     tray_drag: TrayDragState,
@@ -621,6 +623,7 @@ struct BarLiveHost {
     overflow_anchor_instance: usize,
     usb_eject_anchor_instance: usize,
     start_anchor_instance: usize,
+    control_anchor_instance: usize,
     last_interacted_tray_instance: usize,
     tray_dblclk_pending: bool,
     pending_tray_tooltip: Option<(usize, TrayStripHit)>,
@@ -683,6 +686,9 @@ impl BarLiveHost {
         let _ = self.usb_eject_popup.paint(&self.pal_flyout, corner as f32);
         self.start_popup
             .invalidate_for_theme(&self.pal_flyout, corner, seq);
+        if let Some(ctrl) = &mut self.control_popup {
+            ctrl.apply_theme(&self.pal_flyout, corner, seq);
+        }
         if let Some(island) = &mut self.island {
             island.invalidate_for_theme(&self.pal_flyout, corner, seq);
         }
@@ -712,6 +718,11 @@ impl BarLiveHost {
         }
         if !self.start_popup.hwnd().0.is_null() {
             own.push(self.start_popup.hwnd().0 as isize);
+        }
+        if let Some(ctrl) = &self.control_popup {
+            if !ctrl.hwnd().0.is_null() {
+                own.push(ctrl.hwnd().0 as isize);
+            }
         }
         if let Some(island) = &self.island {
             if !island.hwnd().0.is_null() {
@@ -1078,6 +1089,9 @@ impl BarLiveHost {
         self.preview.hide();
         self.jumplist.hide();
         self.usb_eject_popup.hide();
+        if let Some(ctrl) = &mut self.control_popup {
+            ctrl.hide();
+        }
         self.tray_tooltip.hide(&self.runtime.tray_host);
         self.overflow_anchor_instance = inst_idx;
         self.refresh_tray_partition();
@@ -1102,6 +1116,9 @@ impl BarLiveHost {
         self.preview.hide();
         self.jumplist.hide();
         self.overflow_drawer.hide();
+        if let Some(ctrl) = &mut self.control_popup {
+            ctrl.hide();
+        }
         self.tray_tooltip.hide(&self.runtime.tray_host);
         self.usb_eject_anchor_instance = inst_idx;
         let snap = self.runtime.native_tray.snapshot();
@@ -1238,6 +1255,28 @@ impl BarLiveHost {
                             let dpi = inst.monitor.dpi;
                             self.toggle_usb_eject_popup(idx, anchor, mon, edge, dpi);
                         }
+                        return;
+                    }
+                    if b == NativeTrayButton::Left
+                        && matches!(
+                            module,
+                            NativeTrayModuleId::Network
+                                | NativeTrayModuleId::Sound
+                                | NativeTrayModuleId::Battery
+                        )
+                    {
+                        let idx = self
+                            .runtime
+                            .instances
+                            .iter()
+                            .position(|i| i.monitor.monitor_rect.contains_point(screen_x, screen_y))
+                            .unwrap_or_else(|| self.primary_instance_index());
+                        let sub = if *module == NativeTrayModuleId::Network {
+                            ControlSubView::Network
+                        } else {
+                            ControlSubView::None
+                        };
+                        self.toggle_control_center_popup(idx, sub);
                         return;
                     }
                     let fg = (!self.last_external_fg_hwnd.0.is_null())
@@ -1540,8 +1579,10 @@ impl BarLiveHost {
             self.start_popup.is_visible() && self.start_anchor_instance == inst_idx;
         inst.hold_flags.preview_flyout_open = self.preview.is_visible();
         inst.hold_flags.jump_list_open = self.jumplist.is_visible();
-        inst.hold_flags.overflow_drawer_open =
-            self.overflow_drawer.is_visible() || self.usb_eject_popup.is_visible();
+        inst.hold_flags.overflow_drawer_open = self.overflow_drawer.is_visible()
+            || self.usb_eject_popup.is_visible()
+            || (self.control_popup.as_ref().is_some_and(|c| c.is_visible())
+                && self.control_anchor_instance == inst_idx);
         inst.hold_flags.drag_active = inst.drag_target_slot.is_some()
             || inst.drag_reorder.dragging
             || self.tray_drag.dragging;
@@ -1584,6 +1625,65 @@ impl BarLiveHost {
         }
     }
 
+    fn toggle_control_center_popup(&mut self, inst_idx: usize, initial_subview: ControlSubView) {
+        if self.runtime.game_focus.is_frozen() {
+            return;
+        }
+        let prev_anchor = self.control_anchor_instance;
+        let was_visible = self.control_popup.as_ref().is_some_and(|c| c.is_visible());
+        if was_visible && prev_anchor == inst_idx {
+            if let Some(ctrl) = &mut self.control_popup {
+                ctrl.hide();
+            }
+            self.update_auto_hide_for(inst_idx);
+            self.paint_bar(inst_idx);
+            return;
+        }
+        self.preview.hide();
+        self.jumplist.hide();
+        self.overflow_drawer.hide();
+        self.usb_eject_popup.hide();
+        if self.start_popup.is_visible() {
+            self.start_popup.hide();
+        }
+        self.tray_tooltip.hide(&self.runtime.tray_host);
+
+        let Some((anchor_screen, monitor, edge)) = self.runtime.instances.get(inst_idx).map(|inst| {
+            let tray_rect = inst
+                .cached_layout
+                .as_ref()
+                .map(|l| l.tray_rect)
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| RectPx::from_xywh(inst.monitor.monitor_rect.width() - 160, 0, 140, 44));
+            let anchor = inst.client_to_screen_rect(tray_rect);
+            let edge = self.runtime.state.effective_edge(&inst.monitor.device_name);
+            (anchor, inst.monitor.clone(), edge)
+        }) else {
+            return;
+        };
+
+        self.control_anchor_instance = inst_idx;
+        let pal = self.pal_flyout;
+        let corner = self.theme.metrics.corner_radius_dip;
+        let seq = self.last_theme_seq;
+        if let Some(ctrl) = &mut self.control_popup {
+            ctrl.show_anchored(
+                anchor_screen,
+                &monitor,
+                edge,
+                &pal,
+                corner,
+                seq,
+                initial_subview,
+            );
+        }
+        if prev_anchor != inst_idx {
+            self.update_auto_hide_for(prev_anchor);
+        }
+        self.update_auto_hide_for(inst_idx);
+        self.paint_all_bars();
+    }
+
     fn toggle_start_menu(&mut self, inst_idx: usize) {
         if self.runtime.game_focus.is_frozen() {
             return;
@@ -1599,6 +1699,9 @@ impl BarLiveHost {
         self.jumplist.hide();
         self.overflow_drawer.hide();
         self.usb_eject_popup.hide();
+        if let Some(ctrl) = &mut self.control_popup {
+            ctrl.hide();
+        }
         self.tray_tooltip.hide(&self.runtime.tray_host);
 
         let Some((anchor_screen, monitor, edge)) = self.runtime.instances.get(inst_idx).map(|inst| {
@@ -1969,6 +2072,7 @@ impl BarLiveHost {
                 || fg == self.tray_tooltip.hwnd()
                 || fg == self.usb_eject_popup.hwnd()
                 || fg == self.start_popup.hwnd()
+                || self.control_popup.as_ref().is_some_and(|c| c.hwnd() == fg)
                 || self.island.as_ref().is_some_and(|isl| isl.hwnd() == fg);
             if !is_own {
                 self.last_external_fg_hwnd = fg;
@@ -1986,6 +2090,9 @@ impl BarLiveHost {
             }
             self.start_popup
                 .set_frozen(st.frozen, &self.pal_flyout, corner);
+            if let Some(ctrl) = &mut self.control_popup {
+                ctrl.set_frozen(st.frozen);
+            }
             if let Some(island) = &mut self.island {
                 island.set_frozen(st.frozen, &self.pal_flyout, corner);
             }
@@ -2011,8 +2118,14 @@ impl BarLiveHost {
         self.jumplist.hide();
         self.overflow_drawer.hide();
         self.usb_eject_popup.hide();
+        if let Some(ctrl) = &mut self.control_popup {
+            ctrl.hide();
+        }
         self.tray_tooltip.hide(&self.runtime.tray_host);
         self.start_popup.shutdown();
+        if let Some(mut ctrl) = self.control_popup.take() {
+            ctrl.shutdown();
+        }
         if let Some(island) = &mut self.island {
             island.shutdown();
         }
@@ -2555,12 +2668,16 @@ unsafe extern "system" fn bar_wnd_proc(
                     }
                     BarHitTarget::AppSlot(slot_idx) => {
                         host.overflow_drawer.hide();
+                        if let Some(cp) = &mut host.control_popup {
+                            cp.hide();
+                        }
                         if host.start_popup.is_visible() {
                             host.start_popup.hide();
                             let sa = host.start_anchor_instance;
                             host.update_auto_hide_for(sa);
                             host.paint_bar(sa);
                         }
+                        host.update_auto_hide_for(idx);
                         deferred_sys_menu =
                             host.handle_slot_click(idx, slot_idx, SlotMouseButton::Left);
                     }
@@ -2607,7 +2724,9 @@ unsafe extern "system" fn bar_wnd_proc(
                                     );
                                 }
                             }
-                            TrayStripHit::None => {}
+                            TrayStripHit::None => {
+                                host.toggle_control_center_popup(idx, ControlSubView::None);
+                            }
                         }
                     }
                     BarHitTarget::TestModeConfirm => {
@@ -2625,12 +2744,16 @@ unsafe extern "system" fn bar_wnd_proc(
                         host.preview.hide();
                         host.jumplist.hide();
                         host.overflow_drawer.hide();
+                        if let Some(cp) = &mut host.control_popup {
+                            cp.hide();
+                        }
                         if host.start_popup.is_visible() {
                             host.start_popup.hide();
                             let sa = host.start_anchor_instance;
                             host.update_auto_hide_for(sa);
                             host.paint_bar(sa);
                         }
+                        host.update_auto_hide_for(idx);
                     }
                 }
                 if let Some((bar_h, tgt_h, sx, sy)) = deferred_sys_menu {
@@ -3814,6 +3937,7 @@ pub fn run_bar_host() -> i32 {
         tray_tooltip: TrayTooltipPopup::new_headless(),
         usb_eject_popup: UsbEjectMenuPopup::new_headless(),
         start_popup: StartMenuPopup::new_headless(),
+        control_popup: None,
         island: None,
         shell_tray_host: None,
         tray_drag: TrayDragState::default(),
@@ -3821,6 +3945,7 @@ pub fn run_bar_host() -> i32 {
         overflow_anchor_instance: 0,
         usb_eject_anchor_instance: 0,
         start_anchor_instance: 0,
+        control_anchor_instance: 0,
         last_interacted_tray_instance: 0,
         tray_dblclk_pending: false,
         pending_tray_tooltip: None,
@@ -3858,6 +3983,12 @@ pub fn run_bar_host() -> i32 {
         host.tray_tooltip = TrayTooltipPopup::create_live(None, self_ptr);
         host.usb_eject_popup = UsbEjectMenuPopup::create_live(Some(usb_eject_wnd_proc), self_ptr);
         host.start_popup = StartMenuPopup::create_live(Some(start_wnd_proc), self_ptr, dcomp_ok);
+        host.control_popup = Some(ControlCenterPopup::new(
+            &host.pal_flyout,
+            host.theme.metrics.corner_radius_dip,
+            host.last_theme_seq,
+            dcomp_ok,
+        ));
         ensure_mft_index_active();
         if host.runtime.state.island_config.enabled {
             if let Some(prim) = host

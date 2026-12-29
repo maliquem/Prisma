@@ -7030,3 +7030,84 @@ Extrair	Extract
 Extrair .tar.lz4	Extract .tar.lz4
 Compactando {}	Compressing {}
 Extraindo {}	Extracting {}
+Rede e Wi-Fi	Network & Wi-Fi
+Bluetooth	Bluetooth
+Modo Avião	Airplane Mode
+Economia	Energy Saver
+Luz Noturna	Night Light
+Ponto Móvel	Mobile Hotspot
+Projetar	Project
+Legendas	Live Captions
+Acessível	Accessibility
+Transmitir	Cast
+Proximidade	Nearby Share
+Tema Claro	Light Theme
+Não Perturbe	Do Not Disturb
+Surround DTS	Surround DTS
+HDR10	HDR10
+Tela Virtual	Virtual Screen
+Modo Jogo	Game Mode
+Somente tela do PC	PC screen only
+Duplicar	Duplicate
+Estender	Extend
+Somente segunda tela	Second screen only
+Alto Contraste	High Contrast
+Narrador	Narrator
+Lupa	Magnifier
+Teclas de Aderência	Sticky Keys
+Desligado	Off
+Meus aparelhos	My devices only
+Todos perto	Everyone nearby
+‹ Voltar	‹ Back
+Área de Controle	Control Center
+Acessibilidade	Accessibility
+Mixer e Saídas	Mixer & Outputs
+Surround, EQ e Energia	Surround, EQ & Power
+Editar blocos	Edit tiles
+Concluir	Done
+Rádio Wi-Fi	Wi-Fi Radio
+Ausente	Unavailable
+Ligado	On
+Cabo desconectado	Cable unplugged
+Nenhum adaptador Wi-Fi ativo	No active Wi-Fi adapter
+Nenhuma rede Wi-Fi encontrada	No Wi-Fi networks found
+Conectar	Connect
+Desconectar	Disconnect
+Nenhum perfil VPN configurado	No VPN profiles configured
+Rádio Bluetooth	Bluetooth Radio
+Nenhum dispositivo Bluetooth pareado	No paired Bluetooth devices
+Ligada	On
+Desligada	Off
+Dispositivo de Saída	Output Device
+Mixer por Aplicativo	Per-App Mixer
+Nenhum aplicativo reproduzindo áudio	No active audio sessions
+Padrão	Default
+Saída	Output
+Perfis do Equalizador 5.1 / Estéreo	Equalizer 5.1 / Stereo Profiles
+Sem perfis salvos para esta saída	No saved profiles for this output
+Planos de Energia	Power Plans
+Modo Jogo do Windows: Ligado	Windows Game Mode: On
+Modo Jogo do Windows: Desligado	Windows Game Mode: Off
+Reorganizar ou ocultar blocos	Reorder or hide quick tiles
+Restaurar	Reset
+Visível	Visible
+Oculto	Hidden
+Mixer ›	Mixer ›
+Branco SDR	SDR White
+Surround DTS 5.1	Surround DTS 5.1
+Equalizador ›	Equalizer ›
+Plano Energia	Power Plan
+Limpando...	Cleaning...
+Otimizar RAM	Optimize RAM
+VDD Ativa	VDD Active
+Nenhuma mídia reproduzindo	No media playing
+Configurações	Settings
+Ajustes da Barra	Bar Settings
+Não foi possível alterar o modo de projeção	Could not change projection mode
+HDR não disponível nesta tela	HDR not available on this display
+Escolha a saída HDMI do Surround no Prisma	Select Surround HDMI output in Prisma
+RAM liberada: +{} MB ({} -> {} MB)	RAM freed: +{} MB ({} -> {} MB)
+Não foi possível ligar a Tela Virtual	Could not enable Virtual Display
+Tela Virtual não instalada — abra Prisma	Virtual Display not installed — open Prisma
+
+DTS 5.1 (<28ms)	DTS 5.1 (<28ms)

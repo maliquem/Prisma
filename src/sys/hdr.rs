@@ -716,7 +716,7 @@ pub(crate) fn decode_color_info2(value: u32, mode: u32) -> (u32, bool, bool, boo
     (mode, hdr_support, hdr_user_enabled, acm_supported, acm_active, limited_by_policy)
 }
 
-fn screens() -> Vec<Screen> {
+pub fn screens() -> Vec<Screen> {
     let mut out = Vec::new();
     let reported = windows_light();
     unsafe {

@@ -892,6 +892,9 @@ pub fn run_bar_qa_capture(out_dir: &Path) -> i32 {
             can_prev: true,
             can_play_pause: true,
             can_next: true,
+            can_seek: true,
+            position_secs: 72,
+            duration_secs: 215,
             thumbnail: Some(make_synthetic_album_art()),
             rev: 1,
         };

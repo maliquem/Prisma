@@ -53,10 +53,13 @@ pub enum ShellCli {
     Start,
     Search,
     Run,
+    Control,
     BarSmokeTest,
     BarQaCapture(PathBuf),
     StartSmokeTest,
     StartQaCapture(PathBuf),
+    ControlSmokeTest,
+    ControlQaCapture(PathBuf),
     Files {
         path: Option<PathBuf>,
         select: bool,
@@ -136,6 +139,16 @@ where
             }
         }
     }
+    if items.iter().any(|a| a == "--control-smoke-test") {
+        return Some(ShellCli::ControlSmokeTest);
+    }
+    for a in &items {
+        if let Some(dir) = a.strip_prefix("--control-qa-capture=") {
+            if !dir.is_empty() {
+                return Some(ShellCli::ControlQaCapture(PathBuf::from(dir)));
+            }
+        }
+    }
     if items.iter().any(|a| a == "--files-smoke-test") {
         return Some(ShellCli::FilesSmokeTest);
     }
@@ -160,6 +173,9 @@ where
     }
     if items.iter().any(|a| a == "--run") {
         return Some(ShellCli::Run);
+    }
+    if items.iter().any(|a| a == "--control") {
+        return Some(ShellCli::Control);
     }
     for a in &items {
         if let Some(raw) = a.strip_prefix("--compress-lz4=") {
@@ -194,6 +210,8 @@ pub fn run_args() -> Option<i32> {
         ShellCli::BarQaCapture(dir) => crate::bar::run_bar_qa_capture(&dir),
         ShellCli::StartSmokeTest => crate::start::run_start_smoke_test(),
         ShellCli::StartQaCapture(dir) => crate::start::run_start_qa_capture(&dir),
+        ShellCli::ControlSmokeTest => crate::control::run_control_smoke_test(),
+        ShellCli::ControlQaCapture(dir) => crate::control::run_control_qa_capture(&dir),
         ShellCli::FilesSmokeTest => crate::files::run_files_smoke_test(),
         ShellCli::FilesQaCapture(dir) => crate::files::run_files_qa_capture(&dir),
         ShellCli::Bar => crate::bar::run_bar_host(),
@@ -201,6 +219,7 @@ pub fn run_args() -> Option<i32> {
         ShellCli::Start => crate::start::run_start_window(),
         ShellCli::Search => crate::start::run_search_window(),
         ShellCli::Run => crate::start::run_run_window(),
+        ShellCli::Control => crate::control::run_control_window(),
         ShellCli::Files {
             path,
             select,
@@ -531,6 +550,12 @@ mod tests {
         assert_eq!(parse_args(["--start"]), Some(ShellCli::Start));
         assert_eq!(parse_args(["--search"]), Some(ShellCli::Search));
         assert_eq!(parse_args(["--run"]), Some(ShellCli::Run));
+        assert_eq!(parse_args(["--control"]), Some(ShellCli::Control));
+        assert_eq!(parse_args(["--control-smoke-test"]), Some(ShellCli::ControlSmokeTest));
+        assert_eq!(
+            parse_args(["--control-qa-capture=C:\\temp\\ctrl_qa"]),
+            Some(ShellCli::ControlQaCapture(PathBuf::from(r"C:\temp\ctrl_qa")))
+        );
         assert_eq!(parse_args(["--bar-smoke-test"]), Some(ShellCli::BarSmokeTest));
         assert_eq!(
             parse_args(["--bar-qa-capture=C:\\temp\\bar_qa"]),
