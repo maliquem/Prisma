@@ -530,7 +530,7 @@ pub fn telemetry() -> SurroundTelemetry {
         hdmi_dma_ms: dma_ms,
         ring_fill_ms: ring_ms,
         encode_us,
-        total_pc_out_ms: codec_ms + dma_ms + ring_ms.min(20.0),
+        total_pc_out_ms: dma_ms + ring_ms.max(codec_ms),
         underruns: s.stats.underruns.load(Ordering::Relaxed)
             + s.stats.in_underruns.load(Ordering::Relaxed),
         drift_trims: s.stats.drift_trims.load(Ordering::Relaxed),

@@ -93,6 +93,42 @@ fn pct(v: &mut [f64], p: f64) -> f64 {
     v[((v.len() - 1) as f64 * p).round() as usize]
 }
 
+/// Mantém janelas visíveis do Medidor (`PrismaMeter`) acima do overlay `PrismaShader`.
+fn raise_prisma_meters() {
+    // SAFETY: `FindWindowExW`, `IsWindowVisible`, and `SetWindowPos` only inspect/reorder
+    // top-level HWNDs on the current desktop; `SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE` prevents
+    // cross-thread deadlocks or focus stealing when elevating `PrismaMeter`.
+    unsafe {
+        let mut found = [HWND::default(); 8];
+        let mut count = 0usize;
+        let mut prev = None;
+        while count < found.len() {
+            let Ok(m) = FindWindowExW(None, prev, w!("PrismaMeter"), PCWSTR::null()) else {
+                break;
+            };
+            if m.is_invalid() || prev == Some(m) {
+                break;
+            }
+            if IsWindowVisible(m).as_bool() {
+                found[count] = m;
+                count += 1;
+            }
+            prev = Some(m);
+        }
+        for &m in &found[..count] {
+            let _ = SetWindowPos(
+                m,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            );
+        }
+    }
+}
+
 /// Cor sólida para a linha divisória de comparação A/B (0 texturas extras, 0 VRAM dedicada).
 pub(crate) const PS_SOLID: &str = r#"
 cbuffer C : register(b0) { float4 col; };
@@ -446,6 +482,7 @@ fn run(path: &Path) -> Res<()> {
                 pos = (at, w, h);
                 shown = true;
                 menu.raise();
+                raise_prisma_meters();
             }
             let ((raw_tex, raw_srv), (src_tex, srv)) = (raw.as_ref().unwrap(), src.as_ref().unwrap());
             let bx = D3D11_BOX { left: crop.left as u32, top: crop.top as u32, front: 0, right: crop.right as u32, bottom: crop.bottom as u32, back: 1 };

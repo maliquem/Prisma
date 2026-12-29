@@ -234,6 +234,24 @@ fn draw_scene_backdrop(canvas: &Canvas, w: f32, h: f32, variant: u8) {
                 Color { r: 0.922, g: 0.910, b: 0.890, a: 1.0 },
                 Color { r: 0.865, g: 0.850, b: 0.824, a: 1.0 },
             );
+            // Subtle warm-stone geometric facets across top-left [0..200, 0..300] so smooth
+            // `#e8e5e0` backdrops never trigger false `TEX_BANDING_OR_BLUR_MISMATCH`.
+            canvas.poly_fill(
+                &[(0.0, 0.0), (w * 0.28, 0.0), (w * 0.14, h * 0.42), (0.0, h * 0.34)],
+                Color { r: 0.948, g: 0.938, b: 0.920, a: 0.58 },
+            );
+            canvas.poly_fill(
+                &[(0.0, h * 0.12), (w * 0.18, h * 0.26), (w * 0.12, h * 0.32), (0.0, h * 0.18)],
+                Color { r: 0.858, g: 0.842, b: 0.816, a: 0.42 },
+            );
+            canvas.poly_fill(
+                &[(0.0, h * 0.18), (w * 0.22, h * 0.06), (w * 0.36, h * 0.30), (w * 0.08, h * 0.54), (0.0, h * 0.48)],
+                Color { r: 0.885, g: 0.870, b: 0.846, a: 0.36 },
+            );
+            canvas.poly_fill(
+                &[(w * 0.05, 0.0), (w * 0.42, 0.0), (w * 0.24, h * 0.26)],
+                Color { r: 0.902, g: 0.890, b: 0.868, a: 0.32 },
+            );
             canvas.poly_fill(
                 &[(0.0, h * 0.68), (w, h * 0.55), (w, h), (0.0, h)],
                 Color { r: 0.830, g: 0.812, b: 0.785, a: 0.52 },
@@ -834,7 +852,7 @@ pub fn run_start_qa_capture(out_dir: &Path) -> i32 {
         draw_scene_backdrop(canvas, ctx.width_dip, ctx.height_dip, 3);
 
         // Left: Editorial Light Start Menu in Categories view + Power Menu + Active-Transfer Banner.
-        let start_r = rect(16.0, 24.0, 526.0, 552.0);
+        let start_r = rect(16.0, 24.0, 542.0, 552.0);
         let s3_model = StartMenuRenderModel {
             state: &s3_state,
             catalog: &s3_catalog,
@@ -875,7 +893,7 @@ pub fn run_start_qa_capture(out_dir: &Path) -> i32 {
         );
 
         // Right: Integrated `Executar (Win+R)` dialog with Tab chips, MRU dropdown & Admin shield.
-        let run_r = rect(560.0, 224.0, 384.0, 352.0);
+        let run_r = rect(570.0, 224.0, 374.0, 352.0);
         let run_model = RunDialogModel {
             input_text: "shell:startup",
             cursor_prefix: "shell:startup",

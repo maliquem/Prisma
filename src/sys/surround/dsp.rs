@@ -651,11 +651,13 @@ pub enum PopStatus {
     Underrun,
 }
 
-/// Output-clock-master EMA drift controller (`>= 200 ppm` authority, 16-sample crossfade).
+/// Output-clock-master EMA drift controller (`>= 200 ppm` authority, 16-sample crossfade,
+/// plus 1-block fast catch-up whenever ring backlog exceeds `max_latency_frames`).
 pub struct DriftController {
     block_size: usize,
     target_frames: f64,
     deadband_frames: f64,
+    max_latency_frames: usize,
     ema_fill: f64,
     ema_initialized: bool,
     high_streak: u32,
@@ -678,6 +680,10 @@ impl DriftController {
         let margin = margin_frames.max(64);
         let target = block_size.saturating_add(margin) as f64;
         let deadband = ((block_size / 4).max(32)).min(margin / 2) as f64;
+        let max_latency_frames = block_size
+            .saturating_mul(2)
+            .saturating_add(128)
+            .max(block_size.saturating_add(margin).saturating_add(64));
         let streak_threshold =
             ((0.30 * TARGET_SAMPLE_RATE as f64 / block_size as f64).round() as u32).clamp(4, 32);
         let cooldown_streak =
@@ -687,6 +693,7 @@ impl DriftController {
             block_size,
             target_frames: target,
             deadband_frames: deadband,
+            max_latency_frames,
             ema_fill: target,
             ema_initialized: false,
             high_streak: 0,
@@ -702,6 +709,7 @@ impl DriftController {
     }
 
     #[inline]
+    #[allow(dead_code)]
     pub fn ema_fill_frames(&self) -> f64 {
         self.ema_fill
     }
@@ -709,6 +717,41 @@ impl DriftController {
     pub fn pop_block(&mut self, consumer: &mut PcmConsumer, out: &mut [[f32; 6]]) -> PopStatus {
         assert_eq!(out.len(), self.block_size);
         let avail = consumer.available();
+        if avail > self.max_latency_frames {
+            // Fast 1-block latency catch-up: drain startup or stall backlog back down to target
+            // immediately while crossfading the first 32 frames from the old head into live audio.
+            let keep = (self.target_frames as usize).max(self.block_size);
+            let drop_frames = avail.saturating_sub(keep);
+            let xf = 32usize.min(self.block_size / 4);
+            let mut head_xf = [[0.0f32; 6]; 32];
+            let got_xf = consumer.pop_slice(&mut head_xf[..xf]);
+            consumer.skip(drop_frames.saturating_sub(got_xf));
+            let got = consumer.pop_slice(out);
+            if got < self.block_size {
+                for slot in out.iter_mut().skip(got) {
+                    *slot = [0.0; 6];
+                }
+            }
+            let blend = got_xf.min(got);
+            if blend > 0 {
+                let inv_blend = 1.0 / blend as f32;
+                for i in 0..blend {
+                    let w = (i as f32 + 0.5) * inv_blend;
+                    let a = head_xf[i];
+                    let b = out[i];
+                    for c in 0..6 {
+                        out[i][c] = a[c] * (1.0 - w) + b[c] * w;
+                    }
+                }
+            }
+            self.last_frame = out[self.block_size - 1];
+            self.ema_fill = (consumer.available() + got) as f64;
+            self.ema_initialized = true;
+            self.high_streak = 0;
+            self.low_streak = 0;
+            self.trim_count += 1;
+            return PopStatus::Trimmed;
+        }
         if !self.ema_initialized {
             self.ema_fill = avail as f64;
             self.ema_initialized = true;
@@ -1109,5 +1152,56 @@ mod tests {
         }
         assert_eq!(steady_underruns, 0, "480-vs-512 underrun limit cycle detected");
         assert!(dc.underrun_count <= 2, "unexpected startup underruns: {}", dc.underrun_count);
+    }
+
+    #[test]
+    fn drift_controller_fast_catches_up_250ms_backlog_in_one_block() {
+        let (mut tx, mut rx) = pcm_ring(16_384);
+        let mut dc = DriftController::new(512, 192);
+        let total = 12_500usize;
+        let mut sine = Vec::with_capacity(total);
+        for i in 0..total {
+            let phase = (i as f32) * (2.0 * std::f32::consts::PI * 440.0 / TARGET_SAMPLE_RATE as f32);
+            let s = phase.sin() * 0.6;
+            sine.push([s, -s, s * 0.5, 0.0, s * 0.25, -s * 0.25]);
+        }
+        assert_eq!(tx.push_slice(&sine), total);
+
+        let mut out = [[0.0f32; 6]; 512];
+        let status = dc.pop_block(&mut rx, &mut out);
+        assert_eq!(status, PopStatus::Trimmed);
+        assert_eq!(dc.trim_count, 1);
+        assert!(
+            rx.available() <= 704,
+            "expected <= 704 frames (< 15 ms) remaining after 1 block, got {}",
+            rx.available()
+        );
+        assert_eq!(dc.ema_fill_frames(), (rx.available() + 512) as f64);
+        // Verify smooth crossfade: start tracks old head (near 0.0), tail matches live sine,
+        // and no harsh single-sample discontinuity exceeds bounded step across the 32-sample blend.
+        assert!((out[0][0] - sine[0][0]).abs() < 0.05, "first sample should stay near old head: {}", out[0][0]);
+        let live_start = total - 704;
+        assert!(
+            (out[32][0] - sine[live_start + 32][0]).abs() < 1e-6,
+            "post-crossfade sample must be live audio"
+        );
+        let mut max_step = 0.0f32;
+        for i in 1..40 {
+            let step = (out[i][0] - out[i - 1][0]).abs();
+            if step > max_step {
+                max_step = step;
+            }
+        }
+        assert!(max_step < 0.15, "crossfade discontinuity too large: max_step={max_step}");
+
+        // Steady-state at avail = 640 (inside deadband) after catch-up must NOT trigger spurious pads.
+        let need_to_640 = 640usize.saturating_sub(rx.available());
+        assert_eq!(tx.push_slice(&vec![[0.1f32; 6]; need_to_640]), need_to_640);
+        for _ in 0..40 {
+            let st = dc.pop_block(&mut rx, &mut out);
+            assert_eq!(st, PopStatus::Normal, "spurious drift action after fast catch-up: {st:?}");
+            assert_eq!(tx.push_slice(&[[0.1f32; 6]; 512]), 512);
+        }
+        assert_eq!(dc.pad_count, 0, "must not fire spurious pads after catch-up");
     }
 }

@@ -779,76 +779,55 @@ fn run_cable_loopback_capture(
     };
 
     // 2. Open direct LOOPBACK capture on CABLE Input (prefer EVENTCALLBACK, fallback to 1ms timer).
-    let cap_client: IAudioClient = match unsafe { dev.Activate(CLSCTX_ALL, None) } {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = ready_tx.send(Err(format!("Loopback Activate: {e}")));
-            return;
+    let init_event_loopback = |dur: i64| -> Option<IAudioClient> {
+        // SAFETY: `dev` is a valid activated `IMMDevice` on this MTA worker thread.
+        let c: IAudioClient = unsafe { dev.Activate(CLSCTX_ALL, None) }.ok()?;
+        // SAFETY: `mix_ptr` points to a valid `WAVEFORMATEX` kept alive by `MixGuard` for this scope.
+        let init_ok = unsafe {
+            c.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                dur,
+                0,
+                mix_ptr,
+                None,
+            )
+        }
+        .is_ok();
+        // SAFETY: `event` is a valid auto-reset Win32 `HANDLE` owned by `EventGuard` for this function.
+        if init_ok && unsafe { c.SetEventHandle(event) }.is_ok() {
+            Some(c)
+        } else {
+            None
         }
     };
 
-    let (cap_client, use_event) = match unsafe {
-        cap_client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-            200_000,
-            0,
-            mix_ptr,
-            None,
-        )
-    } {
-        Ok(()) => {
-            if unsafe { cap_client.SetEventHandle(event) }.is_ok() {
-                (cap_client, true)
-            } else {
-                drop(cap_client);
-                let c2: IAudioClient = match unsafe { dev.Activate(CLSCTX_ALL, None) } {
-                    Ok(c) => c,
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(format!("Loopback retry Activate: {e}")));
-                        return;
-                    }
-                };
-                if let Err(e) = unsafe {
-                    c2.Initialize(
-                        AUDCLNT_SHAREMODE_SHARED,
-                        AUDCLNT_STREAMFLAGS_LOOPBACK,
-                        200_000,
-                        0,
-                        mix_ptr,
-                        None,
-                    )
-                } {
-                    let _ = ready_tx.send(Err(format!("Loopback fallback Initialize: {e}")));
-                    return;
-                }
-                (c2, false)
-            }
-        }
-        Err(_) => {
-            drop(cap_client);
-            let c2: IAudioClient = match unsafe { dev.Activate(CLSCTX_ALL, None) } {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = ready_tx.send(Err(format!("Loopback fallback Activate: {e}")));
-                    return;
-                }
-            };
-            if let Err(e) = unsafe {
-                c2.Initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
-                    AUDCLNT_STREAMFLAGS_LOOPBACK,
-                    200_000,
-                    0,
-                    mix_ptr,
-                    None,
-                )
-            } {
-                let _ = ready_tx.send(Err(format!("Loopback fallback Initialize: {e}")));
+    let (cap_client, use_event) = if let Some(c) = init_event_loopback(0).or_else(|| init_event_loopback(100_000)) {
+        (c, true)
+    } else {
+        // SAFETY: `dev` is a valid activated `IMMDevice` on this MTA worker thread.
+        let c2: IAudioClient = match unsafe { dev.Activate(CLSCTX_ALL, None) } {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = ready_tx.send(Err(format!("Loopback fallback Activate: {e}")));
                 return;
             }
-            (c2, false)
+        };
+        // SAFETY: `mix_ptr` points to a valid `WAVEFORMATEX` kept alive by `MixGuard` for this scope.
+        if let Err(e) = unsafe {
+            c2.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK,
+                100_000,
+                0,
+                mix_ptr,
+                None,
+            )
+        } {
+            let _ = ready_tx.send(Err(format!("Loopback fallback Initialize: {e}")));
+            return;
         }
+        (c2, false)
     };
 
     let _timer_res = if !use_event { Some(TimerResGuard::enter_1ms()) } else { None };
@@ -1123,6 +1102,12 @@ impl BridgeSession {
                     let _ = push_iec_bytes_to_fifo(&iec_buf, &mut iec_tx);
                 }
 
+                // Flush startup capture backlog accumulated while HDMI/encoder initialized.
+                let startup_avail = pcm_rx.available();
+                if startup_avail > 640 {
+                    pcm_rx.skip(startup_avail - 640);
+                }
+
                 while !enc_stop.load(Ordering::Relaxed) {
                     let iec_queued = iec_tx.capacity() - iec_tx.free_space();
                     if iec_queued >= iec_high_water {
@@ -1158,8 +1143,11 @@ impl BridgeSession {
                     enc_ema_us = if blocks_done == 0 { us } else { enc_ema_us * 0.9 + us * 0.1 };
                     blocks_done += 1;
 
-                    let fill_ms = drift.ema_fill_frames() * 1000.0 / TARGET_SAMPLE_RATE as f64;
-                    enc_stats.ring_fill_us.store((fill_ms * 1000.0).round() as u32, Ordering::Relaxed);
+                    let iec_queued_now = iec_tx.capacity() - iec_tx.free_space();
+                    let ring_fill_us = ((pcm_rx.available() + iec_queued_now) as f64 * 1_000_000.0
+                        / TARGET_SAMPLE_RATE as f64)
+                        .round() as u32;
+                    enc_stats.ring_fill_us.store(ring_fill_us, Ordering::Relaxed);
                     enc_stats.encode_us_x10.store((enc_ema_us * 10.0).round() as u32, Ordering::Relaxed);
                     enc_stats.in_underruns.store(drift.underrun_count, Ordering::Relaxed);
                     enc_stats.drift_trims.store(drift.trim_count, Ordering::Relaxed);

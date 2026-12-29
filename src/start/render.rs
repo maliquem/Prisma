@@ -919,9 +919,9 @@ fn draw_vector_icon(canvas: &Canvas, r: Rect, icon: StartVectorIcon, color: Colo
             );
         }
         StartVectorIcon::Power => {
-            canvas.arc_span(cx, cy + s * 0.04, s * 0.34, 42.0, 180.0, color, stroke);
-            canvas.arc_span(cx, cy + s * 0.04, s * 0.34, 180.0, 318.0, color, stroke);
-            canvas.line(cx, y + s * 0.14, cx, cy + s * 0.02, color, stroke);
+            canvas.arc_span(cx, cy + s * 0.05, s * 0.34, 42.0, 180.0, color, stroke);
+            canvas.arc_span(cx, cy + s * 0.05, s * 0.34, 180.0, 318.0, color, stroke);
+            canvas.line(cx, y + s * 0.14, cx, cy - s * 0.10, color, stroke);
         }
         StartVectorIcon::Lock => {
             canvas.round_line(
@@ -1303,6 +1303,95 @@ fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
     out
 }
 
+/// Draws a centered label on 1 line when it fits within `r.w`, or cleanly wrapped onto
+/// up to 2 centered lines at UTF-8 whitespace boundaries with zero heap allocations
+/// (delegating exact pixel-width ellipsis trimming to DirectWrite inside `canvas.text_raw`).
+fn draw_two_line_centered_label(
+    canvas: &Canvas,
+    r: Rect,
+    text: &str,
+    size: f32,
+    color: Color,
+    weight: Weight,
+) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || r.w <= 4.0 || r.h <= 4.0 {
+        return;
+    }
+    let line_h = (size + 3.0).max(12.0);
+    let two_line_h = line_h * 2.0 - 1.0;
+    if measure_raw(trimmed, size, weight) <= r.w || r.h < two_line_h {
+        canvas.text_fit_raw(
+            rect(r.x, r.y + ((r.h - line_h) * 0.25).max(0.0), r.w, line_h),
+            trimmed,
+            size,
+            color,
+            Align::Center,
+            weight,
+        );
+        return;
+    }
+
+    // Scan UTF-8 whitespace runs without heap allocation to pick the split minimizing max line width.
+    let mut best_pair: Option<(&str, &str)> = None;
+    let mut best_max_w = f32::MAX;
+    let mut iter = trimmed.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
+        if !ch.is_whitespace() {
+            continue;
+        }
+        let ws_start = idx;
+        let mut ws_end = idx + ch.len_utf8();
+        while let Some(&(next_idx, next_ch)) = iter.peek() {
+            if next_ch.is_whitespace() {
+                ws_end = next_idx + next_ch.len_utf8();
+                iter.next();
+            } else {
+                break;
+            }
+        }
+        let l1 = &trimmed[..ws_start];
+        let l2 = &trimmed[ws_end..];
+        if l1.is_empty() || l2.is_empty() {
+            continue;
+        }
+        let worst = measure_raw(l1, size, weight).max(measure_raw(l2, size, weight));
+        if worst < best_max_w {
+            best_max_w = worst;
+            best_pair = Some((l1, l2));
+        }
+    }
+
+    if let Some((l1, l2)) = best_pair {
+        let top_y = r.y;
+        canvas.text_raw(
+            rect(r.x, top_y, r.w, line_h),
+            l1,
+            size,
+            color,
+            Align::Center,
+            weight,
+        );
+        canvas.text_raw(
+            rect(r.x, top_y + line_h - 1.0, r.w, line_h),
+            l2,
+            size,
+            color,
+            Align::Center,
+            weight,
+        );
+    } else {
+        canvas.text_raw(
+            rect(r.x, r.y + ((r.h - line_h) * 0.25).max(0.0), r.w, line_h),
+            trimmed,
+            size,
+            color,
+            Align::Center,
+            weight,
+        );
+    }
+}
+
 fn draw_line_edit_box(
     canvas: &Canvas,
     box_r: Rect,
@@ -1660,7 +1749,7 @@ pub fn draw_start_menu_frame<'a>(
                         r: 0.0,
                         g: 0.0,
                         b: 0.0,
-                        a: if palette.is_dark { 0.64 } else { 0.20 },
+                        a: if palette.is_dark { 0.78 } else { 0.28 },
                     },
                 );
                 draw_start_folder_popover(
@@ -1680,13 +1769,17 @@ pub fn draw_start_menu_frame<'a>(
     // 9. Power Menu Popover + Active-Transfer Warning / Confirmation Card.
     if model.power_menu_open {
         canvas.round(
-            rect(bounds.x + 2.0, bounds.y + 2.0, bounds.w - 4.0, bounds.h - footer_h - 2.0),
-            corner_radius_dip,
-            Color {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: if palette.is_dark { 0.36 } else { 0.12 },
+            rect(
+                bounds.x + 2.0,
+                content_r.y - 4.0,
+                bounds.w - 4.0,
+                (footer_r.y - content_r.y + 2.0).max(40.0),
+            ),
+            10.0,
+            if palette.is_dark {
+                Color { r: 0.0, g: 0.0, b: 0.0, a: 0.62 }
+            } else {
+                Color { r: 0.08, g: 0.10, b: 0.14, a: 0.22 }
             },
         );
         draw_start_power_popover(canvas, bounds, footer_r, model, palette, &mut layout);
@@ -1805,7 +1898,7 @@ fn draw_start_pinned_header(
         rect(pill_r.x - 58.0, header_r.y + 4.0, 52.0, 18.0),
         "Colunas",
         11.0,
-        palette.muted,
+        palette.text2,
         Align::Right,
         Weight::Regular,
     );
@@ -2220,7 +2313,7 @@ fn draw_start_all_apps_categories<'a>(
         let sub_cols = 3usize;
         let sub_gap = 6.0;
         let sub_w = ((cr.w - 20.0 - sub_gap * (sub_cols - 1) as f32) / sub_cols as f32).max(46.0);
-        let sub_h = ((cr.h - 40.0) * 0.5).clamp(42.0, 50.0);
+        let sub_h = ((cr.h - 38.0) * 0.5).clamp(43.0, 65.0);
 
         for (ai, app) in bucket.apps.iter().take(6).enumerate() {
             let sc = ai % sub_cols;
@@ -2242,7 +2335,7 @@ fn draw_start_all_apps_categories<'a>(
                     canvas.round_line(ar, 7.0, palette.accent, 1.5);
                 }
             }
-            let ico_sz = if sub_h < 46.0 { 22.0 } else { 24.0 };
+            let ico_sz = if sub_h < 50.0 { 22.0 } else { 24.0 };
             draw_app_icon_or_glyph(
                 canvas,
                 rect(ar.x + (ar.w - ico_sz) * 0.5, ar.y + 3.0, ico_sz, ico_sz),
@@ -2251,12 +2344,17 @@ fn draw_start_all_apps_categories<'a>(
                 palette,
                 hot,
             );
-            canvas.text_fit_raw(
-                rect(ar.x + 2.0, ar.y + ico_sz + 5.0, ar.w - 4.0, 15.0),
-                &truncate_ellipsis(&app.entry.display_name, 11),
+            draw_two_line_centered_label(
+                canvas,
+                rect(
+                    ar.x + 2.0,
+                    ar.y + ico_sz + 5.0,
+                    ar.w - 4.0,
+                    (ar.h - ico_sz - 7.0).max(16.0),
+                ),
+                &app.entry.display_name,
                 10.0,
-                palette.text2,
-                Align::Center,
+                palette.text,
                 Weight::Regular,
             );
             layout.hits.push(StartHitBox { rect: ar, target });
@@ -2609,9 +2707,9 @@ fn draw_start_footer(
         Weight::Semibold,
     );
     canvas.text_raw(
-        rect(user_r.x + 38.0, user_r.y + 8.0, user_r.w - 44.0, 18.0),
+        rect(user_r.x + 38.0, user_r.y + 9.0, user_r.w - 44.0, 16.0),
         &truncate_ellipsis(&model.user.display_name, 22),
-        12.5,
+        12.0,
         palette.text,
         Align::Left,
         Weight::Regular,
@@ -2622,7 +2720,7 @@ fn draw_start_footer(
     });
 
     // Power Button on the right.
-    let pow_w = 102.0;
+    let pow_w = 108.0;
     let pow_r = rect(footer_r.right() - pow_w - 14.0, footer_r.y + 8.0, pow_w, 32.0);
     let pow_hot = model.power_menu_open
         || model.hovered == StartHitTarget::PowerButton
@@ -2653,14 +2751,15 @@ fn draw_start_footer(
     } else {
         palette.text
     };
+    let pow_ico = 12.0;
     draw_vector_icon(
         canvas,
-        rect(pow_r.x + 10.0, pow_r.y + 9.0, 14.0, 14.0),
+        rect(pow_r.x + 12.0, pow_r.y + (pow_r.h - pow_ico) * 0.5, pow_ico, pow_ico),
         StartVectorIcon::Power,
         pow_fg,
     );
     canvas.text_raw(
-        rect(pow_r.x + 32.0, pow_r.y + 8.0, pow_w - 38.0, 16.0),
+        rect(pow_r.x + 34.0, pow_r.y + 8.0, pow_w - 40.0, 16.0),
         "Energia",
         12.0,
         pow_fg,
@@ -2676,12 +2775,12 @@ fn draw_start_footer(
     if let Some(warn) = model.active_transfer {
         let avail_w = (pow_r.x - user_r.right() - 16.0).min(224.0);
         if avail_w >= 110.0 {
-            let badge_r = rect(pow_r.x - avail_w - 10.0, footer_r.y + 8.0, avail_w, 32.0);
+            let badge_r = rect(pow_r.x - avail_w - 10.0, footer_r.y + 7.0, avail_w, 34.0);
             canvas.round(badge_r, 8.0, palette.warn.alpha(0.16));
             canvas.round_line(badge_r, 8.0, palette.warn.alpha(0.55), 1.0);
             draw_vector_icon(
                 canvas,
-                rect(badge_r.x + 8.0, badge_r.y + 9.0, 14.0, 14.0),
+                rect(badge_r.x + 8.0, badge_r.y + 10.0, 14.0, 14.0),
                 StartVectorIcon::WarningTriangle,
                 palette.warn,
             );
@@ -2691,16 +2790,16 @@ fn draw_start_footer(
                 .unwrap_or_default();
             let text = format!("{}{pct_str}", active_transfer_badge_pt_br(warn.kind));
             canvas.text_fit_raw(
-                rect(badge_r.x + 28.0, badge_r.y + 4.0, badge_r.w - 36.0, 16.0),
+                rect(badge_r.x + 28.0, badge_r.y + 7.5, badge_r.w - 36.0, 14.0),
                 &text,
                 10.5,
                 palette.text,
                 Align::Left,
-                Weight::Semibold,
+                Weight::Regular,
             );
-            // Thin tabular progress bar along lower edge of badge.
+            // Thin tabular progress bar along lower edge of badge with >= 7 DIP separation.
             let prog = warn.progress.unwrap_or(0.5).clamp(0.05, 1.0);
-            let track = rect(badge_r.x + 28.0, badge_r.bottom() - 5.0, badge_r.w - 38.0, 2.5);
+            let track = rect(badge_r.x + 28.0, badge_r.bottom() - 5.5, badge_r.w - 38.0, 2.0);
             canvas.round(track, 1.25, palette.border);
             canvas.round(
                 rect(track.x, track.y, (track.w * prog).max(6.0), track.h),
@@ -2883,22 +2982,28 @@ fn draw_start_power_popover(
     layout: &mut StartLayout,
 ) {
     let has_confirm = model.power_state.pending.is_some();
-    let pop_w = if has_confirm { 296.0 } else { 226.0 };
-    let rows_h = PowerAction::ALL.len() as f32 * 30.0;
-    let confirm_h = if has_confirm { 108.0 } else { 0.0 };
-    let pop_h = rows_h + confirm_h + 18.0;
+    let pop_w = if has_confirm { 244.0 } else { 216.0 };
+    let row_step = 26.0;
+    let rows_h = PowerAction::ALL.len() as f32 * row_step;
+    let confirm_h = if has_confirm { 106.0 } else { 0.0 };
+    let pop_h = rows_h + confirm_h + 14.0;
     let pop_x = (bounds.right() - pop_w - 14.0).max(bounds.x + 12.0);
     let pop_y = (footer_r.y - pop_h - 6.0).max(bounds.y + 12.0);
     let pop_r = rect(pop_x, pop_y, pop_w, pop_h);
     layout.power_popover_rect = Some(pop_r);
 
     canvas.round(
-        rect(pop_r.x + 2.0, pop_r.y + 6.0, pop_r.w, pop_r.h),
+        rect(pop_r.x + 3.0, pop_r.y + 7.0, pop_r.w, pop_r.h),
         12.0,
-        Color { r: 0.0, g: 0.0, b: 0.0, a: if palette.is_dark { 0.52 } else { 0.18 } },
+        Color { r: 0.0, g: 0.0, b: 0.0, a: if palette.is_dark { 0.56 } else { 0.24 } },
     );
     canvas.round(pop_r, 11.0, opaque_popover_surface(palette));
-    canvas.round_line(pop_r, 11.0, palette.border, 1.0);
+    canvas.round_line(
+        pop_r,
+        11.0,
+        if palette.is_dark { palette.border } else { palette.accent.alpha(0.35) },
+        1.2,
+    );
 
     let mut y = pop_r.y + 8.0;
 
@@ -2915,7 +3020,7 @@ fn draw_start_power_popover(
 
         draw_vector_icon(
             canvas,
-            rect(card_r.x + 9.0, card_r.y + 9.0, 15.0, 15.0),
+            rect(card_r.x + 8.0, card_r.y + 9.0, 14.0, 14.0),
             StartVectorIcon::WarningTriangle,
             accent_c,
         );
@@ -2939,16 +3044,16 @@ fn draw_start_power_popover(
             format!("Confirmar {} agora?", pending.action.label_pt_br().to_lowercase())
         };
         canvas.text_wrap_raw(
-            rect(card_r.x + 29.0, card_r.y + 8.0, card_r.w - 37.0, 52.0),
+            rect(card_r.x + 28.0, card_r.y + 7.0, card_r.w - 35.0, 56.0),
             &msg,
-            11.0,
+            10.0,
             palette.text,
             Weight::Regular,
         );
 
         let btn_w = (card_r.w - 26.0) * 0.5;
-        let cancel_r = rect(card_r.x + 10.0, card_r.bottom() - 30.0, btn_w, 22.0);
-        let ok_r = rect(cancel_r.right() + 6.0, card_r.bottom() - 30.0, btn_w, 22.0);
+        let cancel_r = rect(card_r.x + 10.0, card_r.bottom() - 29.0, btn_w, 22.0);
+        let ok_r = rect(cancel_r.right() + 6.0, card_r.bottom() - 29.0, btn_w, 22.0);
         canvas.round(
             cancel_r,
             6.0,
@@ -2962,7 +3067,7 @@ fn draw_start_power_popover(
         canvas.text_raw(
             rect(cancel_r.x, cancel_r.y + 3.0, cancel_r.w, 16.0),
             "Cancelar",
-            11.0,
+            10.5,
             palette.text,
             Align::Center,
             Weight::Regular,
@@ -2976,7 +3081,7 @@ fn draw_start_power_popover(
         canvas.text_raw(
             rect(ok_r.x, ok_r.y + 3.0, ok_r.w, 16.0),
             "Confirmar",
-            11.0,
+            10.5,
             Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
             Align::Center,
             Weight::Semibold,
@@ -2986,11 +3091,11 @@ fn draw_start_power_popover(
             target: StartHitTarget::PowerConfirmAccept,
         });
 
-        y += 106.0;
+        y += 104.0;
     }
 
     for (idx, &act) in PowerAction::ALL.iter().enumerate() {
-        let rr = rect(pop_r.x + 6.0, y, pop_r.w - 12.0, 28.0);
+        let rr = rect(pop_r.x + 6.0, y, pop_r.w - 12.0, 24.0);
         let disabled = act == PowerAction::RestartToUefiBios && !model.uefi_available;
         let is_selected = model
             .power_state
@@ -3016,14 +3121,14 @@ fn draw_start_power_popover(
         };
         draw_vector_icon(
             canvas,
-            rect(rr.x + 8.0, rr.y + 6.5, 14.0, 14.0),
+            rect(rr.x + 8.0, rr.y + 5.0, 14.0, 14.0),
             power_action_icon(act),
             if disabled { fg } else { palette.text2 },
         );
         canvas.text_raw(
-            rect(rr.x + 28.0, rr.y + 5.5, rr.w - 34.0, 17.0),
+            rect(rr.x + 28.0, rr.y + 4.0, rr.w - 34.0, 16.0),
             act.label_pt_br(),
-            12.0,
+            11.5,
             fg,
             Align::Left,
             if is_selected { Weight::Semibold } else { Weight::Regular },
@@ -3034,7 +3139,7 @@ fn draw_start_power_popover(
                 target: StartHitTarget::PowerItem(idx),
             });
         }
-        y += 30.0;
+        y += row_step;
     }
 }
 
@@ -4397,9 +4502,9 @@ pub fn draw_run_dialog_frame(
                 canvas.round(hr, 5.0, palette.card_hover);
             }
             canvas.text_raw(
-                rect(hr.x + 8.0, hr.y + 2.0, hr.w - 16.0, 16.0),
+                rect(hr.x + 8.0, hr.y + 1.5, hr.w - 16.0, 17.0),
                 &truncate_ellipsis(entry, 46),
-                11.0,
+                12.0,
                 palette.text,
                 Align::Left,
                 Weight::Regular,

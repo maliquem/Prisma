@@ -472,19 +472,62 @@ impl Drop for Layered {
     }
 }
 
-/// Garante visibilidade e `HWND_TOPMOST` apenas quando a janela está oculta, perdeu `WS_EX_TOPMOST`
-/// ou há uma janela comum (não-topmost) acima dela na ordem Z (evita lutar a 4 Hz com Taskbar/OSD).
+/// Retorna `true` se `h` pertence à classe `PrismaShader` (overlay D3D11 de shaders).
+pub fn is_prisma_shader_hwnd(h: HWND) -> bool {
+    if h.is_invalid() {
+        return false;
+    }
+    const TARGET: &[u16] = &[
+        b'P' as u16, b'r' as u16, b'i' as u16, b's' as u16, b'm' as u16, b'a' as u16,
+        b'S' as u16, b'h' as u16, b'a' as u16, b'd' as u16, b'e' as u16, b'r' as u16,
+    ];
+    let mut buf = [0u16; 32];
+    // SAFETY: `h` was checked `!is_invalid()` and `buf` is a writable stack UTF-16 slice.
+    let n = unsafe { GetClassNameW(h, &mut buf) };
+    n as usize == TARGET.len() && &buf[..TARGET.len()] == TARGET
+}
+
+/// Retorna `true` se `hwnd` perdeu `WS_EX_TOPMOST` ou está abaixo de uma janela visível
+/// não-topmost ou de um overlay `PrismaShader` (varre até 32 predecessores visíveis / 256 saltos na ordem Z).
+pub fn should_reraise_overlay(hwnd: HWND) -> bool {
+    // SAFETY: `GetWindowLongPtrW`, `GetWindow`, and `IsWindowVisible` query Z-order window
+    // attributes safely across the bounded predecessor walk; stale HWNDs yield errors/false.
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if (ex & WS_EX_TOPMOST.0 as isize) == 0 {
+            return true;
+        }
+        let mut cur = hwnd;
+        let mut vis_checked = 0u32;
+        for _ in 0..256 {
+            let Ok(prev) = GetWindow(cur, GW_HWNDPREV) else { break };
+            if prev.is_invalid() || prev == cur {
+                break;
+            }
+            if IsWindowVisible(prev).as_bool() {
+                let prev_ex = GetWindowLongPtrW(prev, GWL_EXSTYLE);
+                if (prev_ex & WS_EX_TOPMOST.0 as isize) == 0 || is_prisma_shader_hwnd(prev) {
+                    return true;
+                }
+                vis_checked += 1;
+                if vis_checked >= 32 {
+                    break;
+                }
+            }
+            cur = prev;
+        }
+        false
+    }
+}
+
+/// Garante visibilidade e `HWND_TOPMOST` apenas quando a janela está oculta, perdeu `WS_EX_TOPMOST`,
+/// há uma janela comum (não-topmost) acima dela ou o overlay `PrismaShader` ficou por cima na ordem Z.
 pub fn ensure_topmost(hwnd: HWND) {
+    // SAFETY: `hwnd` is a caller-owned overlay window; `SetWindowPos` and `ShowWindow` use
+    // `SWP_NOACTIVATE` / `SW_SHOWNOACTIVATE` so focus is never stolen.
     unsafe {
         let visible = IsWindowVisible(hwnd).as_bool();
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let is_topmost = (ex & WS_EX_TOPMOST.0 as isize) != 0;
-        let non_topmost_above = GetWindow(hwnd, GW_HWNDPREV).is_ok_and(|prev| {
-            !prev.is_invalid()
-                && IsWindowVisible(prev).as_bool()
-                && (GetWindowLongPtrW(prev, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) == 0
-        });
-        if !is_topmost || non_topmost_above {
+        if should_reraise_overlay(hwnd) {
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
         if !visible {
@@ -545,5 +588,67 @@ mod tests {
         let w8 = cache.measure_fast("888", 14.0, Weight::Semibold);
         assert!(w1 > 0.0);
         assert!((w1 - w8).abs() < 1e-3, "tabular digits must match: w1={w1} w8={w8}");
+    }
+
+    #[test]
+    fn ensure_topmost_raises_meter_above_topmost_prisma_shader() {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+
+        struct HwndGuard(HWND);
+        impl Drop for HwndGuard {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` was created in this test and is destroyed once on scope exit.
+                unsafe {
+                    if !self.0.is_invalid() {
+                        let _ = DestroyWindow(self.0);
+                    }
+                }
+            }
+        }
+
+        unsafe extern "system" fn dummy_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            // SAFETY: Standard Win32 window procedure forwarding unhandled messages to `DefWindowProcW`.
+            unsafe { DefWindowProcW(h, m, w, l) }
+        }
+
+        // SAFETY: Registers test window classes and creates offscreen `-32000,-32000` 1x1 tool
+        // windows owned by `HwndGuard` to exercise Z-order detection without desktop flicker.
+        unsafe {
+            let hinst = GetModuleHandleW(None).ok().map(Into::into).unwrap_or_default();
+            for cls in [w!("PrismaMeter"), w!("PrismaShader")] {
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(dummy_proc),
+                    hInstance: hinst,
+                    lpszClassName: cls,
+                    ..Default::default()
+                };
+                let _ = RegisterClassW(&wc);
+            }
+            let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+            let meter = HwndGuard(
+                CreateWindowExW(ex, w!("PrismaMeter"), w!("Meter"), WS_POPUP, -32000, -32000, 1, 1, None, None, Some(hinst), None)
+                    .expect("dummy PrismaMeter"),
+            );
+            let shader = HwndGuard(
+                CreateWindowExW(ex, w!("PrismaShader"), w!("Shader"), WS_POPUP, -32000, -32000, 1, 1, None, None, Some(hinst), None)
+                    .expect("dummy PrismaShader"),
+            );
+            let _ = ShowWindow(meter.0, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(shader.0, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(shader.0, Some(HWND_TOPMOST), -32000, -32000, 1, 1, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+
+            assert!(is_prisma_shader_hwnd(shader.0));
+            assert!(!is_prisma_shader_hwnd(meter.0));
+            assert!(
+                should_reraise_overlay(meter.0),
+                "meter covered by topmost PrismaShader must trigger reraise"
+            );
+
+            ensure_topmost(meter.0);
+            assert!(
+                !should_reraise_overlay(meter.0),
+                "meter must sit above PrismaShader after ensure_topmost"
+            );
+        }
     }
 }
