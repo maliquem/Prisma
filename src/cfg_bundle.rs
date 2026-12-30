@@ -24,7 +24,7 @@ const MAX_PRE_IMPORT_BACKUPS: usize = 3;
 static UNDO_BACKUP_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Sidecars JSON (`<data_dir>/*.json`) mapeados exatamente para a função dona.
-const EXT_JSON_FILES: [(&str, Feature); 13] = [
+const EXT_JSON_FILES: [(&str, Feature); 14] = [
     ("home_ext.json", Feature::General),
     ("widget_ext.json", Feature::General),
     ("shell_theme.json", Feature::General),
@@ -32,6 +32,7 @@ const EXT_JSON_FILES: [(&str, Feature); 13] = [
     ("bar_state.json", Feature::General),
     ("start_state.json", Feature::General),
     ("control_state.json", Feature::General),
+    ("calendar_state.json", Feature::General),
     ("shortcuts_ext.json", Feature::Shortcuts),
     ("fullscreen_ext.json", Feature::Fullscreen),
     ("mic_ext.json", Feature::SoundEq),
@@ -1284,6 +1285,13 @@ fn adapt_ext_json(file_name: &str, raw: &[u8], index: &ProgramIndex, report: &mu
             }
             Err(_) => false,
         },
+        "calendar_state.json" => match serde_json::from_value::<crate::calendar::state::CalendarState>(val.clone()) {
+            Ok(st) => {
+                val = serde_json::to_value(st.sanitized()).ok()?;
+                true
+            }
+            Err(_) => false,
+        },
         "shortcuts_ext.json" => serde_json::from_value::<crate::sys::quick::ShortcutsExt>(val.clone()).is_ok(),
         "fullscreen_ext.json" => serde_json::from_value::<crate::sys::fullscreen::FullscreenExtConfig>(val.clone()).is_ok(),
         "mic_ext.json" => serde_json::from_value::<crate::sys::audio::MicExtConfig>(val.clone()).is_ok(),
@@ -2508,6 +2516,15 @@ mod tests {
             serde_json::to_vec_pretty(&ctrl_st).unwrap(),
         )
         .unwrap();
+        let mut cal_st = crate::calendar::state::CalendarState::default();
+        cal_st.week_starts_monday = true;
+        cal_st.clock_show_seconds = true;
+        cal_st.pomodoro_focus_mins = 50;
+        std::fs::write(
+            dirs.data.join("calendar_state.json"),
+            serde_json::to_vec_pretty(&cal_st).unwrap(),
+        )
+        .unwrap();
         std::fs::write(
             dirs.data.join("shortcuts_ext.json"),
             r#"{"version":1,"run_opts":{"d:\\old\\7zfm.exe":{"args":"\"D:\\Old\\7zFM.exe\" --flag","working_dir":"","window_mode":1,"quake_toggle":false}}}"#,
@@ -2562,6 +2579,10 @@ mod tests {
         let ctrl_after = crate::control::state::ControlState::load_from(&dirs_dst.data.join("control_state.json"));
         assert!(ctrl_after.dnd_enabled);
         assert_eq!(ctrl_after.night_light_kelvin, 3600);
+        let cal_after = crate::calendar::state::CalendarState::load_from(&dirs_dst.data.join("calendar_state.json"));
+        assert!(cal_after.week_starts_monday);
+        assert!(cal_after.clock_show_seconds);
+        assert_eq!(cal_after.pomodoro_focus_mins, 50);
 
         // Desfaz a última importação -> restaura estado local exato e remove sidecars novos.
         undo_last_import_in(&mut dst, &dirs_dst).unwrap();
@@ -2572,6 +2593,7 @@ mod tests {
         assert!(!dirs_dst.data.join("mic_ext.json").exists(), "sidecar criado só na importação deve sumir no undo");
         assert!(!dirs_dst.data.join("bar_state.json").exists(), "bar_state.json criado só na importação deve sumir no undo");
         assert!(!dirs_dst.data.join("start_state.json").exists(), "start_state.json criado só na importação deve sumir no undo");
+        assert!(!dirs_dst.data.join("calendar_state.json").exists(), "calendar_state.json criado só na importação deve sumir no undo");
 
         // Rejeita JSON malformado, raiz não-objeto ou tipos inválidos sem corromper arquivo existente em disco.
         let mut bad_rep = PathReport::default();

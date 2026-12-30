@@ -1938,6 +1938,63 @@ pub fn dispatch_tray_interaction(
     true
 }
 
+/// Builds a faithful `Shell_NotifyIcon` balloon lifecycle packet (`NIN_BALLOONSHOW`,
+/// `NIN_BALLOONHIDE`, `NIN_BALLOONTIMEOUT`, `NIN_BALLOONUSERCLICK`) conforming to v0–v3
+/// (`wParam = uID, lParam = event`) and `NOTIFYICON_VERSION_4` (`wParam = MAKEWPARAM(x, y)`,
+/// `lParam = MAKELPARAM(event, uID)`).
+pub fn build_balloon_callback_msg(
+    version: u32,
+    uid: u32,
+    callback_msg: u32,
+    event_code: u32,
+    screen_x: i32,
+    screen_y: i32,
+) -> Option<(u32, WPARAM, LPARAM)> {
+    if callback_msg == 0 {
+        return None;
+    }
+    if version >= NOTIFYICON_VERSION_4 {
+        let x16 = screen_x.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16 as u32;
+        let y16 = screen_y.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16 as u32;
+        let wp = WPARAM(((y16 << 16) | x16) as usize);
+        let lp = LPARAM((((uid & 0xFFFF) << 16) | (event_code & 0xFFFF)) as isize);
+        Some((callback_msg, wp, lp))
+    } else {
+        Some((callback_msg, WPARAM(uid as usize), LPARAM(event_code as isize)))
+    }
+}
+
+/// Dispatches a non-blocking `NIN_BALLOON*` lifecycle callback back to the owning application
+/// window so `Shell_NotifyIcon` balloons behave identically with or without `explorer.exe`.
+pub fn dispatch_tray_balloon_callback(
+    owner_hwnd: isize,
+    uid: u32,
+    callback_message: u32,
+    version: u32,
+    owner_pid: u32,
+    event_code: u32,
+    screen_x: i32,
+    screen_y: i32,
+) -> bool {
+    if owner_hwnd == 0 || callback_message == 0 {
+        return false;
+    }
+    let Some((msg, wp, lp)) =
+        build_balloon_callback_msg(version, uid, callback_message, event_code, screen_x, screen_y)
+    else {
+        return false;
+    };
+    // SAFETY: `owner_hwnd` is validated non-zero; `SendNotifyMessageW` never blocks on hung apps.
+    unsafe {
+        if event_code == NIN_BALLOONUSERCLICK && owner_pid != 0 {
+            let _ = AllowSetForegroundWindow(owner_pid);
+        }
+        let target = HWND(owner_hwnd as *mut _);
+        let _ = SendNotifyMessageW(target, msg, wp, lp);
+    }
+    true
+}
+
 // ============================================================================
 // Magnetic 4-Edge Direct2D Tooltip Layout & Stack-Owned Popups (Item 5.3)
 // ============================================================================
@@ -3762,5 +3819,27 @@ mod tests {
             102,
         ));
         assert_eq!(host.icons()[0].key, original_key);
+    }
+
+    #[test]
+    fn balloon_callback_packing_v3_and_v4_exact_spec() {
+        let v3_show = build_balloon_callback_msg(NOTIFYICON_VERSION_3, 9, 0x8001, NIN_BALLOONSHOW, 100, 200)
+            .expect("v3");
+        assert_eq!(v3_show.0, 0x8001);
+        assert_eq!(v3_show.1 .0, 9);
+        assert_eq!(v3_show.2 .0, NIN_BALLOONSHOW as isize);
+
+        let v4_click = build_balloon_callback_msg(NOTIFYICON_VERSION_4, 12, 0x8002, NIN_BALLOONUSERCLICK, 1200, 820)
+            .expect("v4");
+        assert_eq!(v4_click.0, 0x8002);
+        assert_eq!((v4_click.1 .0 & 0xFFFF) as i16, 1200);
+        assert_eq!(((v4_click.1 .0 >> 16) & 0xFFFF) as i16, 820);
+        assert_eq!((v4_click.2 .0 & 0xFFFF) as u32, NIN_BALLOONUSERCLICK);
+        assert_eq!(((v4_click.2 .0 >> 16) & 0xFFFF) as u32, 12);
+
+        let v4_timeout = build_balloon_callback_msg(NOTIFYICON_VERSION_4, 12, 0x8002, NIN_BALLOONTIMEOUT, 0, 0)
+            .expect("timeout");
+        assert_eq!((v4_timeout.2 .0 & 0xFFFF) as u32, NIN_BALLOONTIMEOUT);
+        assert!(build_balloon_callback_msg(NOTIFYICON_VERSION_4, 1, 0, NIN_BALLOONHIDE, 0, 0).is_none());
     }
 }

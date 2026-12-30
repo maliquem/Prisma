@@ -327,7 +327,7 @@ pub fn detect_active_transfers_at(
     now_ms: u64,
 ) -> Option<ActiveTransferWarning> {
     if let Some(snap) = snapshot {
-        if snap.is_fresh_at(now_ms) {
+        if snap.is_fresh_at(now_ms) && snap.kind != IslandActivityKind::FocusTimer {
             let throughput = snap.format_throughput();
             let pct_suffix = snap
                 .progress
@@ -338,6 +338,7 @@ pub fn detect_active_transfers_at(
                 IslandActivityKind::Download => "Download ativo em andamento",
                 IslandActivityKind::Hdr10Recording => "Gravação HDR10 ativa",
                 IslandActivityKind::Hdr10Replay => "Replay HDR10 ativo",
+                IslandActivityKind::FocusTimer => "Sessão de Foco em andamento",
             };
             let summary = if throughput.is_empty() {
                 format!("{kind_text}: {}{pct_suffix}", snap.label)

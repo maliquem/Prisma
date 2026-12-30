@@ -4,6 +4,7 @@ mod app;
 mod app_dialogs;
 mod backup;
 pub mod bar;
+pub mod calendar;
 mod capture;
 mod cfg_bundle;
 mod config;

@@ -959,8 +959,8 @@ fn solve_surface_palette(
         h: base_lch.h,
     });
 
-    // Solve primary, secondary, and muted text against both surface and card backgrounds.
-    let text_bgs = [base_srgb, card_srgb];
+    // Solve primary, secondary, and muted text against surface, card, and hover backgrounds.
+    let text_bgs = [base_srgb, card_srgb, card_hover_srgb];
     let text_chroma = if base_lch.c > 0.02 { 0.010 } else { 0.0 };
     let text_srgb = solve_contrast_color(&text_bgs, base_lch.h, text_chroma, is_dark, 75.0, 7.0);
     // Guarantee minimum >= 60 Lc / >= 4.5 WCAG even if 75/7.0 was tight on extreme surfaces.

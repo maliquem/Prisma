@@ -265,6 +265,22 @@ fn layout_popups(list: &mut [Popup]) {
 }
 
 pub fn show(payload: Payload) {
+    if matches!(payload.kind, Kind::Done | Kind::Failed) {
+        let title = match payload.kind {
+            Kind::Done => format!("Download concluído: {}", payload.filename),
+            Kind::Failed => format!("Download falhou: {}", payload.filename),
+            Kind::Started => payload.filename.clone(),
+        };
+        crate::calendar::publish_prisma_notification(
+            "Prisma Downloads",
+            &title,
+            &payload.detail,
+            &payload.id,
+        );
+    }
+    if crate::control::is_dnd_enabled() {
+        return;
+    }
     ensure_class();
     let size = card_size(&payload);
     let ttl_secs = match payload.kind {

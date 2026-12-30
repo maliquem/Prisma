@@ -913,8 +913,18 @@ fn state_path() -> PathBuf {
     reminders_dir().join("lembretes.json")
 }
 
+static LAST_DISK_MTIME: Mutex<Option<std::time::SystemTime>> = Mutex::new(None);
+
+fn record_disk_mtime(path: &Path) {
+    let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+    if let Ok(mut g) = LAST_DISK_MTIME.lock() {
+        *g = mtime;
+    }
+}
+
 fn load_state() -> RemindersState {
     let p = state_path();
+    record_disk_mtime(&p);
     let Ok(bytes) = std::fs::read(&p) else {
         return RemindersState::default();
     };
@@ -933,8 +943,71 @@ fn save_state(st: &RemindersState) {
     let dir = reminders_dir();
     let _ = std::fs::create_dir_all(&dir);
     if let Ok(json) = serde_json::to_vec_pretty(st) {
-        let _ = crate::config::write_safe(&state_path(), json);
+        let p = state_path();
+        let _ = crate::config::write_safe(&p, json);
+        record_disk_mtime(&p);
     }
+}
+
+/// Reloads and CRDT-merges `lembretes.json` if modified externally (e.g. by `--bar` or `--calendar`).
+/// Cheap `metadata().modified()` fast-path returns `false` without taking `ENGINE` when unchanged.
+pub fn reload_from_disk_if_newer() -> bool {
+    let p = state_path();
+    let disk_mtime = std::fs::metadata(&p).ok().and_then(|m| m.modified().ok());
+    if disk_mtime.is_none() {
+        return false;
+    }
+    {
+        let g_mt = LAST_DISK_MTIME.lock().unwrap_or_else(|e| e.into_inner());
+        if *g_mt == disk_mtime {
+            return false;
+        }
+    }
+    let Ok(bytes) = std::fs::read(&p) else {
+        return false;
+    };
+    let Ok(disk) = serde_json::from_slice::<RemindersState>(&bytes) else {
+        return false;
+    };
+    let (changed, drive_on, p2p_on) = {
+        let mut g = engine().lock().unwrap_or_else(|e| e.into_inner());
+        let lim = g.state.history_limit.clamp(HIST_MIN, HIST_MAX) as usize;
+        let changed = merge_sync_doc(&mut g.state.doc, &disk.doc, lim);
+        if changed {
+            g.local_gen = g.local_gen.wrapping_add(1);
+            #[cfg(feature = "stream")]
+            {
+                g.cached_json_compact = None;
+            }
+            g.cached_json_pretty = None;
+            {
+                let g = &mut *g;
+                prune_deferred_dnd_against_state(&mut g.deferred_dnd, &g.state.doc.reminders);
+            }
+            refresh_next_due(&g.state.doc.reminders);
+        }
+        record_disk_mtime(&p);
+        (changed, g.state.drive_sync, g.state.p2p_sync)
+    };
+    if changed {
+        REV.fetch_add(1, Ordering::Relaxed);
+        if ACTIVE.load(Ordering::Relaxed) {
+            if drive_on {
+                sync_drive::kick();
+            }
+            if p2p_on {
+                p2p::kick();
+            }
+        }
+        invalidate_ui();
+    }
+    changed
+}
+
+/// Returns the latest `RemindersState`, merging any external cross-process writes first.
+pub fn snapshot_fresh() -> RemindersState {
+    let _ = reload_from_disk_if_newer();
+    snapshot()
 }
 
 // ---------- Motor central ----------
@@ -1285,6 +1358,7 @@ pub fn set_telegram_status(ok: bool, msg: String) {
 }
 
 pub fn mutate<R>(f: impl FnOnce(&mut RemindersState) -> R) -> R {
+    let _ = reload_from_disk_if_newer();
     let (res, doc_changed, drive_on, p2p_on) = {
         let mut g = engine().lock().unwrap_or_else(|e| e.into_inner());
         let before_doc = g.state.doc.clone();
@@ -1429,6 +1503,48 @@ pub fn upsert_reminder(mut r: Reminder) {
             s.doc.reminders.push(r);
         }
     });
+}
+
+fn notify_hub_reminders_wake() {
+    // SAFETY: `FindWindowW` and `PostMessageW` use a static window class literal and side-effect-free wake message.
+    unsafe {
+        if let Ok(hub) = windows::Win32::UI::WindowsAndMessaging::FindWindowW(
+            windows::core::w!("PrismaHub"),
+            None,
+        ) {
+            if !hub.0.is_null() {
+                let _ = PostMessageW(
+                    Some(hub),
+                    crate::app::WM_REMINDERS_WAKE,
+                    Default::default(),
+                    Default::default(),
+                );
+            }
+        }
+    }
+}
+
+/// Inserts or updates a reminder from another Prisma process (`--bar` / `--calendar`) and wakes
+/// the running Prisma Hub window (`PrismaHub`) so Drive sync, `iroh` P2P, Telegram, WASAPI alarms,
+/// and triggers engage immediately.
+pub fn upsert_reminder_and_notify_hub(mut r: Reminder) -> String {
+    if r.id.is_empty() {
+        r.id = new_id();
+    }
+    let id = r.id.clone();
+    upsert_reminder(r);
+    notify_hub_reminders_wake();
+    id
+}
+
+pub fn delete_reminder_and_notify_hub(id: &str) {
+    delete_reminder(id);
+    notify_hub_reminders_wake();
+}
+
+pub fn toggle_reminder_and_notify_hub(id: &str) {
+    toggle_reminder(id);
+    notify_hub_reminders_wake();
 }
 
 pub fn delete_reminder(id: &str) {
@@ -1661,7 +1777,9 @@ fn deliver_jobs(jobs: Vec<FireJob>, consolidated: bool, app_toast: &mut crate::o
             snooze_mins: top.payload.snooze_mins,
             preview_only: true,
         };
-        sound::play(top.rule.sound, top.rule.volume);
+        if !crate::control::is_dnd_enabled() {
+            sound::play(top.rule.sound, top.rule.volume);
+        }
         notify::show(summary);
 
         let tg_jobs: Vec<&FireJob> = jobs.iter().filter(|j| j.send_tg && !j.tg_chat.is_empty()).collect();
@@ -1688,7 +1806,22 @@ fn deliver_jobs(jobs: Vec<FireJob>, consolidated: bool, app_toast: &mut crate::o
     }
 
     for job in jobs {
-        sound::play(job.rule.sound, job.rule.volume);
+        if !job.payload.preview_only {
+            let notif_body = if job.payload.body.trim().is_empty() {
+                format!("{} · {}", job.payload.kind, job.payload.importance.label())
+            } else {
+                job.payload.body.clone()
+            };
+            crate::calendar::publish_prisma_notification(
+                "Prisma Lembretes",
+                &job.payload.title,
+                &notif_body,
+                &job.payload.reminder_id,
+            );
+        }
+        if job.payload.preview_only || !crate::control::is_dnd_enabled() {
+            sound::play(job.rule.sound, job.rule.volume);
+        }
         notify::show(job.payload);
         if job.send_tg && !job.tg_chat.is_empty() {
             telegram::send_async(job.tg_chat, job.tg_msg, None);
@@ -1705,6 +1838,7 @@ pub fn tick(app_toast: &mut crate::overlays::Toast) {
     if !ACTIVE.load(Ordering::Relaxed) {
         return;
     }
+    let _ = reload_from_disk_if_newer();
     if PENDING_ACTIONS_FLAG.load(Ordering::Acquire) {
         process_pending_actions(app_toast);
     }

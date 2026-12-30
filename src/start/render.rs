@@ -1287,6 +1287,7 @@ fn active_transfer_badge_pt_br(kind: crate::bar::island::IslandActivityKind) -> 
         crate::bar::island::IslandActivityKind::Download => "Download ativo",
         crate::bar::island::IslandActivityKind::Hdr10Recording => "Gravação HDR10",
         crate::bar::island::IslandActivityKind::Hdr10Replay => "Replay HDR10",
+        crate::bar::island::IslandActivityKind::FocusTimer => "Sessão de Foco",
     }
 }
 

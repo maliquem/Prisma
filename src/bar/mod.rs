@@ -46,7 +46,7 @@ use ::windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetMessageW, GetWindowLongPtrW, IsWindow, KillTimer, PostQuitMessage,
     RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
     CS_DBLCLKS, GWLP_USERDATA, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SW_SHOWNOACTIVATE,
-    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DISPLAYCHANGE,
     WM_DPICHANGED, WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN,
     WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN,
@@ -75,7 +75,7 @@ use crate::bar::jumplist::{
 use crate::bar::native_tray::{NativeTrayButton, NativeTrayController};
 use crate::bar::preview::{PreviewCardModel, PreviewFlyout};
 use crate::bar::render::{
-    draw_bar_frame, hit_test_bar, local_clock_strings, BarHitTarget, BarRenderState,
+    draw_bar_frame, hit_test_bar, local_clock_strings_ex, BarHitTarget, BarRenderState,
     TrayStripRenderData,
 };
 use crate::bar::state::{
@@ -97,6 +97,9 @@ use crate::bar::windows::{
     TestModeController, WindowEventSubscriptions, WindowTracker, MAX_TASKBAR_COPYDATA_BYTES,
     TASKBAR_COPYDATA_MAGIC, WM_APP_BAR_MIDDLE_DRAG_HOP, WM_APP_BAR_WINEVENT,
 };
+use crate::calendar::{
+    should_suppress_toast_popup, CalendarNotifyPopup, NotificationEntry, NotificationToastPopup,
+};
 use crate::control::{ControlCenterPopup, ControlSubView};
 use crate::shell::comp::{
     apply_window_backdrop, enable_per_monitor_dpi_v2, probe_direct_composition_available,
@@ -110,6 +113,8 @@ use crate::start::render::{ensure_mft_index_active, StartMenuPopup, WM_APP_START
 use crate::ui::layered::VisualHasher;
 
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+const WM_APP_TOAST_EVENT: u32 = WM_APP + 61;
+const WM_APP_CALENDAR_PREFS_CHANGED: u32 = WM_APP + 62;
 
 /// Timer ID used by a bar instance's `120 Hz+` auto-hide animation loop (stopped at `0 Hz` once settled).
 pub const TIMER_ID_AUTOHIDE: usize = 0x4101;
@@ -616,6 +621,8 @@ struct BarLiveHost {
     usb_eject_popup: UsbEjectMenuPopup,
     start_popup: StartMenuPopup,
     control_popup: Option<ControlCenterPopup>,
+    calendar_popup: Option<CalendarNotifyPopup>,
+    notif_toast: Option<NotificationToastPopup>,
     island: Option<PrismaIsland>,
     shell_tray_host: Option<ShellTrayHostWindow>,
     tray_drag: TrayDragState,
@@ -624,6 +631,7 @@ struct BarLiveHost {
     usb_eject_anchor_instance: usize,
     start_anchor_instance: usize,
     control_anchor_instance: usize,
+    calendar_anchor_instance: usize,
     last_interacted_tray_instance: usize,
     tray_dblclk_pending: bool,
     pending_tray_tooltip: Option<(usize, TrayStripHit)>,
@@ -689,6 +697,12 @@ impl BarLiveHost {
         if let Some(ctrl) = &mut self.control_popup {
             ctrl.apply_theme(&self.pal_flyout, corner, seq);
         }
+        if let Some(cal) = &mut self.calendar_popup {
+            cal.apply_theme(&self.pal_flyout, corner, seq);
+        }
+        if let Some(toast) = &mut self.notif_toast {
+            toast.apply_theme(&self.pal_flyout, corner);
+        }
         if let Some(island) = &mut self.island {
             island.invalidate_for_theme(&self.pal_flyout, corner, seq);
         }
@@ -722,6 +736,16 @@ impl BarLiveHost {
         if let Some(ctrl) = &self.control_popup {
             if !ctrl.hwnd().0.is_null() {
                 own.push(ctrl.hwnd().0 as isize);
+            }
+        }
+        if let Some(cal) = &self.calendar_popup {
+            if !cal.hwnd().0.is_null() {
+                own.push(cal.hwnd().0 as isize);
+            }
+        }
+        if let Some(toast) = &self.notif_toast {
+            if !toast.hwnd().0.is_null() {
+                own.push(toast.hwnd().0 as isize);
             }
         }
         if let Some(island) = &self.island {
@@ -811,11 +835,19 @@ impl BarLiveHost {
         }
     }
 
+    fn show_seconds_on_bar(&self) -> bool {
+        self.calendar_popup
+            .as_ref()
+            .is_some_and(|c| c.clock_show_seconds())
+    }
+
     fn rearm_clock_timers(&self) {
         if self.runtime.game_focus.is_frozen() {
             return;
         }
-        let delay_ms = next_clock_or_countdown_delay_ms(self.runtime.test_mode.is_countdown_active());
+        let delay_ms = next_clock_or_countdown_delay_ms(
+            self.runtime.test_mode.is_countdown_active() || self.show_seconds_on_bar(),
+        );
         for inst in &self.runtime.instances {
             if !inst.hwnd.0.is_null() {
                 // SAFETY: `inst.hwnd` is non-null and owned by this thread.
@@ -997,11 +1029,12 @@ impl BarLiveHost {
         match cds.dwData {
             TRAY_COPYDATA_NOTIFY => {
                 let pkt = decode_tray_notify_copydata(cds.dwData, slice)?;
-                if self
+                let changed = self
                     .runtime
                     .tray_host
-                    .apply_notify_packet(pkt, now_unix_ms())
-                {
+                    .apply_notify_packet(pkt, now_unix_ms());
+                self.drain_tray_balloons_into_notifications();
+                if changed {
                     self.refresh_tray_partition();
                     self.paint_all_bars();
                     if self.overflow_drawer.is_visible() {
@@ -1092,6 +1125,9 @@ impl BarLiveHost {
         if let Some(ctrl) = &mut self.control_popup {
             ctrl.hide();
         }
+        if let Some(cal) = &mut self.calendar_popup {
+            cal.hide();
+        }
         self.tray_tooltip.hide(&self.runtime.tray_host);
         self.overflow_anchor_instance = inst_idx;
         self.refresh_tray_partition();
@@ -1118,6 +1154,9 @@ impl BarLiveHost {
         self.overflow_drawer.hide();
         if let Some(ctrl) = &mut self.control_popup {
             ctrl.hide();
+        }
+        if let Some(cal) = &mut self.calendar_popup {
+            cal.hide();
         }
         self.tray_tooltip.hide(&self.runtime.tray_host);
         self.usb_eject_anchor_instance = inst_idx;
@@ -1356,6 +1395,7 @@ impl BarLiveHost {
         }
         let overflow_open =
             self.overflow_drawer.is_visible() && self.overflow_anchor_instance == inst_idx;
+        let show_secs = self.show_seconds_on_bar();
         let Some(inst) = self.runtime.instances.get_mut(inst_idx) else {
             return;
         };
@@ -1395,7 +1435,7 @@ impl BarLiveHost {
             &self.cached_tray_partition,
             self.theme.metrics,
         );
-        let (hm, dmy, dm) = local_clock_strings();
+        let (hm, dmy, dm) = local_clock_strings_ex(show_secs);
         let date_str = if edge.is_horizontal() { dmy } else { dm };
 
         let mut hasher = VisualHasher::new();
@@ -1582,7 +1622,9 @@ impl BarLiveHost {
         inst.hold_flags.overflow_drawer_open = self.overflow_drawer.is_visible()
             || self.usb_eject_popup.is_visible()
             || (self.control_popup.as_ref().is_some_and(|c| c.is_visible())
-                && self.control_anchor_instance == inst_idx);
+                && self.control_anchor_instance == inst_idx)
+            || (self.calendar_popup.as_ref().is_some_and(|c| c.is_visible())
+                && self.calendar_anchor_instance == inst_idx);
         inst.hold_flags.drag_active = inst.drag_target_slot.is_some()
             || inst.drag_reorder.dragging
             || self.tray_drag.dragging;
@@ -1646,6 +1688,9 @@ impl BarLiveHost {
         if self.start_popup.is_visible() {
             self.start_popup.hide();
         }
+        if let Some(cal) = &mut self.calendar_popup {
+            cal.hide();
+        }
         self.tray_tooltip.hide(&self.runtime.tray_host);
 
         let Some((anchor_screen, monitor, edge)) = self.runtime.instances.get(inst_idx).map(|inst| {
@@ -1702,6 +1747,9 @@ impl BarLiveHost {
         if let Some(ctrl) = &mut self.control_popup {
             ctrl.hide();
         }
+        if let Some(cal) = &mut self.calendar_popup {
+            cal.hide();
+        }
         self.tray_tooltip.hide(&self.runtime.tray_host);
 
         let Some((anchor_screen, monitor, edge)) = self.runtime.instances.get(inst_idx).map(|inst| {
@@ -1741,6 +1789,137 @@ impl BarLiveHost {
         }
         self.update_auto_hide_for(inst_idx);
         self.paint_all_bars();
+    }
+
+    fn toggle_calendar_popup(&mut self, inst_idx: usize) {
+        if self.runtime.game_focus.is_frozen() {
+            return;
+        }
+        let prev_anchor = self.calendar_anchor_instance;
+        let was_visible = self.calendar_popup.as_ref().is_some_and(|c| c.is_visible());
+        if was_visible && prev_anchor == inst_idx {
+            if let Some(cal) = &mut self.calendar_popup {
+                cal.hide();
+            }
+            self.update_auto_hide_for(inst_idx);
+            self.paint_bar(inst_idx);
+            return;
+        }
+        self.preview.hide();
+        self.jumplist.hide();
+        self.overflow_drawer.hide();
+        self.usb_eject_popup.hide();
+        if self.start_popup.is_visible() {
+            self.start_popup.hide();
+        }
+        if let Some(ctrl) = &mut self.control_popup {
+            ctrl.hide();
+        }
+        if let Some(toast) = &mut self.notif_toast {
+            toast.hide();
+        }
+        self.tray_tooltip.hide(&self.runtime.tray_host);
+
+        let Some((anchor_screen, monitor, edge)) = self.runtime.instances.get(inst_idx).map(|inst| {
+            let clock_rect = inst
+                .cached_layout
+                .as_ref()
+                .map(|l| l.clock_rect)
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| {
+                    RectPx::from_xywh(inst.monitor.monitor_rect.width() - 88, 0, 80, 44)
+                });
+            let anchor = inst.client_to_screen_rect(clock_rect);
+            let edge = self.runtime.state.effective_edge(&inst.monitor.device_name);
+            (anchor, inst.monitor.clone(), edge)
+        }) else {
+            return;
+        };
+
+        self.calendar_anchor_instance = inst_idx;
+        let pal = self.pal_flyout;
+        let corner = self.theme.metrics.corner_radius_dip;
+        let seq = self.last_theme_seq;
+        if let Some(cal) = &mut self.calendar_popup {
+            cal.show_anchored(anchor_screen, &monitor, edge, &pal, corner, seq);
+        }
+        if prev_anchor != inst_idx {
+            self.update_auto_hide_for(prev_anchor);
+        }
+        self.update_auto_hide_for(inst_idx);
+        self.paint_all_bars();
+    }
+
+    fn show_toast_banner_if_allowed(&mut self, entry: NotificationEntry) {
+        if should_suppress_toast_popup(self.runtime.game_focus.is_frozen()) {
+            return;
+        }
+        if self.calendar_popup.as_ref().is_some_and(|c| c.is_visible()) {
+            return;
+        }
+        let idx = self.primary_instance_index();
+        let Some((anchor_screen, monitor, edge)) = self.runtime.instances.get(idx).map(|inst| {
+            let clk = inst
+                .cached_layout
+                .as_ref()
+                .map(|l| l.clock_rect)
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| {
+                    RectPx::from_xywh(inst.monitor.monitor_rect.width() - 88, 0, 80, 44)
+                });
+            (
+                inst.client_to_screen_rect(clk),
+                inst.monitor.clone(),
+                self.runtime.state.effective_edge(&inst.monitor.device_name),
+            )
+        }) else {
+            return;
+        };
+        let pal = self.pal_flyout;
+        let corner = self.theme.metrics.corner_radius_dip;
+        if let Some(toast) = &mut self.notif_toast {
+            toast.show_banner(entry, anchor_screen, &monitor, edge, &pal, corner);
+        }
+    }
+
+    fn drain_tray_balloons_into_notifications(&mut self) {
+        let mut latest_banner: Option<NotificationEntry> = None;
+        while let Some(ev) = self.runtime.tray_host.pop_balloon_event() {
+            if let Some(cal) = &mut self.calendar_popup {
+                if let Some(entry) = cal.ingest_tray_balloon(&ev, &self.runtime.tray_host) {
+                    latest_banner = Some(entry);
+                }
+            }
+        }
+        if let Some(entry) = latest_banner {
+            self.show_toast_banner_if_allowed(entry);
+        }
+    }
+
+    fn process_toast_events(&mut self) {
+        let events = self
+            .notif_toast
+            .as_mut()
+            .map(|t| t.drain_events())
+            .unwrap_or_default();
+        for ev in events {
+            match ev {
+                crate::calendar::render::ToastEvent::Activated {
+                    id,
+                    screen_x,
+                    screen_y,
+                } => {
+                    if let Some(cal) = &mut self.calendar_popup {
+                        cal.activate_notification(&id, screen_x, screen_y);
+                    }
+                }
+                crate::calendar::render::ToastEvent::Dismissed(id) => {
+                    if let Some(cal) = &mut self.calendar_popup {
+                        cal.dismiss_notification(&id);
+                    }
+                }
+            }
+        }
     }
 
     fn open_preview_for_slot(&mut self, inst_idx: usize, slot_idx: usize) {
@@ -2073,6 +2252,8 @@ impl BarLiveHost {
                 || fg == self.usb_eject_popup.hwnd()
                 || fg == self.start_popup.hwnd()
                 || self.control_popup.as_ref().is_some_and(|c| c.hwnd() == fg)
+                || self.calendar_popup.as_ref().is_some_and(|c| c.hwnd() == fg)
+                || self.notif_toast.as_ref().is_some_and(|t| t.hwnd() == fg)
                 || self.island.as_ref().is_some_and(|isl| isl.hwnd() == fg);
             if !is_own {
                 self.last_external_fg_hwnd = fg;
@@ -2092,6 +2273,12 @@ impl BarLiveHost {
                 .set_frozen(st.frozen, &self.pal_flyout, corner);
             if let Some(ctrl) = &mut self.control_popup {
                 ctrl.set_frozen(st.frozen);
+            }
+            if let Some(cal) = &mut self.calendar_popup {
+                cal.set_frozen(st.frozen);
+            }
+            if let Some(toast) = &mut self.notif_toast {
+                toast.set_frozen(st.frozen);
             }
             if let Some(island) = &mut self.island {
                 island.set_frozen(st.frozen, &self.pal_flyout, corner);
@@ -2121,10 +2308,22 @@ impl BarLiveHost {
         if let Some(ctrl) = &mut self.control_popup {
             ctrl.hide();
         }
+        if let Some(cal) = &mut self.calendar_popup {
+            cal.hide();
+        }
+        if let Some(toast) = &mut self.notif_toast {
+            toast.hide();
+        }
         self.tray_tooltip.hide(&self.runtime.tray_host);
         self.start_popup.shutdown();
         if let Some(mut ctrl) = self.control_popup.take() {
             ctrl.shutdown();
+        }
+        if let Some(mut cal) = self.calendar_popup.take() {
+            cal.shutdown();
+        }
+        if let Some(mut toast) = self.notif_toast.take() {
+            toast.shutdown();
         }
         if let Some(island) = &mut self.island {
             island.shutdown();
@@ -2273,6 +2472,15 @@ unsafe extern "system" fn bar_wnd_proc(
                 &host.runtime.monitors,
                 &own,
             );
+            LRESULT(0)
+        }
+        WM_APP_TOAST_EVENT => {
+            host.process_toast_events();
+            LRESULT(0)
+        }
+        WM_APP_CALENDAR_PREFS_CHANGED => {
+            host.rearm_clock_timers();
+            host.paint_all_bars();
             LRESULT(0)
         }
         WM_COPYDATA => {
@@ -2671,6 +2879,9 @@ unsafe extern "system" fn bar_wnd_proc(
                         if let Some(cp) = &mut host.control_popup {
                             cp.hide();
                         }
+                        if let Some(cal) = &mut host.calendar_popup {
+                            cal.hide();
+                        }
                         if host.start_popup.is_visible() {
                             host.start_popup.hide();
                             let sa = host.start_anchor_instance;
@@ -2729,6 +2940,9 @@ unsafe extern "system" fn bar_wnd_proc(
                             }
                         }
                     }
+                    BarHitTarget::Clock => {
+                        host.toggle_calendar_popup(idx);
+                    }
                     BarHitTarget::TestModeConfirm => {
                         host.runtime.test_mode.confirm_permanent();
                         host.runtime.state.test_mode = TestModeState::ConfirmedPermanent;
@@ -2746,6 +2960,9 @@ unsafe extern "system" fn bar_wnd_proc(
                         host.overflow_drawer.hide();
                         if let Some(cp) = &mut host.control_popup {
                             cp.hide();
+                        }
+                        if let Some(cal) = &mut host.calendar_popup {
+                            cal.hide();
                         }
                         if host.start_popup.is_visible() {
                             host.start_popup.hide();
@@ -2973,7 +3190,8 @@ unsafe extern "system" fn bar_wnd_proc(
                         } else if !host.runtime.game_focus.is_frozen() {
                             host.paint_bar(idx);
                             let delay_ms = next_clock_or_countdown_delay_ms(
-                                host.runtime.test_mode.is_countdown_active(),
+                                host.runtime.test_mode.is_countdown_active()
+                                    || host.show_seconds_on_bar(),
                             );
                             let _ = SetTimer(Some(hwnd), TIMER_ID_TEST_COUNTDOWN, delay_ms, None);
                         }
@@ -3028,6 +3246,16 @@ unsafe extern "system" fn bar_wnd_proc(
                                 if host.overflow_drawer.is_visible() {
                                     host.refresh_open_overflow_drawer();
                                 }
+                            }
+                            host.drain_tray_balloons_into_notifications();
+                            host.process_toast_events();
+                            let new_notifs = host
+                                .calendar_popup
+                                .as_mut()
+                                .map(|c| c.poll_background_tick(now_unix_ms()))
+                                .unwrap_or_default();
+                            if let Some(latest) = new_notifs.into_iter().next() {
+                                host.show_toast_banner_if_allowed(latest);
                             }
                             let sound_snap = host.runtime.native_tray.snapshot().sound.clone();
                             let fallback_act = host.derive_taskbar_activity_snapshot();
@@ -3938,6 +4166,8 @@ pub fn run_bar_host() -> i32 {
         usb_eject_popup: UsbEjectMenuPopup::new_headless(),
         start_popup: StartMenuPopup::new_headless(),
         control_popup: None,
+        calendar_popup: None,
+        notif_toast: None,
         island: None,
         shell_tray_host: None,
         tray_drag: TrayDragState::default(),
@@ -3946,6 +4176,7 @@ pub fn run_bar_host() -> i32 {
         usb_eject_anchor_instance: 0,
         start_anchor_instance: 0,
         control_anchor_instance: 0,
+        calendar_anchor_instance: 0,
         last_interacted_tray_instance: 0,
         tray_dblclk_pending: false,
         pending_tray_tooltip: None,
@@ -3989,6 +4220,27 @@ pub fn run_bar_host() -> i32 {
             host.last_theme_seq,
             dcomp_ok,
         ));
+        let mut cal = CalendarNotifyPopup::new(
+            &host.pal_flyout,
+            host.theme.metrics.corner_radius_dip,
+            host.last_theme_seq,
+            dcomp_ok,
+        );
+        if let Some(first_hwnd) = host.runtime.instances.first().map(|i| i.hwnd) {
+            cal.set_owner_notify(first_hwnd, WM_APP_CALENDAR_PREFS_CHANGED);
+        }
+        host.calendar_popup = Some(cal);
+        host.rearm_clock_timers();
+        host.paint_all_bars();
+        let mut toast = NotificationToastPopup::new(
+            &host.pal_flyout,
+            host.theme.metrics.corner_radius_dip,
+            dcomp_ok,
+        );
+        if let Some(first_hwnd) = host.runtime.instances.first().map(|i| i.hwnd) {
+            toast.set_owner_notify(first_hwnd, WM_APP_TOAST_EVENT);
+        }
+        host.notif_toast = Some(toast);
         ensure_mft_index_active();
         if host.runtime.state.island_config.enabled {
             if let Some(prim) = host

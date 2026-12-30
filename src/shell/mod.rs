@@ -54,12 +54,15 @@ pub enum ShellCli {
     Search,
     Run,
     Control,
+    Calendar,
     BarSmokeTest,
     BarQaCapture(PathBuf),
     StartSmokeTest,
     StartQaCapture(PathBuf),
     ControlSmokeTest,
     ControlQaCapture(PathBuf),
+    CalendarSmokeTest,
+    CalendarQaCapture(PathBuf),
     Files {
         path: Option<PathBuf>,
         select: bool,
@@ -149,6 +152,16 @@ where
             }
         }
     }
+    if items.iter().any(|a| a == "--calendar-smoke-test") {
+        return Some(ShellCli::CalendarSmokeTest);
+    }
+    for a in &items {
+        if let Some(dir) = a.strip_prefix("--calendar-qa-capture=") {
+            if !dir.is_empty() {
+                return Some(ShellCli::CalendarQaCapture(PathBuf::from(dir)));
+            }
+        }
+    }
     if items.iter().any(|a| a == "--files-smoke-test") {
         return Some(ShellCli::FilesSmokeTest);
     }
@@ -176,6 +189,9 @@ where
     }
     if items.iter().any(|a| a == "--control") {
         return Some(ShellCli::Control);
+    }
+    if items.iter().any(|a| a == "--calendar") {
+        return Some(ShellCli::Calendar);
     }
     for a in &items {
         if let Some(raw) = a.strip_prefix("--compress-lz4=") {
@@ -212,6 +228,8 @@ pub fn run_args() -> Option<i32> {
         ShellCli::StartQaCapture(dir) => crate::start::run_start_qa_capture(&dir),
         ShellCli::ControlSmokeTest => crate::control::run_control_smoke_test(),
         ShellCli::ControlQaCapture(dir) => crate::control::run_control_qa_capture(&dir),
+        ShellCli::CalendarSmokeTest => crate::calendar::run_calendar_smoke_test(),
+        ShellCli::CalendarQaCapture(dir) => crate::calendar::run_calendar_qa_capture(&dir),
         ShellCli::FilesSmokeTest => crate::files::run_files_smoke_test(),
         ShellCli::FilesQaCapture(dir) => crate::files::run_files_qa_capture(&dir),
         ShellCli::Bar => crate::bar::run_bar_host(),
@@ -220,6 +238,7 @@ pub fn run_args() -> Option<i32> {
         ShellCli::Search => crate::start::run_search_window(),
         ShellCli::Run => crate::start::run_run_window(),
         ShellCli::Control => crate::control::run_control_window(),
+        ShellCli::Calendar => crate::calendar::run_calendar_window(),
         ShellCli::Files {
             path,
             select,
@@ -551,10 +570,16 @@ mod tests {
         assert_eq!(parse_args(["--search"]), Some(ShellCli::Search));
         assert_eq!(parse_args(["--run"]), Some(ShellCli::Run));
         assert_eq!(parse_args(["--control"]), Some(ShellCli::Control));
+        assert_eq!(parse_args(["--calendar"]), Some(ShellCli::Calendar));
         assert_eq!(parse_args(["--control-smoke-test"]), Some(ShellCli::ControlSmokeTest));
         assert_eq!(
             parse_args(["--control-qa-capture=C:\\temp\\ctrl_qa"]),
             Some(ShellCli::ControlQaCapture(PathBuf::from(r"C:\temp\ctrl_qa")))
+        );
+        assert_eq!(parse_args(["--calendar-smoke-test"]), Some(ShellCli::CalendarSmokeTest));
+        assert_eq!(
+            parse_args(["--calendar-qa-capture=C:\\temp\\cal_qa"]),
+            Some(ShellCli::CalendarQaCapture(PathBuf::from(r"C:\temp\cal_qa")))
         );
         assert_eq!(parse_args(["--bar-smoke-test"]), Some(ShellCli::BarSmokeTest));
         assert_eq!(

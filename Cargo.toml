@@ -51,6 +51,7 @@ stream = ["dep:iroh", "dep:tokio", "dep:blake3", "dep:data-encoding", "dep:iroh-
 [dependencies.windows]
 version = "0.62"
 features = [
+    "ApplicationModel",
     "ApplicationModel_DataTransfer",
     "Foundation",
     "Foundation_Collections",
@@ -63,6 +64,9 @@ features = [
     "Storage_Provider",
     "Storage_Search",
     "Storage_Streams",
+    "UI",
+    "UI_Notifications",
+    "UI_Notifications_Management",
     "Wdk",
     "Wdk_Graphics",
     "Wdk_Graphics_Direct3D",

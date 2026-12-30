@@ -7111,3 +7111,68 @@ Não foi possível ligar a Tela Virtual	Could not enable Virtual Display
 Tela Virtual não instalada — abra Prisma	Virtual Display not installed — open Prisma
 
 DTS 5.1 (<28ms)	DTS 5.1 (<28ms)
+
+Confraternização Universal	New Year's Day
+Tiradentes	Tiradentes Day
+Dia do Trabalho	Labor Day
+Independência do Brasil	Independence Day
+Nossa Senhora Aparecida	Our Lady of Aparecida
+Finados	All Souls' Day
+Proclamação da República	Republic Day
+Consciência Negra	Black Consciousness Day
+Natal	Christmas Day
+Véspera de Ano Novo	New Year's Eve
+Carnaval	Carnival
+Sexta-feira Santa	Good Friday
+Páscoa	Easter Sunday
+Corpus Christi	Corpus Christi
+Janeiro	January
+Fevereiro	February
+Março	March
+Abril	April
+Maio	May
+Junho	June
+Julho	July
+Agosto	August
+Setembro	September
+Outubro	October
+Novembro	November
+Dezembro	December
+Sem	Wk
+Hoje	Today
+Feriados	Holidays
+Tóquio	Tokyo
+Londres	London
+Nova York	New York
+Lisboa	Lisbon
+Berlim	Berlin
+Los Angeles	Los Angeles
+Seul	Seoul
+UTC	UTC
++ Fuso	+ Zone
+Foco	Focus
+Foco (pausa)	Focus (paused)
+Pausa	Break
+Pausa (pausa)	Break (paused)
+Não Perturbe ativo	Do Not Disturb active
+Auto DND	Auto DND
+Zerar	Reset
+Sessão de Foco concluída	Focus session complete
+Hora de fazer uma pausa.	Time for a break.
+Pausa concluída	Break complete
+Pronto para a próxima sessão.	Ready for the next session.
+Silenciar	Mute
+WinRT + Balões NIF_INFO + Prisma	WinRT + NIF_INFO Balloons + Prisma
+Balões NIF_INFO + Prisma (WinRT sem permissão)	NIF_INFO Balloons + Prisma (WinRT permission denied)
+Balões NIF_INFO + Prisma ativos	NIF_INFO Balloons + Prisma active
+Nenhuma notificação pendente	No pending notifications
+Toasts WinRT, balões da bandeja e lembretes aparecem aqui.	WinRT toasts, tray balloons, and reminders appear here.
+agora	now
+Sem lembretes para esta data — adicione abaixo.	No reminders for this date — add one below.
+18:30 Tomar remédio · amanhã 09:00 · em 45m ...	18:30 Take meds · tomorrow 09:00 · in 45m ...
+Aceita hora (18:30), data (15/01), relativo (em 45m, +2h), URL ou .exe	Supports time (18:30), date (15/01), relative (in 45m, +2h), URL or .exe
+Agendado	Scheduled
+Digite um horário e título (ex.: 18:30 Tomar remédio)	Enter a time and title (e.g. 18:30 Take meds)
+Digite algo como: 18:30 Tomar remédio	Type something like: 18:30 Take meds
+Informe o texto do lembrete (ex.: 18:30 Tomar remédio)	Enter reminder text (e.g. 18:30 Take meds)
+Inclua horário ou prazo (ex.: 18:30, amanhã 09:00, em 30m)	Include a time or offset (e.g. 18:30, tomorrow 09:00, in 30m)

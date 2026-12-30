@@ -123,10 +123,19 @@ pub fn format_countdown_mm_ss(secs: u32) -> String {
 
 /// Formats current local system clock as `("HH:MM", "DD/MM/YYYY", "DD/MM")`.
 pub fn local_clock_strings() -> (String, String, String) {
+    local_clock_strings_ex(false)
+}
+
+/// Formats current local system clock with optional seconds (`HH:MM:SS` vs `HH:MM`).
+pub fn local_clock_strings_ex(show_seconds: bool) -> (String, String, String) {
     use windows::Win32::Foundation::SYSTEMTIME;
     use windows::Win32::System::SystemInformation::GetLocalTime;
     let st: SYSTEMTIME = unsafe { GetLocalTime() };
-    let hm = format!("{:02}:{:02}", st.wHour, st.wMinute);
+    let hm = if show_seconds {
+        format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond)
+    } else {
+        format!("{:02}:{:02}", st.wHour, st.wMinute)
+    };
     let dmy = format!("{:02}/{:02}/{:04}", st.wDay, st.wMonth, st.wYear);
     let dm = format!("{:02}/{:02}", st.wDay, st.wMonth);
     (hm, dmy, dm)
@@ -845,10 +854,22 @@ pub fn draw_bar_frame<'a>(
             canvas.text_raw(time_r, state.clock_time, 11.5, palette.text, Align::Right, Weight::Semibold);
             canvas.text_raw(date_r, state.clock_date, 10.0, palette.text2, Align::Right, Weight::Regular);
         } else {
-            let time_r = rect(clk_r.x + 2.0, clk_r.y + 4.0, (clk_r.w - 4.0).max(16.0), 16.0);
-            let date_r = rect(clk_r.x + 2.0, clk_r.y + 20.0, (clk_r.w - 4.0).max(16.0), 14.0);
-            canvas.text_fit_raw(time_r, state.clock_time, 11.0, palette.text, Align::Center, Weight::Semibold);
-            canvas.text_fit_raw(date_r, state.clock_date, 9.5, palette.text2, Align::Center, Weight::Regular);
+            if state.clock_time.len() > 5 && clk_r.h >= 42.0 {
+                let (hm, sec) = state.clock_time.split_at(5);
+                let y0 = clk_r.y + ((clk_r.h - 39.0) * 0.5).max(1.0);
+                let time_r = rect(clk_r.x + 2.0, y0, (clk_r.w - 4.0).max(16.0), 14.0);
+                let sec_r = rect(clk_r.x + 2.0, y0 + 14.0, (clk_r.w - 4.0).max(16.0), 12.0);
+                let date_r = rect(clk_r.x + 2.0, y0 + 26.0, (clk_r.w - 4.0).max(16.0), 13.0);
+                canvas.text_fit_raw(time_r, hm, 10.5, palette.text, Align::Center, Weight::Semibold);
+                canvas.text_fit_raw(sec_r, sec, 9.0, palette.text2, Align::Center, Weight::Regular);
+                canvas.text_fit_raw(date_r, state.clock_date, 9.5, palette.text2, Align::Center, Weight::Regular);
+            } else {
+                let y0 = clk_r.y + ((clk_r.h - 30.0) * 0.5).max(2.0);
+                let time_r = rect(clk_r.x + 2.0, y0, (clk_r.w - 4.0).max(16.0), 16.0);
+                let date_r = rect(clk_r.x + 2.0, y0 + 16.0, (clk_r.w - 4.0).max(16.0), 14.0);
+                canvas.text_fit_raw(time_r, state.clock_time, 11.0, palette.text, Align::Center, Weight::Semibold);
+                canvas.text_fit_raw(date_r, state.clock_date, 9.5, palette.text2, Align::Center, Weight::Regular);
+            }
         }
     }
 }

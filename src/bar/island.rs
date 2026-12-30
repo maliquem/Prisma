@@ -122,6 +122,7 @@ pub enum IslandActivityKind {
     Download,
     Hdr10Recording,
     Hdr10Replay,
+    FocusTimer,
 }
 
 impl IslandActivityKind {
@@ -132,6 +133,7 @@ impl IslandActivityKind {
             Self::Download => "Download",
             Self::Hdr10Recording => "REC HDR10",
             Self::Hdr10Replay => "Replay HDR10",
+            Self::FocusTimer => "Foco",
         }
     }
 }
@@ -213,7 +215,11 @@ impl PrismaIslandActivitySnapshot {
         if let Some(eta) = self.eta_secs {
             let m = eta / 60;
             let s = eta % 60;
-            format!("ETA {m:02}:{s:02}")
+            if self.kind == IslandActivityKind::FocusTimer {
+                format!("{m:02}:{s:02}")
+            } else {
+                format!("ETA {m:02}:{s:02}")
+            }
         } else if matches!(
             self.kind,
             IslandActivityKind::Hdr10Recording | IslandActivityKind::Hdr10Replay
@@ -1236,11 +1242,16 @@ pub fn draw_prisma_island(
                 IslandActivityKind::Hdr10Replay => palette.warn,
                 IslandActivityKind::Download => palette.accent,
                 IslandActivityKind::VerifiedCopy => palette.ok,
+                IslandActivityKind::FocusTimer => palette.accent,
             };
             canvas.circle_line(ring_cx, cy, 7.2, palette.border.alpha(0.65), 1.8);
             if let Some(frac) = act.progress {
                 canvas.arc(ring_cx, cy, 7.2, frac.clamp(0.05, 0.999), ring_col, 2.0);
-                let pct_txt = format!("{:.0}%", frac * 100.0);
+                let pct_txt = if act.kind == IslandActivityKind::FocusTimer {
+                    act.format_time_badge()
+                } else {
+                    format!("{:.0}%", frac * 100.0)
+                };
                 canvas.text_raw(
                     rect(ring_cx + 11.0, bounds.y, (bounds.right() - ring_cx - 18.0).max(24.0), row_h),
                     &pct_txt,
@@ -1463,6 +1474,7 @@ pub fn draw_prisma_island(
             IslandActivityKind::Hdr10Replay => palette.warn,
             IslandActivityKind::Download => palette.accent,
             IslandActivityKind::VerifiedCopy => palette.ok,
+            IslandActivityKind::FocusTimer => palette.accent,
         };
 
         // Mini progress ring on left of transfer card
