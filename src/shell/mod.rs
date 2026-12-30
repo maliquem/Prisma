@@ -4,9 +4,12 @@
 //! - `comp`: Direct2D 1.1 + Direct3D 11 + DirectComposition surface, DWM backdrop & Game Focus Freeze
 //! - Early CLI dispatch (`--bar-watch=<pid>`, `--bar`, `--files [path] [--select]`, `--shell-smoke-test`)
 
+pub mod adoption;
 pub mod comp;
 pub mod ipc;
 pub mod theme;
+pub mod wallpaper;
+pub mod win_shortcuts;
 
 use std::path::{Path, PathBuf};
 
@@ -55,6 +58,9 @@ pub enum ShellCli {
     Run,
     Control,
     Calendar,
+    Wallpaper,
+    Desktop,
+    ShellPure,
     BarSmokeTest,
     BarQaCapture(PathBuf),
     StartSmokeTest,
@@ -63,6 +69,8 @@ pub enum ShellCli {
     ControlQaCapture(PathBuf),
     CalendarSmokeTest,
     CalendarQaCapture(PathBuf),
+    DesktopSmokeTest,
+    DesktopQaCapture(PathBuf),
     Files {
         path: Option<PathBuf>,
         select: bool,
@@ -162,6 +170,16 @@ where
             }
         }
     }
+    if items.iter().any(|a| a == "--desktop-smoke-test") {
+        return Some(ShellCli::DesktopSmokeTest);
+    }
+    for a in &items {
+        if let Some(dir) = a.strip_prefix("--desktop-qa-capture=") {
+            if !dir.is_empty() {
+                return Some(ShellCli::DesktopQaCapture(PathBuf::from(dir)));
+            }
+        }
+    }
     if items.iter().any(|a| a == "--files-smoke-test") {
         return Some(ShellCli::FilesSmokeTest);
     }
@@ -192,6 +210,15 @@ where
     }
     if items.iter().any(|a| a == "--calendar") {
         return Some(ShellCli::Calendar);
+    }
+    if items.iter().any(|a| a == "--wallpaper") {
+        return Some(ShellCli::Wallpaper);
+    }
+    if items.iter().any(|a| a == "--desktop") {
+        return Some(ShellCli::Desktop);
+    }
+    if items.iter().any(|a| a == "--shell-pure") {
+        return Some(ShellCli::ShellPure);
     }
     for a in &items {
         if let Some(raw) = a.strip_prefix("--compress-lz4=") {
@@ -230,6 +257,8 @@ pub fn run_args() -> Option<i32> {
         ShellCli::ControlQaCapture(dir) => crate::control::run_control_qa_capture(&dir),
         ShellCli::CalendarSmokeTest => crate::calendar::run_calendar_smoke_test(),
         ShellCli::CalendarQaCapture(dir) => crate::calendar::run_calendar_qa_capture(&dir),
+        ShellCli::DesktopSmokeTest => crate::files::run_desktop_smoke_test(),
+        ShellCli::DesktopQaCapture(dir) => crate::files::run_desktop_qa_capture(&dir),
         ShellCli::FilesSmokeTest => crate::files::run_files_smoke_test(),
         ShellCli::FilesQaCapture(dir) => crate::files::run_files_qa_capture(&dir),
         ShellCli::Bar => crate::bar::run_bar_host(),
@@ -239,6 +268,9 @@ pub fn run_args() -> Option<i32> {
         ShellCli::Run => crate::start::run_run_window(),
         ShellCli::Control => crate::control::run_control_window(),
         ShellCli::Calendar => crate::calendar::run_calendar_window(),
+        ShellCli::Wallpaper => wallpaper::run_wallpaper_host(),
+        ShellCli::Desktop => crate::files::desktop::run_desktop_host(),
+        ShellCli::ShellPure => adoption::run_pure_shell_supervisor(),
         ShellCli::Files {
             path,
             select,
@@ -455,7 +487,7 @@ pub fn run_bar_watch(pid: u32) -> i32 {
         return 1;
     }
     watch_pid_then(pid, || {
-        let _ = restore_native_taskbars();
+        adoption::ensure_explorer_shell_running();
     });
     0
 }

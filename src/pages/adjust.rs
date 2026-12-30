@@ -389,7 +389,7 @@ fn wrap_h(s: &str, size: f32, w: f32) -> f32 {
 }
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
-    let names = ["Geral", "Funções", "Exportar"].map(tr);
+    let names = ["Geral", "Funções", "Exportar", "Prisma Shell"].map(tr);
     let tabs_w: f32 = names.iter().map(|n| measure_raw(n, 14.0, Weight::Semibold) + 28.0).sum::<f32>() + 4.0 * (names.len().saturating_sub(1) as f32);
     let show_defaults = app.adj_tab == 0;
     let right_end = if show_defaults { a.right() - 124.0 - 12.0 } else { a.right() - 28.0 };
@@ -398,6 +398,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let sub = match app.adj_tab {
         1 => "Ligue ou desligue cada função do Prisma. Desligada, some da barra lateral e para de rodar.",
         2 => "Exportar e importar configurações por função (.prisma-cfg.zip).",
+        3 => "Níveis de Adoção Progressiva 1–3, Papel de Parede HDR10, Área de Trabalho Nível 3 e suíte Win+*.",
         _ => "Início com o Windows, permissões, integrações, atalhos gerais e atualizações.",
     };
     let hw = (tx - 16.0 - (a.x + 28.0)).max(120.0);
@@ -415,6 +416,10 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     }
     if app.adj_tab == 2 {
         draw_export(ui, app, view);
+        return;
+    }
+    if app.adj_tab == 3 {
+        draw_shell_tab(ui, app, view);
         return;
     }
 
@@ -1584,6 +1589,303 @@ fn draw_export_preview(ui: &mut Ui, app: &mut App, view: Rect, cw: f32, mut prev
             Err(e) => app.toast.info(&e),
         }
     }
+}
+
+struct ShellTabCache {
+    adopt: crate::shell::adoption::ShellAdoptionState,
+    wp: crate::shell::wallpaper::WallpaperState,
+    desk: crate::files::desktop::DesktopLayoutsState,
+    sc: crate::shell::win_shortcuts::WinShortcutsConfig,
+}
+
+thread_local! {
+    static SHELL_TAB_CACHE: RefCell<Option<ShellTabCache>> = const { RefCell::new(None) };
+}
+
+fn draw_shell_tab(ui: &mut Ui, app: &mut App, view: Rect) {
+    use crate::bar::state::{TestModeState, DEFAULT_TEST_MODE_SECS};
+    use crate::files::desktop::{DesktopIconScale, DesktopLayoutsState};
+    use crate::shell::adoption::{
+        apply_level3_pure_shell, revert_to_explorer_live, spawn_shell_component,
+        sync_bar_test_mode, AdoptionLevel, LiveWinlogonBackend, ShellAdoptionState,
+    };
+    use crate::shell::wallpaper::{WallpaperMode, WallpaperState};
+    use crate::shell::win_shortcuts::WinShortcutsConfig;
+
+    let mut cache = SHELL_TAB_CACHE.with(|c| {
+        c.borrow_mut()
+            .take()
+            .unwrap_or_else(|| ShellTabCache {
+                adopt: ShellAdoptionState::load(),
+                wp: WallpaperState::load(),
+                desk: DesktopLayoutsState::load(),
+                sc: WinShortcutsConfig::load(),
+            })
+    });
+
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if cache.adopt.tick_safe_test(now_s) {
+        if let Ok(reverted) = revert_to_explorer_live() {
+            cache.adopt = reverted;
+        } else {
+            let _ = cache.adopt.save();
+        }
+        app.register_hotkeys();
+    }
+
+    let cw = view.w - 12.0;
+    let total_h = 720.0f32;
+    ui.begin_scroll("adj-shell-scroll", view, total_h);
+    let mut y = view.y;
+
+    // 1. Progressive Adoption Levels 1-3 card (Section 1.2)
+    let card_levels = rect(view.x, y, cw, 250.0);
+    ui.card(card_levels);
+    ui.c.text_fit(
+        rect(card_levels.x + 16.0, card_levels.y + 14.0, cw - 220.0, 22.0),
+        "Níveis de Adoção Progressiva (1–3)",
+        16.0,
+        TEXT,
+        Align::Left,
+        Weight::Semibold,
+    );
+    if ui.button(
+        "shell-revert-explorer",
+        rect(card_levels.right() - 208.0, card_levels.y + 10.0, 192.0, 32.0),
+        "Reverter para Explorer",
+        false,
+    ) {
+        match revert_to_explorer_live() {
+            Ok(reverted) => {
+                cache.adopt = reverted;
+                app.register_hotkeys();
+                app.toast.info("Shell revertido para explorer.exe (Nível 1)");
+            }
+            Err(e) => app.toast.info(&e),
+        }
+    }
+
+    let col_w = ((cw - 32.0 - 20.0) / 3.0).floor();
+    for (idx, lvl) in AdoptionLevel::ALL.iter().copied().enumerate() {
+        let cx = card_levels.x + 16.0 + idx as f32 * (col_w + 10.0);
+        let cr = rect(cx, card_levels.y + 52.0, col_w, 182.0);
+        let active = cache.adopt.level == lvl;
+        if active {
+            tinted_card(ui, cr, ACCENT);
+        } else {
+            ui.card(cr);
+        }
+        ui.c.text_fit(
+            rect(cr.x + 12.0, cr.y + 10.0, cr.w - 24.0, 20.0),
+            lvl.title_pt(),
+            13.0,
+            TEXT,
+            Align::Left,
+            Weight::Semibold,
+        );
+        ui.c.text_wrap(
+            rect(cr.x + 12.0, cr.y + 34.0, cr.w - 24.0, 96.0),
+            lvl.summary_pt(),
+            11.5,
+            MUTED,
+            Weight::Regular,
+        );
+        let btn_r = rect(cr.x + 12.0, cr.bottom() - 40.0, cr.w - 24.0, 30.0);
+        match lvl {
+            AdoptionLevel::Level1Companion => {
+                if ui.button("shell-lvl-1", btn_r, if active { "Ativo (Nível 1)" } else { "Ativar Nível 1" }, active) {
+                    if let Ok(reverted) = revert_to_explorer_live() {
+                        cache.adopt = reverted;
+                        app.register_hotkeys();
+                        app.toast.info("Nível 1 — Companheiro ativo");
+                    }
+                }
+            }
+            AdoptionLevel::Level2BarAndFiles => {
+                let lbl = if let Some(rem) = cache.adopt.test_mode_remaining_secs(now_s) {
+                    format!("{} ({}:{:02})", tr("Confirmar"), rem / 60, rem % 60)
+                } else if active {
+                    tr("Ativo (Nível 2)").into_owned()
+                } else {
+                    tr("Testar 15 min (Nível 2)").into_owned()
+                };
+                if ui.button("shell-lvl-2", btn_r, &lbl, active) {
+                    if cache.adopt.test_mode_remaining_secs(now_s).is_some() {
+                        cache.adopt.confirm_level2();
+                        let _ = cache.adopt.save();
+                        sync_bar_test_mode(TestModeState::ConfirmedPermanent);
+                        app.register_hotkeys();
+                        app.toast.info("Nível 2 confirmado");
+                    } else {
+                        cache.adopt.begin_level2_safe_test(now_s);
+                        let _ = cache.adopt.save();
+                        sync_bar_test_mode(TestModeState::ActiveCountdown {
+                            started_unix_ms: now_s.saturating_mul(1000),
+                            duration_secs: DEFAULT_TEST_MODE_SECS,
+                        });
+                        app.register_hotkeys();
+                        let _ = spawn_shell_component("--bar");
+                        app.toast.info("Modo Teste de 15 minutos iniciado para a Barra");
+                    }
+                }
+            }
+            AdoptionLevel::Level3PureShell => {
+                if ui.button(
+                    "shell-lvl-3",
+                    btn_r,
+                    if active { "Ativo (Modo Puro)" } else { "Ativar Nível 3 (Opt-in)" },
+                    active,
+                ) {
+                    ui.ask(
+                        "shell-lvl3-confirm",
+                        "Ativar Nível 3 (Modo Puro)?",
+                        "Define HKCU\\...\\Winlogon\\Shell para o Prisma (--shell-pure) com sentinela --bar-watch e reversão em 1 clique. Só afeta a sua conta atual.",
+                    );
+                }
+            }
+        }
+    }
+    if ui.answered("shell-lvl3-confirm") {
+        if let Ok(exe) = std::env::current_exe() {
+            let mut backend = LiveWinlogonBackend;
+            match apply_level3_pure_shell(&mut cache.adopt, &mut backend, &exe, true) {
+                Ok(_) => {
+                    let _ = cache.adopt.save();
+                    app.register_hotkeys();
+                    app.toast.info("Nível 3 configurado (Winlogon\\Shell com --bar-watch)");
+                }
+                Err(e) => app.toast.info(&e),
+            }
+        }
+    }
+    y = card_levels.bottom() + 12.0;
+
+    // 2. Wallpaper Engine (Item 1.8) + Level-3 Desktop Icons (Item 7.11) side by side
+    let half = ((cw - 12.0) / 2.0).floor();
+    let right_w = cw - half - 12.0;
+
+    let card_wp = rect(view.x, y, half, 210.0);
+    ui.card(card_wp);
+    ui.c.text_fit(
+        rect(card_wp.x + 16.0, card_wp.y + 12.0, half - 32.0, 22.0),
+        "Motor de Papel de Parede (HDR10 / Vídeo)",
+        14.5,
+        TEXT,
+        Align::Left,
+        Weight::Semibold,
+    );
+    let mut wp_dirty = false;
+    let mut mode_idx = match cache.wp.mode {
+        WallpaperMode::StaticImage => 0usize,
+        WallpaperMode::Slideshow => 1,
+        WallpaperMode::LoopingVideo => 2,
+    };
+    let mode_labels = ["Estático", "Slides", "Vídeo"];
+    if ui.segment("shell-wp-mode", card_wp.x + 16.0, card_wp.y + 42.0, 30.0, &mode_labels, &mut mode_idx) {
+        cache.wp.mode = match mode_idx {
+            1 => WallpaperMode::Slideshow,
+            2 => WallpaperMode::LoopingVideo,
+            _ => WallpaperMode::StaticImage,
+        };
+        wp_dirty = true;
+    }
+    if ui.switch("shell-wp-occ", rect(card_wp.x + 16.0, card_wp.y + 82.0, half - 32.0, 28.0), "Pausar em 0,0% GPU quando ocluído ou em jogo", &mut cache.wp.pause_when_occluded) {
+        wp_dirty = true;
+    }
+    if ui.switch("shell-wp-we", rect(card_wp.x + 16.0, card_wp.y + 116.0, half - 32.0, 28.0), "Coexistir automaticamente com Wallpaper Engine", &mut cache.wp.coexist_with_wallpaper_engine) {
+        wp_dirty = true;
+    }
+    if ui.button("shell-wp-launch", rect(card_wp.x + 16.0, card_wp.bottom() - 42.0, 180.0, 30.0), "Abrir Host Wallpaper", false) {
+        let _ = spawn_shell_component("--wallpaper");
+    }
+    if wp_dirty {
+        let _ = cache.wp.save();
+    }
+
+    let card_desk = rect(view.x + half + 12.0, y, right_w, 210.0);
+    ui.card(card_desk);
+    ui.c.text_fit(
+        rect(card_desk.x + 16.0, card_desk.y + 12.0, right_w - 32.0, 22.0),
+        "Área de Trabalho Nível 3 (Ícones)",
+        14.5,
+        TEXT,
+        Align::Left,
+        Weight::Semibold,
+    );
+    let mut desk_dirty = false;
+    let mut scale_idx = match cache.desk.scale {
+        DesktopIconScale::Compact => 0usize,
+        DesktopIconScale::Normal => 1,
+        DesktopIconScale::Large => 2,
+    };
+    let scale_labels = ["Compacto", "Normal", "Grande"];
+    if ui.segment("shell-desk-scale", card_desk.x + 16.0, card_desk.y + 42.0, 30.0, &scale_labels, &mut scale_idx) {
+        cache.desk.scale = match scale_idx {
+            0 => DesktopIconScale::Compact,
+            2 => DesktopIconScale::Large,
+            _ => DesktopIconScale::Normal,
+        };
+        desk_dirty = true;
+    }
+    if ui.switch("shell-desk-show", rect(card_desk.x + 16.0, card_desk.y + 82.0, right_w - 32.0, 28.0), "Exibir ícones da área de trabalho", &mut cache.desk.show_icons) {
+        desk_dirty = true;
+    }
+    if ui.switch("shell-desk-grid", rect(card_desk.x + 16.0, card_desk.y + 116.0, right_w - 32.0, 28.0), "Alinhar à grade e salvar por perfil de monitor", &mut cache.desk.snap_to_grid) {
+        desk_dirty = true;
+    }
+    if ui.button("shell-desk-launch", rect(card_desk.x + 16.0, card_desk.bottom() - 42.0, 180.0, 30.0), "Abrir Host Desktop", false) {
+        let _ = spawn_shell_component("--desktop");
+    }
+    if desk_dirty {
+        let _ = cache.desk.save();
+    }
+    y = card_wp.bottom() + 12.0;
+
+    // 3. Snap Layouts, Virtual Desktops & Win+* Global Suite card (Items 6.8 & 6.9)
+    let card_sc = rect(view.x, y, cw, 224.0);
+    ui.card(card_sc);
+    ui.c.text_fit(
+        rect(card_sc.x + 16.0, card_sc.y + 12.0, cw - 32.0, 22.0),
+        "Snap Layouts, Áreas Virtuais & Suíte Win+*",
+        14.5,
+        TEXT,
+        Align::Left,
+        Weight::Semibold,
+    );
+    let mut sc_dirty = false;
+    if ui.switch("shell-sc-master", rect(card_sc.x + 16.0, card_sc.y + 42.0, cw - 32.0, 28.0), "Ativar suíte global Win+* no Nível 1 (ativa por padrão nos Níveis 2 e 3)", &mut cache.sc.enabled) {
+        sc_dirty = true;
+    }
+    if ui.switch("shell-sc-snap", rect(card_sc.x + 16.0, card_sc.y + 76.0, half - 24.0, 28.0), "Snap Layouts (Win+Z / topo) e Win+Setas", &mut cache.sc.win_z_and_arrows_snap) {
+        sc_dirty = true;
+    }
+    if ui.switch("shell-sc-vdesk", rect(card_sc.x + 16.0 + half, card_sc.y + 76.0, right_w - 24.0, 28.0), "Visão de Tarefas (Win+Tab) e Áreas Virtuais", &mut cache.sc.win_tab_virtual_desktops) {
+        sc_dirty = true;
+    }
+    if ui.switch("shell-sc-clip", rect(card_sc.x + 16.0, card_sc.y + 110.0, half - 24.0, 28.0), "Histórico Win+V (respeita gerenciadores de senha)", &mut cache.sc.win_v_clipboard) {
+        sc_dirty = true;
+    }
+    if ui.switch("shell-sc-emoji", rect(card_sc.x + 16.0 + half, card_sc.y + 110.0, right_w - 24.0, 28.0), "Seletor de Emojis & Símbolos (Win+.)", &mut cache.sc.win_dot_emoji) {
+        sc_dirty = true;
+    }
+    if ui.switch("shell-sc-cap", rect(card_sc.x + 16.0, card_sc.y + 144.0, half - 24.0, 28.0), "PrtSc / Win+Shift+S (Captura HDR10 + OCR + Fixar)", &mut cache.sc.prtsc_and_win_shift_s_capture) {
+        sc_dirty = true;
+    }
+    if ui.switch("shell-sc-rec", rect(card_sc.x + 16.0 + half, card_sc.y + 144.0, right_w - 24.0, 28.0), "Win+Shift+R / Win+Alt+R (NVENC/AMF + Island)", &mut cache.sc.win_shift_r_and_alt_r_record) {
+        sc_dirty = true;
+    }
+    if sc_dirty {
+        let _ = cache.sc.save();
+        app.register_hotkeys();
+    }
+    ui.end_scroll();
+
+    SHELL_TAB_CACHE.with(|c| {
+        *c.borrow_mut() = Some(cache);
+    });
 }
 
 #[cfg(test)]

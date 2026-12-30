@@ -20,6 +20,7 @@ pub mod native_tray;
 pub mod preview;
 pub mod qa;
 pub mod render;
+pub mod snap_vdesk;
 pub mod state;
 pub mod tray;
 pub mod windows;

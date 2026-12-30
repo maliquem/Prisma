@@ -7176,3 +7176,50 @@ Digite um horário e título (ex.: 18:30 Tomar remédio)	Enter a time and title 
 Digite algo como: 18:30 Tomar remédio	Type something like: 18:30 Take meds
 Informe o texto do lembrete (ex.: 18:30 Tomar remédio)	Enter reminder text (e.g. 18:30 Take meds)
 Inclua horário ou prazo (ex.: 18:30, amanhã 09:00, em 30m)	Include a time or offset (e.g. 18:30, tomorrow 09:00, in 30m)
+
+Prisma Shell	Prisma Shell
+Níveis de Adoção Progressiva 1–3, Papel de Parede HDR10, Área de Trabalho Nível 3 e suíte Win+*.	Progressive Adoption Levels 1–3, HDR10 Wallpaper, Level-3 Desktop & Win+* suite.
+Níveis de Adoção Progressiva (1–3)	Progressive Adoption Levels (1–3)
+Reverter para Explorer	Revert to Explorer
+Shell revertido para explorer.exe (Nível 1)	Shell reverted to explorer.exe (Level 1)
+Ativo (Nível 1)	Active (Level 1)
+Ativar Nível 1	Enable Level 1
+Nível 1 — Companheiro ativo	Level 1 — Companion active
+Ativo (Nível 2)	Active (Level 2)
+Testar 15 min (Nível 2)	Test 15 min (Level 2)
+Nível 2 confirmado	Level 2 confirmed
+Modo Teste de 15 minutos iniciado para a Barra	15-Minute Safe Test Mode started for Prisma Bar
+Ativo (Modo Puro)	Active (Pure Mode)
+Ativar Nível 3 (Opt-in)	Enable Level 3 (Opt-in)
+Ativar Nível 3 (Modo Puro)?	Enable Level 3 (Pure Mode)?
+Define HKCU\...\Winlogon\Shell para o Prisma (--shell-pure) com sentinela --bar-watch e reversão em 1 clique. Só afeta a sua conta atual.	Sets HKCU\...\Winlogon\Shell to Prisma (--shell-pure) with --bar-watch recovery and 1-click revert. Affects only your current user account.
+Nível 3 configurado (Winlogon\Shell com --bar-watch)	Level 3 configured (Winlogon\Shell with --bar-watch)
+Motor de Papel de Parede (HDR10 / Vídeo)	Wallpaper Engine (HDR10 / Video)
+Estático	Static
+Slides	Slideshow
+Vídeo	Video
+Pausar em 0,0% GPU quando ocluído ou em jogo	Pause at 0.0% GPU when occluded or in-game
+Coexistir automaticamente com Wallpaper Engine	Coexist automatically with Wallpaper Engine
+Abrir Host Wallpaper	Launch Wallpaper Host
+Área de Trabalho Nível 3 (Ícones)	Level-3 Desktop (Icons)
+Compacto	Compact
+Normal	Normal
+Grande	Large
+Exibir ícones da área de trabalho	Show desktop icons
+Alinhar à grade e salvar por perfil de monitor	Snap to grid & save per monitor profile
+Abrir Host Desktop	Launch Desktop Host
+Snap Layouts, Áreas Virtuais & Suíte Win+*	Snap Layouts, Virtual Desktops & Win+* Suite
+Ativar suíte global Win+* no Nível 1 (ativa por padrão nos Níveis 2 e 3)	Enable global Win+* suite in Level 1 (active by default in Levels 2 & 3)
+Snap Layouts (Win+Z / topo) e Win+Setas	Snap Layouts (Win+Z / top edge) & Win+Arrows
+Visão de Tarefas (Win+Tab) e Áreas Virtuais	Task View (Win+Tab) & Virtual Desktops
+Histórico Win+V (respeita gerenciadores de senha)	Win+V Clipboard History (respects password managers)
+Seletor de Emojis & Símbolos (Win+.)	Emoji & Symbol Picker (Win+.)
+PrtSc / Win+Shift+S (Captura HDR10 + OCR + Fixar)	PrtSc / Win+Shift+S (HDR10 Capture + OCR + Pin)
+Win+Shift+R / Win+Alt+R (NVENC/AMF + Island)	Win+Shift+R / Win+Alt+R (NVENC/AMF + Island)
+Nível 1 — Companheiro	Level 1 — Companion
+Nível 2 — Barra e Explorador	Level 2 — Bar & File Explorer
+Nível 3 — Modo Puro (Sem explorer.exe)	Level 3 — Pure Mode (No explorer.exe)
+Risco zero: mantém a barra e área de trabalho do Windows 11 intactas e ativa Prisma Files, QuickView e Prisma Island.	Zero risk: keeps the native Windows 11 taskbar and desktop intact while enabling Prisma Files, QuickView, and Prisma Island.
+Substitui a Barra de Tarefas e o Explorador mantendo explorer.exe vivo, com Modo Teste de 15 minutos e reversão automática.	Replaces the Taskbar and File Explorer while keeping explorer.exe alive, with 15-Minute Safe Test Mode and auto-revert.
+Assume o Shell completo sem explorer.exe (Winlogon\Shell opt-in), com ícones da Área de Trabalho, Snap, Áreas Virtuais e sentinela --bar-watch.	Takes over the full Shell without explorer.exe (Winlogon\Shell opt-in), with Desktop icons, Snap, Virtual Desktops, and --bar-watch watchdog.
+Confirmar	Confirm

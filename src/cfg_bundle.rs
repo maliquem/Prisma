@@ -24,7 +24,7 @@ const MAX_PRE_IMPORT_BACKUPS: usize = 3;
 static UNDO_BACKUP_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Sidecars JSON (`<data_dir>/*.json`) mapeados exatamente para a função dona.
-const EXT_JSON_FILES: [(&str, Feature); 14] = [
+const EXT_JSON_FILES: [(&str, Feature); 19] = [
     ("home_ext.json", Feature::General),
     ("widget_ext.json", Feature::General),
     ("shell_theme.json", Feature::General),
@@ -33,6 +33,11 @@ const EXT_JSON_FILES: [(&str, Feature); 14] = [
     ("start_state.json", Feature::General),
     ("control_state.json", Feature::General),
     ("calendar_state.json", Feature::General),
+    ("wallpaper_state.json", Feature::General),
+    ("desktop_layouts.json", Feature::General),
+    ("shell_shortcuts.json", Feature::General),
+    ("shell_adoption.json", Feature::General),
+    ("vdesk_state.json", Feature::General),
     ("shortcuts_ext.json", Feature::Shortcuts),
     ("fullscreen_ext.json", Feature::Fullscreen),
     ("mic_ext.json", Feature::SoundEq),
@@ -1292,6 +1297,41 @@ fn adapt_ext_json(file_name: &str, raw: &[u8], index: &ProgramIndex, report: &mu
             }
             Err(_) => false,
         },
+        "wallpaper_state.json" => match serde_json::from_value::<crate::shell::wallpaper::WallpaperState>(val.clone()) {
+            Ok(st) => {
+                val = serde_json::to_value(st.sanitized()).ok()?;
+                true
+            }
+            Err(_) => false,
+        },
+        "desktop_layouts.json" => match serde_json::from_value::<crate::files::desktop::DesktopLayoutsState>(val.clone()) {
+            Ok(st) => {
+                val = serde_json::to_value(st.sanitized()).ok()?;
+                true
+            }
+            Err(_) => false,
+        },
+        "shell_shortcuts.json" => match serde_json::from_value::<crate::shell::win_shortcuts::WinShortcutsConfig>(val.clone()) {
+            Ok(st) => {
+                val = serde_json::to_value(st.sanitized()).ok()?;
+                true
+            }
+            Err(_) => false,
+        },
+        "shell_adoption.json" => match serde_json::from_value::<crate::shell::adoption::ShellAdoptionState>(val.clone()) {
+            Ok(st) => {
+                val = serde_json::to_value(st.sanitized_for_import()).ok()?;
+                true
+            }
+            Err(_) => false,
+        },
+        "vdesk_state.json" => match serde_json::from_value::<crate::bar::snap_vdesk::VirtualDesktopState>(val.clone()) {
+            Ok(st) => {
+                val = serde_json::to_value(st.sanitized()).ok()?;
+                true
+            }
+            Err(_) => false,
+        },
         "shortcuts_ext.json" => serde_json::from_value::<crate::sys::quick::ShortcutsExt>(val.clone()).is_ok(),
         "fullscreen_ext.json" => serde_json::from_value::<crate::sys::fullscreen::FullscreenExtConfig>(val.clone()).is_ok(),
         "mic_ext.json" => serde_json::from_value::<crate::sys::audio::MicExtConfig>(val.clone()).is_ok(),
@@ -2525,6 +2565,42 @@ mod tests {
             serde_json::to_vec_pretty(&cal_st).unwrap(),
         )
         .unwrap();
+        let mut wp_st = crate::shell::wallpaper::WallpaperState::default();
+        wp_st.enabled = true;
+        wp_st.hdr_paper_white_nits = 220.0;
+        std::fs::write(
+            dirs.data.join("wallpaper_state.json"),
+            serde_json::to_vec_pretty(&wp_st).unwrap(),
+        )
+        .unwrap();
+        let mut desk_st = crate::files::desktop::DesktopLayoutsState::default();
+        desk_st.scale = crate::files::desktop::DesktopIconScale::Compact;
+        std::fs::write(
+            dirs.data.join("desktop_layouts.json"),
+            serde_json::to_vec_pretty(&desk_st).unwrap(),
+        )
+        .unwrap();
+        let mut sc_st = crate::shell::win_shortcuts::WinShortcutsConfig::default();
+        sc_st.enabled = true;
+        std::fs::write(
+            dirs.data.join("shell_shortcuts.json"),
+            serde_json::to_vec_pretty(&sc_st).unwrap(),
+        )
+        .unwrap();
+        let mut adopt_st = crate::shell::adoption::ShellAdoptionState::default();
+        adopt_st.level = crate::shell::adoption::AdoptionLevel::Level3PureShell;
+        adopt_st.level3_explicit_opt_in = true;
+        std::fs::write(
+            dirs.data.join("shell_adoption.json"),
+            serde_json::to_vec_pretty(&adopt_st).unwrap(),
+        )
+        .unwrap();
+        let vdesk_st = crate::bar::snap_vdesk::VirtualDesktopState::default();
+        std::fs::write(
+            dirs.data.join("vdesk_state.json"),
+            serde_json::to_vec_pretty(&vdesk_st).unwrap(),
+        )
+        .unwrap();
         std::fs::write(
             dirs.data.join("shortcuts_ext.json"),
             r#"{"version":1,"run_opts":{"d:\\old\\7zfm.exe":{"args":"\"D:\\Old\\7zFM.exe\" --flag","working_dir":"","window_mode":1,"quake_toggle":false}}}"#,
@@ -2581,6 +2657,20 @@ mod tests {
         assert_eq!(ctrl_after.night_light_kelvin, 3600);
         let cal_after = crate::calendar::state::CalendarState::load_from(&dirs_dst.data.join("calendar_state.json"));
         assert!(cal_after.week_starts_monday);
+        let wp_after = crate::shell::wallpaper::WallpaperState::load_from(&dirs_dst.data.join("wallpaper_state.json"));
+        assert!(wp_after.enabled);
+        assert!((wp_after.hdr_paper_white_nits - 220.0).abs() < 1e-3);
+        let desk_after = crate::files::desktop::DesktopLayoutsState::load_from(&dirs_dst.data.join("desktop_layouts.json"));
+        assert_eq!(desk_after.scale, crate::files::desktop::DesktopIconScale::Compact);
+        let sc_after = crate::shell::win_shortcuts::WinShortcutsConfig::load_from(&dirs_dst.data.join("shell_shortcuts.json"));
+        assert!(sc_after.enabled);
+        assert!(sc_after.respect_password_manager_exclusion);
+        // Security invariant: importing shell_adoption.json must never auto-elevate to Level 3.
+        let adopt_after = crate::shell::adoption::ShellAdoptionState::load_from(&dirs_dst.data.join("shell_adoption.json"));
+        assert_eq!(adopt_after.level, crate::shell::adoption::AdoptionLevel::Level1Companion);
+        assert!(!adopt_after.level3_explicit_opt_in);
+        let vdesk_after = crate::bar::snap_vdesk::VirtualDesktopState::load_from(&dirs_dst.data.join("vdesk_state.json"));
+        assert_eq!(vdesk_after.desktops.len(), 3);
         assert!(cal_after.clock_show_seconds);
         assert_eq!(cal_after.pomodoro_focus_mins, 50);
 

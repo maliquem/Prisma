@@ -1,8 +1,8 @@
 # Plano: Prisma Shell, Barra de Tarefas e Gerenciador de Arquivos (Paridade 100%)
 
 Serve para: guiar a arquitetura, o roteiro técnico em 8 fases e o checklist de paridade 100% (Windows 11 + WinRust + recursos exclusivos do Prisma) para transformar o Prisma em substituto progressivo, modular e ultraleve do Shell, da Barra de Tarefas e do Explorador de Arquivos em Rust puro (`Direct2D` / `DirectComposition`).
-Estado (2026-12-29): **Fases 1, 2, 3, 4 (core 6.1–6.7, 6.10), 5, 6 e 7 concluídas** (`65/69` itens no checklist mestre: `8/9` Módulo 1 em `src/shell/` + `9/9` Módulo 2 em `src/start/` + `10/10` Módulo 3 em `src/control/` + `4/4` Módulo 4 em `src/calendar/` + `6/6` Módulo 5 em `src/bar/{tray.rs,native_tray.rs,island.rs}` + `8/10` Módulo 6 em `src/bar/{mod.rs,state.rs,appbar.rs,windows.rs,preview.rs,jumplist.rs,render.rs,qa.rs}` + `10/11` Módulo 7 e `10/10` Módulo 8 em `src/files/`); itens `6.8`–`6.9` (Fase 8) e Fase 8 pendentes.
-Próximo passo: iniciar a **Fase 8** (Área de Trabalho Nível 3, Snap Layouts, Áreas Virtuais & Suíte `Win+*`).
+Estado (2026-12-29): **Fases 1, 2, 3, 4, 5, 6, 7 e 8 concluídas — Paridade 100%** (`69/69` itens no checklist mestre: `9/9` Módulo 1 em `src/shell/` + `9/9` Módulo 2 em `src/start/` + `10/10` Módulo 3 em `src/control/` + `4/4` Módulo 4 em `src/calendar/` + `6/6` Módulo 5 em `src/bar/{tray.rs,native_tray.rs,island.rs}` + `10/10` Módulo 6 em `src/bar/{mod.rs,state.rs,appbar.rs,windows.rs,preview.rs,jumplist.rs,snap_vdesk.rs,render.rs,qa.rs}` + `src/shell/win_shortcuts.rs` + `11/11` Módulo 7 e `10/10` Módulo 8 em `src/files/` + Níveis de Adoção Progressiva 1–3 em `src/shell/adoption.rs` e `src/pages/adjust.rs`).
+Próximo passo: manutenção contínua, telemetria de desempenho e empacotamento de release final.
 
 ---
 
@@ -21,9 +21,9 @@ O Prisma Shell segue o princípio de **processos separados por papel** e **zero 
 
 ### 1.2 Os 3 Níveis de Adoção Progressiva
 
-- [ ] **Nível 1 — Companheiro (Zero risco, `explorer.exe` intacto):** mantém barra de tarefas e área de trabalho originais do Windows 11; habilita o `Prisma Files` (`--files`), interceptação opcional de atalhos (`Win+E`), QuickView (`Espaço`), Prisma Island / Barra flutuante e integração com a Área de Controle sem alterar o Shell padrão.
-- [ ] **Nível 2 — Substituição da Barra e do Explorador (`explorer.exe` vivo + Modo Teste de 15 Minutos):** oculta `Shell_TrayWnd` / `Shell_SecondaryTrayWnd` e ativa o `prisma.exe --bar` + `Prisma Files`, mantendo o processo `explorer.exe` vivo em segundo plano para máxima compatibilidade com diálogos legados e serviços de nuvem. Inclui **Modo Teste de 15 Minutos** com contagem regressiva e reversão automática caso a usuária não confirme.
-- [ ] **Nível 3 — Modo Puro (Sem `explorer.exe`):** o Prisma assume integralmente o Shell do usuário (`Winlogon\Shell` opcional com recuperação automática via `--bar-watch`), hospedando ícones da Área de Trabalho (`ReadDirectoryChangesW`), Barra de Tarefas, Menu Iniciar, Bandeja `Shell_NotifyIcon`, Snap Layouts, Áreas de Trabalho Virtuais e Central de Notificações WinRT/balões sem depender de `explorer.exe`.
+- [x] **Nível 1 — Companheiro (Zero risco, `explorer.exe` intacto):** mantém barra de tarefas e área de trabalho originais do Windows 11; habilita o `Prisma Files` (`--files`), interceptação opcional de atalhos (`Win+E`), QuickView (`Espaço`), Prisma Island / Barra flutuante e integração com a Área de Controle sem alterar o Shell padrão.
+- [x] **Nível 2 — Substituição da Barra e do Explorador (`explorer.exe` vivo + Modo Teste de 15 Minutos):** oculta `Shell_TrayWnd` / `Shell_SecondaryTrayWnd` e ativa o `prisma.exe --bar` + `Prisma Files`, mantendo o processo `explorer.exe` vivo em segundo plano para máxima compatibilidade com diálogos legados e serviços de nuvem. Inclui **Modo Teste de 15 Minutos** com contagem regressiva e reversão automática caso a usuária não confirme.
+- [x] **Nível 3 — Modo Puro (Sem `explorer.exe`):** o Prisma assume integralmente o Shell do usuário (`Winlogon\Shell` opcional com recuperação automática via `--bar-watch`), hospedando ícones da Área de Trabalho (`ReadDirectoryChangesW`), Barra de Tarefas, Menu Iniciar, Bandeja `Shell_NotifyIcon`, Snap Layouts, Áreas de Trabalho Virtuais e Central de Notificações WinRT/balões sem depender de `explorer.exe`.
 
 ---
 
@@ -55,7 +55,7 @@ Todo o núcleo pesado já existe e foi validado no Prisma; o Shell consome esses
 - [x] **Fase 5 — Bandeja do Sistema (`Shell_NotifyIcon`) & Prisma Island:** host completo de `Shell_NotifyIcon` v0–v4 + `Shell_NotifyIconGetRect` HiDPI, gaveta de transbordo `^` personalizável persistida por `.exe`+GUID, encaminhamento fiel de clique esquerdo/direito/meio/duplo-clique + rolagem na roda do mouse para volume (`±2%`) + tooltips Direct2D, ícones nativos modulares (Rede, Som, Bateria, Idioma de entrada `Win+Espaço`, Indicador de privacidade Microfone/Câmera, Ejetar USB seguro, Teclado Virtual, Lixeira opcional, medidor compacto CPU/GPU/RAM), alternância de bandeja em todos os monitores vs. principal e `Prisma Island / View Bar` opcional (relógio, SMTC, progresso ao vivo de cópia/download/captura HDR10, controles ao passar o mouse e congelamento em `0%` nos jogos).
 - [x] **Fase 6 — Menu Iniciar, Busca Global MFT & Executar:** grade de aplicativos fixados com reordenação por arraste, pastas/grupos e colunas configuráveis; Todos os Aplicativos `A–Z` + visão por Categorias (Win32 + MSIX/Store `AppUserModelId` + PWAs + jogos); menu de contexto completo + Jump Lists nos itens; Recentes 100% opcionais (zero anúncios/zero Bing) + atalhos de pastas de perfil; perfil do usuário e menu de Energia (Bloquear, Suspender, Hibernar, Reiniciar, Reiniciar para UEFI BIOS, Desligar, Sair) com confirmação e aviso de transferências ativas; Busca Global (`Win`/`Win+S`/`Win+Q`/`Alt+Espaço`) `< 5 ms` via `mft.rs`+`index.rs`; busca de conteúdo `text:` com escopo e estrangulamento de I/O (código/texto/PDF/Office); calculadora/conversor inline + comandos `kill`/`:porta`; modo Executar `Win+R` integrado com histórico, autocompletar por `Tab` e `Ctrl+Shift+Enter` como Admin.
 - [x] **Fase 7 — Área de Controle, Calendário & Central de Notificações:** grade fluida de Configurações Rápidas sem truncamento + editor de blocos, subpainel inline de Rede/Wi-Fi/Ethernet/VPN, subpainel Bluetooth com conectar/desconectar e bateria real (`pads.rs`), blocos nativos completos (Avião, Economia de Energia, Luz Noturna + Kelvin, Ponto de Acesso, Projetar `Win+P`, Legendas ao Vivo, Acessibilidade, Transmitir `Win+K`, Compartilhamento por Proximidade, Tema Claro/Escuro do Windows, Não Perturbe), Volume Mestre + troca de saída + Mixer inline por aplicativo (`audio.rs`), Brilho Híbrido (interno + DDC/CI + equilíbrio SDR-em-HDR) + `HDR10` (`hdr.rs`), `Surround DTS 5.1` + `Equalizador 5.1/Estéreo` (`eq.rs`), Plano de Energia/Modo Jogo + `Otimizar RAM` (leitura em MB) + `Tela Virtual (VDD)`, cartão `SMTC` com capa e barra de busca clicável, rodapé com baterias/Configurações/ajustes da Barra, Calendário navegável sincronizado com `src/reminders/` (entrada natural `18:30 ...`), relógio com segundos opcionais + 2 fusos extras + Foco/Pomodoro e Central de Notificações real (WinRT Toasts + balões `NIF_INFO` com ou sem `explorer.exe`). (`src/control/` + `src/calendar/` concluídos; `--control-smoke-test`, `--calendar-smoke-test` e capturas QA aprovadas).
-- [ ] **Fase 8 — Área de Trabalho Nível 3, Snap Layouts, Áreas Virtuais & Suíte `Win+*`:** host de ícones da Área de Trabalho com `ReadDirectoryChangesW` (atualização automática, ocultar/escalar ícones, layouts salvos por perfil de monitor), Snap Layouts independentes do Explorer (`Win+Z`/arraste no topo) + `Win+Setas`, Visão de Tarefas / Áreas de Trabalho Virtuais (`Win+Tab`, `Win+Ctrl+Setas`, `Win+Ctrl+1..3`) e suíte completa de atalhos globais `Win+*` (`Win+1..9`, `Win+D`, `Win+E`, `Win+I`, `Win+R`, `Win+X`, `Win+L`, `Win+V` histórico de área de transferência, `Win+.`, `Ctrl+Shift+Esc`, `PrtSc`/`Win+Shift+S` HDR10+OCR+fixação via `src/capture/`, `Win+Shift+R`/`Win+Alt+R` gravação e replay NVENC/AMF).
+- [x] **Fase 8 — Área de Trabalho Nível 3, Snap Layouts, Áreas Virtuais & Suíte `Win+*`:** host de ícones da Área de Trabalho com `ReadDirectoryChangesW` (atualização automática, ocultar/escalar ícones, layouts salvos por perfil de monitor), Motor de Papéis de Parede HDR10/Vídeo/Slideshow (`0,0%` GPU ocluído + Wallpaper Engine), Snap Layouts independentes do Explorer (`Win+Z`/arraste no topo) + `Win+Setas`, Visão de Tarefas / Áreas de Trabalho Virtuais (`Win+Tab`, `Win+Ctrl+Setas`, `Win+Ctrl+1..9`), suíte completa de atalhos globais `Win+*` (`Win+1..9`, `Win+D`, `Win+E`, `Win+I`, `Win+R`, `Win+X`, `Win+L`, `Win+V` histórico de área de transferência, `Win+.`, `Ctrl+Shift+Esc`, `PrtSc`/`Win+Shift+S` HDR10+OCR+fixação via `src/capture/`, `Win+Shift+R`/`Win+Alt+R` gravação e replay NVENC/AMF) e Níveis de Adoção Progressiva 1–3 (`src/shell/{wallpaper.rs,adoption.rs,win_shortcuts.rs}` + `src/bar/snap_vdesk.rs` + `src/files/desktop.rs` + aba `Prisma Shell` em `src/pages/adjust.rs`; `--desktop-smoke-test` e capturas QA aprovadas).
 
 ---
 
@@ -63,7 +63,7 @@ Todo o núcleo pesado já existe e foi validado no Prisma; o Shell consome esses
 
 Legenda de origem: `[Win11]` = paridade nativa com o Windows 11 · `[WinRust]` = capacidades modernas de shell/arquivos em Rust · `[Prisma]` = recursos exclusivos integrados do Prisma.
 
-### Módulo 1 — Motor Visual, Materiais & Motor de Temas (`8/9`)
+### Módulo 1 — Motor Visual, Materiais & Motor de Temas (`9/9`)
 
 - [x] **1.1** `[Win11]` `[WinRust]` Cor de destaque personalizada e sincronização automática com `DwmGetColorizationColor` do Windows.
 - [x] **1.2** `[WinRust]` `[Prisma]` Cores independentes de superfície em espaço `OKLCH` com ajuste automático de contraste `APCA`/`WCAG` para texto e bordas.
@@ -72,7 +72,7 @@ Legenda de origem: `[Win11]` = paridade nativa com o Windows 11 · `[WinRust]` =
 - [x] **1.5** `[WinRust]` `[Prisma]` 6 presets prontos de material/estilo: `Obsidian Matte`, `Liquid Glass`, `Graphite`, `Abyssal`, `Editorial Light` e `Compact Classic`.
 - [x] **1.6** `[Prisma]` Salvamento e restauração de Visuais Salvos dentro do pacote `.prisma-cfg.zip` e do backup no Google Drive.
 - [x] **1.7** `[Win11]` `[WinRust]` Dimensionamento Per-Monitor DPI V2 para altura da Barra, tamanho dos ícones, bandeja e raios de canto.
-- [ ] **1.8** `[Win11]` `[Prisma]` Motor de papéis de parede com imagem estática, apresentação de slides, vídeo em loop (`0%` GPU quando ocluído), compatibilidade com Wallpaper Engine e tonemapping HDR10 `.jxr` → SDR.
+- [x] **1.8** `[Win11]` `[Prisma]` Motor de papéis de parede com imagem estática, apresentação de slides, vídeo em loop (`0%` GPU quando ocluído), compatibilidade com Wallpaper Engine e tonemapping HDR10 `.jxr` → SDR.
 - [x] **1.9** `[Prisma]` Recarregamento instantâneo de tema via memória compartilhada `PrismaShellThemeShm` em `< 2 ms` entre todos os processos do Shell.
 
 ### Módulo 2 — Menu Iniciar, Busca Global & Executar (`9/9`)
@@ -116,7 +116,7 @@ Legenda de origem: `[Win11]` = paridade nativa com o Windows 11 · `[WinRust]` =
 - [x] **5.5** `[Win11]` Opção explícita de exibir a bandeja completa em todos os monitores ou apenas no monitor principal.
 - [x] **5.6** `[Prisma]` `Prisma Island / View Bar` opcional exibindo relógio, `SMTC`, progresso ao vivo de cópia/download/captura HDR10, controles expansíveis ao passar o mouse e congelamento em `0%` durante jogos.
 
-### Módulo 6 — Barra de Tarefas, Janelas, Atalhos `Win+*` & Resiliência (`8/10`)
+### Módulo 6 — Barra de Tarefas, Janelas, Atalhos `Win+*` & Resiliência (`10/10`)
 
 - [x] **6.1** `[Win11]` `[WinRust]` Ancoragem nas 4 bordas da tela (`Topo`, `Base`, `Esquerda`, `Direita`) respeitando área de trabalho via `SHAppBarMessage`.
 - [x] **6.2** `[Win11]` `[WinRust]` Auto-ocultar inteligente nas 4 bordas (`Nunca`, `Sempre`, `Ao encostar janela`) com animação suave em `120 Hz+`.
@@ -125,11 +125,11 @@ Legenda de origem: `[Win11]` = paridade nativa com o Windows 11 · `[WinRust]` =
 - [x] **6.5** `[Win11]` Modos de agrupamento de janelas + implementação completa de `ITaskbarList3`/`ITaskbarList4` (barra de progresso, selos de sobreposição, alerta piscando e botões nas miniaturas).
 - [x] **6.6** `[Win11]` Miniaturas ao vivo DWM em `60 fps` ao passar o mouse, Peek da janela e fechamento rápido pelo botão do meio ou `×`.
 - [x] **6.7** `[Win11]` Jump Lists no clique direito, arrastar e soltar arquivo sobre o ícone do app, `Meio`/`Shift+Clique` para nova instância e `Ctrl+Shift+Clique` para abrir como Administrador.
-- [ ] **6.8** `[Win11]` `[WinRust]` Snap Layouts independentes do Explorer (`Win+Z` / arraste no topo), encaixe por `Win+Setas` e Visão de Tarefas / Áreas de Trabalho Virtuais (`Win+Tab`, `Win+Ctrl+Setas`, `Win+Ctrl+1..3`).
-- [ ] **6.9** `[Win11]` `[Prisma]` Suíte completa de atalhos globais `Win+*`: `Win+1..9`, `Win+D`, `Win+E`, `Win+I`, `Win+R`, `Win+X`, `Win+L`, `Win+V` (histórico de área de transferência), `Win+.` (seletor de emojis/símbolos), `Ctrl+Shift+Esc`, `PrtSc`/`Win+Shift+S` (captura HDR10 + OCR + fixação via `src/capture/`) e `Win+Shift+R`/`Win+Alt+R` (gravação e replay NVENC/AMF).
+- [x] **6.8** `[Win11]` `[WinRust]` Snap Layouts independentes do Explorer (`Win+Z` / arraste no topo), encaixe por `Win+Setas` e Visão de Tarefas / Áreas de Trabalho Virtuais (`Win+Tab`, `Win+Ctrl+Setas`, `Win+Ctrl+1..3`).
+- [x] **6.9** `[Win11]` `[Prisma]` Suíte completa de atalhos globais `Win+*`: `Win+1..9`, `Win+D`, `Win+E`, `Win+I`, `Win+R`, `Win+X`, `Win+L`, `Win+V` (histórico de área de transferência), `Win+.` (seletor de emojis/símbolos), `Ctrl+Shift+Esc`, `PrtSc`/`Win+Shift+S` (captura HDR10 + OCR + fixação via `src/capture/`) e `Win+Shift+R`/`Win+Alt+R` (gravação e replay NVENC/AMF).
 - [x] **6.10** `[Prisma]` Modo Teste de 15 Minutos para substituição segura da Barra, sentinela `--bar-watch=<pid>` (`< 50 ms`) e `0,0%` de uso no **Game Focus Freeze**.
 
-### Módulo 7 — Prisma Files (`src/files/`): Navegação, Motores & Área de Trabalho (`10/11`)
+### Módulo 7 — Prisma Files (`src/files/`): Navegação, Motores & Área de Trabalho (`11/11`)
 
 - [x] **7.1** `[Win11]` `[WinRust]` Abas nativas + opção de abrir pastas na mesma janela + `Dual-Pane (F3)` (com `F5` copiar / `F6` mover entre painéis) + `Colunas Miller (F4)`.
 - [x] **7.2** `[Win11]` `[WinRust]` Navegação completa: Voltar, Avançar, Acima, botões X1/X2 do mouse, histórico recente, Breadcrumb interativo por segmento e barra `Ctrl+L` com autocompletar (`%AMBIENTE%`, `shell:*`).
@@ -141,7 +141,7 @@ Legenda de origem: `[Win11]` = paridade nativa com o Windows 11 · `[WinRust]` =
 - [x] **7.8** `[Win11]` `[WinRust]` Navegação virtual dentro de pacotes e compressão/extração multi-núcleo para `.zip`, `.7z`, `.tar.gz` e `.rar`, além de montagem nativa de `.iso` e `.vhdx`.
 - [x] **7.9** `[Win11]` `[WinRust]` Diário transacional de desfazer/refazer (`Ctrl+Z`/`Ctrl+Y`) e renomeação em lote (`F2`) com suporte a expressões regulares e prévia em tempo real.
 - [x] **7.10** `[Win11]` `[Prisma]` Interceptação de `explorer.exe /select,`, sincronização ao vivo com caixas `IFileDialog` (Abrir/Salvar como), menu completo ao arrastar com o botão direito e navegação completa por teclado, mouse ou controles DualSense/Xbox (`nav.rs`).
-- [ ] **7.11** `[Win11]` `[Prisma]` Host de ícones da Área de Trabalho para o Nível 3 com atualização automática via `ReadDirectoryChangesW`, ocultar/escalar ícones e layouts salvos por perfil de monitor.
+- [x] **7.11** `[Win11]` `[Prisma]` Host de ícones da Área de Trabalho para o Nível 3 com atualização automática via `ReadDirectoryChangesW`, ocultar/escalar ícones e layouts salvos por perfil de monitor.
 
 ### Módulo 8 — Menus de Contexto, Extensões & Propriedades (`10/10`)
 

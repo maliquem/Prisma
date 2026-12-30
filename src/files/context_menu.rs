@@ -14,7 +14,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::fs;
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -53,9 +52,9 @@ const CMIC_MASK_UNICODE: u32 = 0x0000_4000;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     GetCursorPos, GetMenuItemCount, GetMenuItemInfoW, PostMessageW, RegisterClassW,
-    SetForegroundWindow, SystemParametersInfoW, TrackPopupMenuEx, HMENU, HWND_MESSAGE,
+    SetForegroundWindow, TrackPopupMenuEx, HMENU, HWND_MESSAGE,
     MENUITEMINFOW, MFT_SEPARATOR, MIIM_FTYPE, MIIM_ID, MIIM_STRING, MIIM_SUBMENU,
-    SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER, SW_SHOWNORMAL, TPM_LEFTALIGN,
+    SW_SHOWNORMAL, TPM_LEFTALIGN,
     TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM,
     WM_MENUCHAR, WNDCLASSW,
 };
@@ -1225,23 +1224,13 @@ pub fn to_posix_wsl_path(path: &Path) -> String {
     }
 }
 
-/// Sets `image_path` as the Windows desktop wallpaper via `SystemParametersInfoW`.
+/// Sets `image_path` as the active desktop wallpaper via Prisma Shell's Wallpaper Engine
+/// (updating `wallpaper_state.json`, notifying `PrismaWallpaperWnd`, and syncing Windows' native wallpaper).
 pub fn set_desktop_wallpaper(image_path: &Path) -> Result<(), String> {
     if !image_path.is_file() {
         return Err("Image file does not exist".into());
     }
-    let mut wide: Vec<u16> = image_path.as_os_str().encode_wide().collect();
-    wide.push(0);
-    unsafe {
-        SystemParametersInfoW(
-            SPI_SETDESKWALLPAPER,
-            0,
-            Some(wide.as_ptr() as *mut c_void),
-            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
-        )
-        .map_err(|e| format!("Set wallpaper failed: {e}"))?;
-    }
-    Ok(())
+    crate::shell::wallpaper::set_wallpaper_from_path(image_path)
 }
 
 /// Creates a symbolic link or NTFS hardlink next to `target`, returning `(link_path, is_dir)`.

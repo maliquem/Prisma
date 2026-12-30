@@ -231,6 +231,12 @@ fn hk_page(id: i32) -> Page {
                 Page::Shortcuts
             }
         }
+        id if (crate::shell::win_shortcuts::HK_SHELL_BASE
+            ..crate::shell::win_shortcuts::HK_SHELL_BASE + 100)
+            .contains(&id) =>
+        {
+            Page::Adjust
+        }
         id if id >= HK_RUN => Page::Shortcuts,
         _ => Page::Volume,
     }
@@ -389,6 +395,8 @@ pub struct App {
     pub tw_tab: u8,
     /// Aba de Configurações: 0 Geral, 1 Funções, 2 Exportar.
     pub adj_tab: usize,
+    pub shell_snap_engine: crate::bar::snap_vdesk::DirectionalSnapEngine,
+    pub shell_vdesk_ctrl: crate::bar::snap_vdesk::VirtualDesktopController,
     pub cfg_ui: crate::cfg_bundle::UiData,
     /// Aba de Atalhos: 0 Programas, 1 Funções do Prisma.
     pub shortcuts_tab: usize,
@@ -664,6 +672,12 @@ pub fn start(background: bool) {
             disk_load: None,
             tw_tab: 0,
             adj_tab: 0,
+            shell_snap_engine: crate::bar::snap_vdesk::DirectionalSnapEngine::default(),
+            shell_vdesk_ctrl: crate::bar::snap_vdesk::VirtualDesktopController::new(
+                crate::bar::snap_vdesk::VirtualDesktopState::load(),
+                crate::shell::adoption::is_explorer_shell_alive(),
+                true,
+            ),
             cfg_ui: Default::default(),
             shortcuts_tab: 0,
             tw_layers: Vec::new(),
@@ -1868,7 +1882,146 @@ impl App {
                     self.toast.info(&t);
                 }
             }
+            id if (crate::shell::win_shortcuts::HK_SHELL_BASE
+                ..crate::shell::win_shortcuts::HK_SHELL_BASE + 100)
+                .contains(&id) =>
+            {
+                self.on_shell_shortcut(id);
+            }
             _ => {}
+        }
+    }
+
+    fn on_shell_shortcut(&mut self, id: i32) {
+        use crate::bar::appbar::{enumerate_monitors, RectPx};
+        use crate::bar::snap_vdesk::{
+            DirectionalSnapEngine, SnapDirection, WindowSnapPlacement,
+        };
+        use crate::bar::state::{AutoHideMode, BarState};
+        use crate::shell::theme::ShellThemeStore;
+        use crate::shell::win_shortcuts::{
+            activate_taskbar_slot_live, dispatch_shell_shortcut, open_clipboard_popup_live,
+            open_emoji_popup_live, open_snap_picker_popup_live, open_task_view_popup_live,
+            open_winx_popup_live, publish_capture_island_indicator, toggle_show_desktop_live,
+            ShellShortcutAction,
+        };
+        let Some(action) = ShellShortcutAction::from_hook_id(id) else {
+            return;
+        };
+        match action {
+            ShellShortcutAction::CaptureScreenHdrOcrPin => self.take_shot(),
+            ShellShortcutAction::ToggleHdrRecord => {
+                self.toggle_record(false);
+                publish_capture_island_indicator(
+                    false,
+                    self.is_recording(),
+                    if self.is_recording() { "NVENC/AMF · HDR10" } else { "" },
+                    0,
+                );
+            }
+            ShellShortcutAction::SaveInstantReplay => {
+                let had_replay = self.cfg.replay_on;
+                self.save_replay();
+                if had_replay {
+                    publish_capture_island_indicator(true, true, "Replay salvo · NVENC/AMF", 0);
+                }
+            }
+            ShellShortcutAction::TaskbarSlot(slot) => activate_taskbar_slot_live(slot),
+            ShellShortcutAction::ShowDesktop => toggle_show_desktop_live(),
+            ShellShortcutAction::OpenWinXMenu => open_winx_popup_live(),
+            ShellShortcutAction::OpenClipboardHistory => open_clipboard_popup_live(),
+            ShellShortcutAction::OpenEmojiPicker => open_emoji_popup_live(),
+            ShellShortcutAction::OpenSnapLayouts => {
+                let fg = unsafe { GetForegroundWindow() };
+                open_snap_picker_popup_live(fg);
+            }
+            ShellShortcutAction::OpenTaskView => {
+                open_task_view_popup_live(
+                    self.shell_vdesk_ctrl.state.clone(),
+                    self.shell_vdesk_ctrl.mode,
+                );
+            }
+            ShellShortcutAction::VDeskPrev => {
+                if self.shell_vdesk_ctrl.switch_relative(-1).is_some() {
+                    let _ = self.shell_vdesk_ctrl.state.save();
+                }
+            }
+            ShellShortcutAction::VDeskNext => {
+                if self.shell_vdesk_ctrl.switch_relative(1).is_some() {
+                    let _ = self.shell_vdesk_ctrl.state.save();
+                }
+            }
+            ShellShortcutAction::VDeskNew => {
+                if self.shell_vdesk_ctrl.create_desktop(None).is_some() {
+                    let _ = self.shell_vdesk_ctrl.state.save();
+                }
+            }
+            ShellShortcutAction::VDeskClose => {
+                if self.shell_vdesk_ctrl.close_active_desktop().is_some() {
+                    let _ = self.shell_vdesk_ctrl.state.save();
+                }
+            }
+            ShellShortcutAction::VDeskJump(n) => {
+                if self.shell_vdesk_ctrl.switch_to(n.saturating_sub(1) as usize).is_some() {
+                    let _ = self.shell_vdesk_ctrl.state.save();
+                }
+            }
+            ShellShortcutAction::SnapLeft
+            | ShellShortcutAction::SnapRight
+            | ShellShortcutAction::SnapUp
+            | ShellShortcutAction::SnapDown => {
+                let dir = match action {
+                    ShellShortcutAction::SnapLeft => SnapDirection::Left,
+                    ShellShortcutAction::SnapRight => SnapDirection::Right,
+                    ShellShortcutAction::SnapUp => SnapDirection::Up,
+                    _ => SnapDirection::Down,
+                };
+                let fg = unsafe { GetForegroundWindow() };
+                if !fg.0.is_null() {
+                    let mons = enumerate_monitors();
+                    let mut rc = RECT::default();
+                    if unsafe { GetWindowRect(fg, &mut rc).is_ok() } && !mons.is_empty() {
+                        let cur = RectPx::from_win32(rc);
+                        let cx = (cur.left + cur.right) / 2;
+                        let cy = (cur.top + cur.bottom) / 2;
+                        let mon_idx = mons
+                            .iter()
+                            .position(|m| m.monitor_rect.contains_point(cx, cy))
+                            .unwrap_or(0);
+                        if unsafe { IsZoomed(fg).as_bool() } {
+                            self.shell_snap_engine.seed_if_untracked(
+                                fg.0 as isize,
+                                mon_idx,
+                                WindowSnapPlacement::Maximized,
+                                None,
+                            );
+                        }
+                        let bar = BarState::load();
+                        let bar_edge = if bar.auto_hide == AutoHideMode::Never {
+                            Some((
+                                bar.dock_edge,
+                                mons[mon_idx].bar_thickness_px(ShellThemeStore::load().active.metrics),
+                            ))
+                        } else {
+                            None
+                        };
+                        if let Some(dec) = self.shell_snap_engine.step(
+                            fg.0 as isize,
+                            mon_idx,
+                            cur,
+                            dir,
+                            &mons,
+                            bar_edge,
+                            0,
+                        ) {
+                            let _ = DirectionalSnapEngine::execute_live(fg, dec);
+                        }
+                    }
+                }
+            }
+            other => {
+                let _ = dispatch_shell_shortcut(other);
+            }
         }
     }
 
@@ -1895,6 +2048,24 @@ impl App {
             };
         let paste = active && self.cfg.paste_key && self.on(Page::Copies);
         let del = active && self.cfg.del_key && self.on(Page::Copies);
+        let mut keys = if active { self.hook_keys.clone() } else { Vec::new() };
+        if active {
+            let sc_cfg = crate::shell::win_shortcuts::WinShortcutsConfig::load();
+            let adopt = crate::shell::adoption::ShellAdoptionState::load();
+            let shell_keys = crate::shell::win_shortcuts::build_shell_hook_keys(&sc_cfg, adopt.level);
+            if !shell_keys.is_empty() && sc_cfg.win_v_clipboard {
+                crate::shell::win_shortcuts::ensure_clipboard_listener_started();
+            }
+            for sk in shell_keys {
+                // Deduplicate by BOTH id AND (vk, mods) so user-bound hotkeys are never shadowed.
+                if !keys
+                    .iter()
+                    .any(|k| k.id == sk.id || (k.vk == sk.vk && k.mods == sk.mods))
+                {
+                    keys.push(sk);
+                }
+            }
+        }
         crate::sys::hotkeys::sync(
             crate::sys::hotkeys::HookSpec {
                 hub: self.hub.0 as isize,
@@ -1905,7 +2076,7 @@ impl App {
                 tm,
                 paste,
                 del,
-                keys: if active { self.hook_keys.clone() } else { Vec::new() },
+                keys,
             },
             rearm,
         );

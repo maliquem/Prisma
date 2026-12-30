@@ -7175,3 +7175,50 @@ Digite um horário e título (ex.: 18:30 Tomar remédio)	Escribe una hora y tít
 Digite algo como: 18:30 Tomar remédio	Escribe algo como: 18:30 Tomar medicina
 Informe o texto do lembrete (ex.: 18:30 Tomar remédio)	Indica el texto del recordatorio (ej.: 18:30 Tomar medicina)
 Inclua horário ou prazo (ex.: 18:30, amanhã 09:00, em 30m)	Incluye hora o plazo (ej.: 18:30, mañana 09:00, en 30m)
+
+Prisma Shell	Prisma Shell
+Níveis de Adoção Progressiva 1–3, Papel de Parede HDR10, Área de Trabalho Nível 3 e suíte Win+*.	Niveles de Adopción Progresiva 1–3, Fondo HDR10, Escritorio Nivel 3 y suite Win+*.
+Níveis de Adoção Progressiva (1–3)	Niveles de Adopción Progresiva (1–3)
+Reverter para Explorer	Revertir a Explorer
+Shell revertido para explorer.exe (Nível 1)	Shell revertido a explorer.exe (Nivel 1)
+Ativo (Nível 1)	Activo (Nivel 1)
+Ativar Nível 1	Activar Nivel 1
+Nível 1 — Companheiro ativo	Nivel 1 — Compañero activo
+Ativo (Nível 2)	Activo (Nivel 2)
+Testar 15 min (Nível 2)	Probar 15 min (Nivel 2)
+Nível 2 confirmado	Nivel 2 confirmado
+Modo Teste de 15 minutos iniciado para a Barra	Modo de Prueba de 15 minutos iniciado para la Barra
+Ativo (Modo Puro)	Activo (Modo Puro)
+Ativar Nível 3 (Opt-in)	Activar Nivel 3 (Opt-in)
+Ativar Nível 3 (Modo Puro)?	¿Activar Nivel 3 (Modo Puro)?
+Define HKCU\...\Winlogon\Shell para o Prisma (--shell-pure) com sentinela --bar-watch e reversão em 1 clique. Só afeta a sua conta atual.	Configura HKCU\...\Winlogon\Shell para Prisma (--shell-pure) con vigía --bar-watch y reversión en 1 clic. Solo afecta tu cuenta actual.
+Nível 3 configurado (Winlogon\Shell com --bar-watch)	Nivel 3 configurado (Winlogon\Shell con --bar-watch)
+Motor de Papel de Parede (HDR10 / Vídeo)	Motor de Fondo de Pantalla (HDR10 / Video)
+Estático	Estático
+Slides	Diapositivas
+Vídeo	Video
+Pausar em 0,0% GPU quando ocluído ou em jogo	Pausar al 0,0% GPU cuando esté oculto o en juego
+Coexistir automaticamente com Wallpaper Engine	Coexistir automáticamente con Wallpaper Engine
+Abrir Host Wallpaper	Abrir Host Wallpaper
+Área de Trabalho Nível 3 (Ícones)	Escritorio Nivel 3 (Iconos)
+Compacto	Compacto
+Normal	Normal
+Grande	Grande
+Exibir ícones da área de trabalho	Mostrar iconos del escritorio
+Alinhar à grade e salvar por perfil de monitor	Alinear a la cuadrícula y guardar por perfil de monitor
+Abrir Host Desktop	Abrir Host Desktop
+Snap Layouts, Áreas Virtuais & Suíte Win+*	Snap Layouts, Escritorios Virtuales y Suite Win+*
+Ativar suíte global Win+* no Nível 1 (ativa por padrão nos Níveis 2 e 3)	Activar suite global Win+* en Nivel 1 (activa por defecto en Niveles 2 y 3)
+Snap Layouts (Win+Z / topo) e Win+Setas	Snap Layouts (Win+Z / borde superior) y Win+Flechas
+Visão de Tarefas (Win+Tab) e Áreas Virtuais	Vista de Tareas (Win+Tab) y Escritorios Virtuales
+Histórico Win+V (respeita gerenciadores de senha)	Historial Win+V (respeta gestores de contraseñas)
+Seletor de Emojis & Símbolos (Win+.)	Selector de Emojis y Símbolos (Win+.)
+PrtSc / Win+Shift+S (Captura HDR10 + OCR + Fixar)	PrtSc / Win+Shift+S (Captura HDR10 + OCR + Fijar)
+Win+Shift+R / Win+Alt+R (NVENC/AMF + Island)	Win+Shift+R / Win+Alt+R (NVENC/AMF + Island)
+Nível 1 — Companheiro	Nivel 1 — Compañero
+Nível 2 — Barra e Explorador	Nivel 2 — Barra y Explorador
+Nível 3 — Modo Puro (Sem explorer.exe)	Nivel 3 — Modo Puro (Sin explorer.exe)
+Risco zero: mantém a barra e área de trabalho do Windows 11 intactas e ativa Prisma Files, QuickView e Prisma Island.	Riesgo cero: mantiene intactos la barra y el escritorio de Windows 11 y activa Prisma Files, QuickView y Prisma Island.
+Substitui a Barra de Tarefas e o Explorador mantendo explorer.exe vivo, com Modo Teste de 15 minutos e reversão automática.	Reemplaza la Barra de Tareas y el Explorador manteniendo vivo explorer.exe, con Modo de Prueba de 15 minutos y reversión automática.
+Assume o Shell completo sem explorer.exe (Winlogon\Shell opt-in), com ícones da Área de Trabalho, Snap, Áreas Virtuais e sentinela --bar-watch.	Asume el Shell completo sin explorer.exe (Winlogon\Shell opt-in), con iconos del Escritorio, Snap, Escritorios Virtuales y vigía --bar-watch.
+Confirmar	Confirmar

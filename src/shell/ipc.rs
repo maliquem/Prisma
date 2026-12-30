@@ -566,6 +566,13 @@ pub fn notify_shell_windows(seq: u64) -> usize {
                 || name == w!("PrismaControlWnd").as_wide()
                 || name == w!("PrismaCalendarNotifyWnd").as_wide()
                 || name == w!("PrismaNotifToastWnd").as_wide()
+                || name == w!("PrismaWallpaperWnd").as_wide()
+                || name == w!("PrismaDesktopWnd").as_wide()
+                || name == w!("PrismaSnapOverlayWnd").as_wide()
+                || name == w!("PrismaTaskViewWnd").as_wide()
+                || name == w!("PrismaWinXWnd").as_wide()
+                || name == w!("PrismaClipboardWnd").as_wide()
+                || name == w!("PrismaEmojiWnd").as_wide()
                 || name == w!("PrismaFilesWnd").as_wide()
                 || name == w!("PrismaHub").as_wide()
             {

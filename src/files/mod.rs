@@ -7,6 +7,7 @@
 
 pub mod archive;
 pub mod context_menu;
+pub mod desktop;
 pub mod folder_size;
 pub mod fs_list;
 pub mod ops;
@@ -22,6 +23,7 @@ pub mod thumbs;
 pub mod undo_rename;
 pub mod views;
 
+pub use desktop::{run_desktop_qa_capture, run_desktop_smoke_test};
 pub use qa::{run_files_qa_capture, run_files_smoke_test};
 
 use std::cell::RefCell;
