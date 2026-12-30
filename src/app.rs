@@ -235,7 +235,7 @@ fn hk_page(id: i32) -> Page {
             ..crate::shell::win_shortcuts::HK_SHELL_BASE + 100)
             .contains(&id) =>
         {
-            Page::Adjust
+            Page::Shell
         }
         id if id >= HK_RUN => Page::Shortcuts,
         _ => Page::Volume,
@@ -1199,6 +1199,7 @@ pub fn start(background: bool) {
                 "--page=share" => Page::Share,
                 "--page=shaders" => Page::Shaders,
                 "--page=controllers" => Page::Controllers,
+                "--page=shell" => Page::Shell,
                 "--page=reminders" => Page::Reminders,
                 "--page=diag" => Page::Diag,
                 "--page=widget" => Page::Widget,
@@ -1886,7 +1887,9 @@ impl App {
                 ..crate::shell::win_shortcuts::HK_SHELL_BASE + 100)
                 .contains(&id) =>
             {
-                self.on_shell_shortcut(id);
+                if self.on(Page::Shell) {
+                    self.on_shell_shortcut(id);
+                }
             }
             _ => {}
         }
@@ -2049,7 +2052,7 @@ impl App {
         let paste = active && self.cfg.paste_key && self.on(Page::Copies);
         let del = active && self.cfg.del_key && self.on(Page::Copies);
         let mut keys = if active { self.hook_keys.clone() } else { Vec::new() };
-        if active {
+        if active && self.on(Page::Shell) {
             let sc_cfg = crate::shell::win_shortcuts::WinShortcutsConfig::load();
             let adopt = crate::shell::adoption::ShellAdoptionState::load();
             let shell_keys = crate::shell::win_shortcuts::build_shell_hook_keys(&sc_cfg, adopt.level);
@@ -4084,6 +4087,7 @@ impl App {
                 Some("nvidia") => self.page = Page::Nvidia,
                 Some("capture") => self.page = Page::Capture,
                 Some("widget") => self.page = Page::Widget,
+                Some("shell") => self.page = Page::Shell,
                 Some("adjust") => self.page = Page::Adjust,
                 Some("adjust-funcs") => {
                     self.page = Page::Adjust;
@@ -5174,6 +5178,7 @@ impl App {
             Page::Backup => crate::pages::backup::enter(self),
             Page::Updates => crate::pages::updates::enter(self),
             Page::Reminders => crate::pages::reminders::enter(self),
+            Page::Shell if opened => crate::pages::shell::invalidate_cache(),
             Page::Diag => crate::pages::diag::enter(self),
             Page::Search => {
                 self.load_disks();
@@ -6555,6 +6560,8 @@ mod window_tests {
         assert_eq!(hk_place_page(HK_SHOW), "Configurações");
         assert_eq!(hk_place_page(HK_OPT), "Configurações");
         assert_eq!(hk_place_page(HK_LOG), "Medidor");
+        assert_eq!(hk_place_page(crate::shell::win_shortcuts::HK_SHELL_BASE), "Prisma Shell");
+        assert_eq!(hk_page(crate::shell::win_shortcuts::HK_SHELL_BASE), Page::Shell);
         assert_eq!(hk_place_page(HK_SND + 3), "Som");
         // Volume não tem campo próprio: fica fora.
         let list = [(HK_VOL_UP, f, "", false), (HK_FULL, f, "", true)];

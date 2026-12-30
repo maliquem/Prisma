@@ -136,6 +136,7 @@ fn chapter_target(title: &str) -> Option<Page> {
         "Controles" | "Controllers" | "Mandos" => Some(Page::Controllers),
         "Widget" => Some(Page::Widget),
         "Lembretes" | "Reminders" | "Recordatorios" => Some(Page::Reminders),
+        "Prisma Shell" => Some(Page::Shell),
         "Diagnóstico" | "Diagnostics" | "Diagnósticos" => Some(Page::Diag),
         "Configurações" | "Settings" | "Configuración" => Some(Page::Adjust),
         "Atualizações" | "Updates" | "Actualizaciones" => Some(Page::News),
@@ -731,6 +732,7 @@ mod tests {
         assert_eq!(chapter_target("Configurações"), Some(Page::Adjust));
         assert_eq!(chapter_target("Settings"), Some(Page::Adjust));
         assert_eq!(chapter_target("Configuración"), Some(Page::Adjust));
+        assert_eq!(chapter_target("Prisma Shell"), Some(Page::Shell));
         assert_eq!(chapter_target("Limites gerais"), None);
         assert_eq!(parse_chapters(PT).len(), parse_chapters(EN).len());
     }

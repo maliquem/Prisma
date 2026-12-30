@@ -113,6 +113,7 @@ fn preset_enabled(preset: Preset, page: Page) -> bool {
                 | Page::Energy
                 | Page::Volume
                 | Page::Shortcuts
+                | Page::Shell
                 | Page::Reminders
                 | Page::Adjust
         ),
@@ -557,6 +558,7 @@ mod tests {
         let _ = apply_preset_to_cfg(&mut cfg, Preset::ProdQuiet);
         assert!(matches_preset(&cfg, Preset::ProdQuiet));
         assert!(is_on(&cfg, Page::Backup));
+        assert!(is_on(&cfg, Page::Shell));
         assert!(is_on(&cfg, Page::Reminders));
         assert!(is_on(&cfg, Page::Downloads));
         assert!(!is_on(&cfg, Page::Meter));

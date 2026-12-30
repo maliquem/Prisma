@@ -7391,3 +7391,18 @@ Cópia refeita ({} item(ns) restaurado(s))	Redid copy ({} item(s) restored)
 Criação refeita ({} item(ns) restaurado(s))	Redid create ({} item(s) restored)
 Os itens para excluir novamente não existem mais	Items to re-delete no longer exist
 Exclusão refeita ({} item(ns) movido(s) para a Lixeira)	Redid delete ({} item(s) moved to Recycle Bin)
+
+Página Prisma Shell	Prisma Shell page
+Barra de tarefas, gerenciador de arquivos, papel de parede HDR10, área de trabalho e atalhos Win+*.	Taskbar, file manager, HDR10 wallpaper, desktop, and Win+* shortcuts.
+Níveis de Adoção Progressiva 1–3, Aparência do Shell, Papel de Parede HDR10, Área de Trabalho e suíte Win+*.	Progressive Adoption Levels 1–3, Shell Appearance, HDR10 Wallpaper, Desktop & Win+* suite.
+Acesso Rápido & Aparência do Shell	Quick Launch & Shell Appearance
+Abrir Barra	Launch Bar
+Central de Controle	Control Center
+Calendário	Calendar
+Abrindo {}…	Launching {}…
+Aparência do Shell (Tema ao Vivo)	Shell Appearance (Live Theme)
+Sincronizar cor de destaque do Windows	Sync Windows accent color
+Tema aplicado e sincronizado ao vivo (< 2 ms)	Theme applied & synced live (< 2 ms)
+Tema do Shell salvo	Shell theme saved
+Aplicar tema {} em todas as janelas do Prisma Shell	Apply {} theme across all Prisma Shell windows
+Confirmar ({})	Confirm ({})

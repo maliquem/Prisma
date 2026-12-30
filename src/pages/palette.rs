@@ -83,7 +83,7 @@ impl Palette {
 }
 
 #[derive(Clone, PartialEq, Debug)]
-enum Target {
+pub(super) enum Target {
     Page(Page),
     Optimize,
     TogglePowerAuto,
@@ -96,13 +96,13 @@ enum Target {
 }
 
 #[derive(Clone)]
-struct Entry {
+pub(super) struct Entry {
     title: &'static str,
     sub: &'static str,
     tag: &'static str,
     keywords: &'static str,
     icon: Icon,
-    target: Target,
+    pub(super) target: Target,
 }
 
 fn page_keywords(p: Page) -> &'static str {
@@ -117,12 +117,13 @@ fn page_keywords(p: Page) -> &'static str {
         Page::Fullscreen => "fn fs fullscreen tela cheia borda borderless",
         Page::Capture => "foto screenshot printscreen gravar replay tela",
         Page::Shortcuts => "atalho hotkey tecla",
+        Page::Shell => "prisma shell barra tarefas taskbar explorer files arquivos iniciar start wallpaper papel parede desktop snap win+z win+tab island tema liquid glass",
         Page::Adjust => "configuracoes exportar importar backup idioma pasta dados",
         _ => "",
     }
 }
 
-fn entries(cfg: &crate::config::Config) -> Vec<Entry> {
+pub(super) fn entries(cfg: &crate::config::Config) -> Vec<Entry> {
     let mut out = Vec::with_capacity(NAV.len() + 12);
     out.push(Entry {
         title: "Início",
@@ -387,7 +388,7 @@ fn filter_and_rank(
 }
 
 #[cfg(test)]
-fn filter_entries(all: Vec<Entry>, query: &str) -> Vec<Entry> {
+pub(super) fn filter_entries(all: Vec<Entry>, query: &str) -> Vec<Entry> {
     let (mut needle, mut scratch, mut initials) = (Vec::new(), Vec::new(), String::new());
     filter_and_rank(all, query, &[], crate::i18n::lang(), &mut needle, &mut scratch, &mut initials)
 }

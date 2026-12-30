@@ -57,6 +57,7 @@ const PINNABLE_KEYS: &[(Page, &str)] = &[
     (Page::Volume, "volume"),
     (Page::Controllers, "controllers"),
     (Page::Shortcuts, "shortcuts"),
+    (Page::Shell, "shell"),
     (Page::Reminders, "reminders"),
     (Page::Widget, "widget"),
     (Page::Adjust, "adjust"),
@@ -108,17 +109,17 @@ struct HomeLocal {
     health: Option<HealthPollCache>,
 }
 
-const PIN_KEYS: [&str; 31] = [
+const PIN_KEYS: [&str; 32] = [
     "home-pin-0", "home-pin-1", "home-pin-2", "home-pin-3", "home-pin-4", "home-pin-5", "home-pin-6", "home-pin-7",
     "home-pin-8", "home-pin-9", "home-pin-10", "home-pin-11", "home-pin-12", "home-pin-13", "home-pin-14", "home-pin-15",
     "home-pin-16", "home-pin-17", "home-pin-18", "home-pin-19", "home-pin-20", "home-pin-21", "home-pin-22", "home-pin-23",
-    "home-pin-24", "home-pin-25", "home-pin-26", "home-pin-27", "home-pin-28", "home-pin-29", "home-pin-30",
+    "home-pin-24", "home-pin-25", "home-pin-26", "home-pin-27", "home-pin-28", "home-pin-29", "home-pin-30", "home-pin-31",
 ];
-const PICK_KEYS: [&str; 31] = [
+const PICK_KEYS: [&str; 32] = [
     "home-pick-0", "home-pick-1", "home-pick-2", "home-pick-3", "home-pick-4", "home-pick-5", "home-pick-6", "home-pick-7",
     "home-pick-8", "home-pick-9", "home-pick-10", "home-pick-11", "home-pick-12", "home-pick-13", "home-pick-14", "home-pick-15",
     "home-pick-16", "home-pick-17", "home-pick-18", "home-pick-19", "home-pick-20", "home-pick-21", "home-pick-22", "home-pick-23",
-    "home-pick-24", "home-pick-25", "home-pick-26", "home-pick-27", "home-pick-28", "home-pick-29", "home-pick-30",
+    "home-pick-24", "home-pick-25", "home-pick-26", "home-pick-27", "home-pick-28", "home-pick-29", "home-pick-30", "home-pick-31",
 ];
 
 thread_local! {
@@ -152,11 +153,11 @@ fn ui_text(pt: &'static str, en: &'static str, es: &'static str) -> Cow<'static,
     }
 }
 
-fn page_key(p: Page) -> Option<&'static str> {
+pub(super) fn page_key(p: Page) -> Option<&'static str> {
     PINNABLE_KEYS.iter().find(|&&(pg, _)| pg == p).map(|&(_, k)| k)
 }
 
-fn key_page(k: &str) -> Option<Page> {
+pub(super) fn key_page(k: &str) -> Option<Page> {
     PINNABLE_KEYS.iter().find(|&&(_, key)| key.eq_ignore_ascii_case(k)).map(|&(pg, _)| pg)
 }
 

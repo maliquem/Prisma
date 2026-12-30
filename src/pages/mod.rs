@@ -38,6 +38,7 @@ mod services;
 pub mod shaders;
 #[cfg(feature = "stream")]
 pub mod share;
+pub mod shell;
 pub mod shortcuts;
 /// Cópia compilada sem o compartilhamento (`--no-default-features`).
 #[cfg(not(feature = "stream"))]
@@ -102,6 +103,7 @@ pub enum Page {
     Shaders,
     Controllers,
     Shortcuts,
+    Shell,
     Reminders,
     Widget,
     Adjust,
@@ -308,6 +310,14 @@ const ICON_APP: Icon = &[
     &[(10., 16.), (15., 12.)],
     &[(11.5, 12.), (15., 12.), (15., 15.5)],
 ];
+/// Área de trabalho com barra de tarefas e janela em destaque (Prisma Shell).
+const ICON_SHELL: Icon = &[
+    &[(3., 4.), (21., 4.), (21., 20.), (3., 20.), (3., 4.)],
+    &[(3., 16.), (21., 16.)],
+    &[(6.5, 18.), (10.5, 18.)],
+    &[(13.5, 18.), (17.5, 18.)],
+    &[(6.5, 7.5), (17.5, 7.5), (17.5, 13.), (6.5, 13.), (6.5, 7.5)],
+];
 
 /// Página `i` da barra lateral, para as ações "Página ..." (`sys::remap::PAGES`).
 pub fn nav_page(i: usize) -> Option<(Page, Icon)> {
@@ -348,7 +358,7 @@ pub fn shown(cfg: &crate::config::Config, p: Page) -> bool {
 
 /// Ordem das ações "Página ..." (33 a 60): a da barra lateral antes dos grupos, com Cópias, Atalhos, Desempenho,
 /// Shaders, Atualizações, Jogos e Backup no fim. Nunca muda, mesmo que a barra mude: os números já gravados dependem dela.
-pub(crate) const ACTION_PAGES: [Page; 31] = [
+pub(crate) const ACTION_PAGES: [Page; 32] = [
     Page::Monitor,
     Page::Meter,
     Page::Storage,
@@ -380,6 +390,7 @@ pub(crate) const ACTION_PAGES: [Page; 31] = [
     Page::Reminders,
     Page::Diag,
     Page::Downloads,
+    Page::Shell,
 ];
 
 /// Os itens da barra lateral na ordem das ações "Página ...".
@@ -461,13 +472,14 @@ const NAV: &[(Page, &str, Icon, &str)] = &[
     (Page::Volume, "Som", ICON_VOL, "Volume, aparelhos e equalizador de cada saída e de cada programa."),
     (Page::Controllers, "Controles", ICON_PAD, "Botões, macros, menu radial e teclado na tela para controles."),
     (Page::Shortcuts, "Atalhos", ICON_KEYS, "Atalhos globais para abrir programas e funções do Prisma."),
+    (Page::Shell, "Prisma Shell", ICON_SHELL, "Barra de tarefas, gerenciador de arquivos, papel de parede HDR10, área de trabalho e atalhos Win+*."),
     (Page::Reminders, "Lembretes", ICON_BELL, "Alertas agendados com som, prioridade configurável, gatilhos, Telegram e sincronização."),
     (Page::Widget, "Widget", ICON_WID, "Uso, temperatura, plano de energia, HDR e VRR por cima de tudo."),
     (Page::Adjust, "Configurações", ICON_ADJ, ""),
 ];
 
 /// Grupos da barra lateral: nome e quantos itens seguidos de `NAV` entram nele.
-const GROUPS: [(&str, usize); 5] = [("Sistema", 7), ("Manutenção", 10), ("Jogos e tela", 8), ("Entrada e som", 3), ("Prisma", 3)];
+const GROUPS: [(&str, usize); 5] = [("Sistema", 7), ("Manutenção", 10), ("Jogos e tela", 8), ("Entrada e som", 3), ("Prisma", 4)];
 
 /// Grupo do item `i` de `NAV`.
 fn group_of(i: usize) -> usize {
@@ -728,6 +740,7 @@ pub fn draw(mut ui: Ui, app: &mut App, full: Rect) {
         Page::Shaders => shaders::draw(&mut ui, app, area),
         Page::Controllers => controllers::draw(&mut ui, app, area),
         Page::Shortcuts => shortcuts::draw(&mut ui, app, area),
+        Page::Shell => shell::draw(&mut ui, app, area),
         Page::Reminders => reminders::draw(&mut ui, app, area),
         Page::Widget => widget::draw(&mut ui, app, area),
         Page::Adjust => adjust::draw(&mut ui, app, area),
@@ -1029,6 +1042,16 @@ pub fn defaults_button(ui: &mut Ui, app: &mut App, x: f32, page: crate::config::
     }
 }
 
+/// Cartão de destaque com lavagem tonal única da cor semântica (sem gradiente arco-íris).
+pub(super) fn tinted_card(ui: &Ui, r: Rect, tone: Color) {
+    ui.c.round(r, 12.0, CARD);
+    ui.c.round_grad_h(r, 12.0, &[(0.0, tone.alpha(0.11)), (0.72, tone.alpha(0.02)), (1.0, CARD.alpha(0.0))]);
+    ui.c.round_line(r, 12.0, tone.alpha(0.35), 1.0);
+    if r.w > 28.0 {
+        ui.c.line(r.x + 12.0, r.y + 1.0, r.right() - 12.0, r.y + 1.0, WHITE.alpha(0.10), 1.0);
+    }
+}
+
 pub fn header(ui: &Ui, a: Rect, title: &str, sub: &str) {
     header_room(ui, a, title, sub, 240.0);
 }
@@ -1184,7 +1207,8 @@ mod tests {
         assert!(nav_page(28).is_some_and(|n| n.0 == Page::Reminders));
         assert!(nav_page(29).is_some_and(|n| n.0 == Page::Diag));
         assert!(nav_page(30).is_some_and(|n| n.0 == Page::Downloads));
-        assert!(nav_page(31).is_none());
+        assert!(nav_page(31).is_some_and(|n| n.0 == Page::Shell));
+        assert!(nav_page(32).is_none());
     }
 
     /// Tudo começa ligado; desligar e religar volta ao começo; o início e Configurações não desligam,
