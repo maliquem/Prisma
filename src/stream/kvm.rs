@@ -1345,4 +1345,22 @@ mod tests {
         s.raw_delta(-50, 0);
         assert_eq!(s.at, Screen::Local);
     }
+
+    #[test]
+    fn enter_2d_remote_in_test_keeps_system_cursor_hermetic() {
+        let mut s = State::new_2d(Pos2D::new(0, 0), &[Pos2D::new(1, 0)], (0, 0x91), false);
+        s.remotes[0].size = Some((1920, 1080));
+        s.enter_2d(Screen::Remote(0), Edge::Right, 0.5);
+        assert_eq!(s.at, Screen::Remote(0));
+        assert!(
+            !super::cursor::mark_exists(),
+            "State::enter_2d(Screen::Remote) em teste nao pode criar cursor-escondido.txt"
+        );
+        assert!(
+            super::cursor::arrow_cursor_is_visible(),
+            "State::enter_2d(Screen::Remote) em teste nao pode esconder IDC_ARROW"
+        );
+        s.enter_2d(Screen::Local, Edge::Left, 0.5);
+        assert_eq!(s.at, Screen::Local);
+    }
 }
