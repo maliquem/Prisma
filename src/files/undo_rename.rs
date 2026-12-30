@@ -268,25 +268,25 @@ pub enum UndoEntry {
 impl UndoEntry {
     pub fn undo_label(&self) -> &'static str {
         match self {
-            UndoEntry::RenameBatch { .. } => "Undo rename",
-            UndoEntry::CreateItem { .. } => "Undo create",
-            UndoEntry::CopyItems { .. } => "Undo copy",
-            UndoEntry::MoveItems { .. } => "Undo move",
-            UndoEntry::TrashItems { .. } => "Undo delete",
-            UndoEntry::RestoreTrashed { was_copy: true, .. } => "Undo copy",
-            UndoEntry::RestoreTrashed { was_copy: false, .. } => "Undo create",
+            UndoEntry::RenameBatch { .. } => "Desfazer renomeação",
+            UndoEntry::CreateItem { .. } => "Desfazer criação",
+            UndoEntry::CopyItems { .. } => "Desfazer cópia",
+            UndoEntry::MoveItems { .. } => "Desfazer movimentação",
+            UndoEntry::TrashItems { .. } => "Desfazer exclusão",
+            UndoEntry::RestoreTrashed { was_copy: true, .. } => "Desfazer cópia",
+            UndoEntry::RestoreTrashed { was_copy: false, .. } => "Desfazer criação",
         }
     }
 
     pub fn redo_label(&self) -> &'static str {
         match self {
-            UndoEntry::RenameBatch { .. } => "Redo rename",
-            UndoEntry::CreateItem { .. } => "Redo create",
-            UndoEntry::CopyItems { .. } => "Redo copy",
-            UndoEntry::MoveItems { .. } => "Redo move",
-            UndoEntry::TrashItems { .. } => "Redo delete",
-            UndoEntry::RestoreTrashed { was_copy: true, .. } => "Redo copy",
-            UndoEntry::RestoreTrashed { was_copy: false, .. } => "Redo create",
+            UndoEntry::RenameBatch { .. } => "Refazer renomeação",
+            UndoEntry::CreateItem { .. } => "Refazer criação",
+            UndoEntry::CopyItems { .. } => "Refazer cópia",
+            UndoEntry::MoveItems { .. } => "Refazer movimentação",
+            UndoEntry::TrashItems { .. } => "Refazer exclusão",
+            UndoEntry::RestoreTrashed { was_copy: true, .. } => "Refazer cópia",
+            UndoEntry::RestoreTrashed { was_copy: false, .. } => "Refazer criação",
         }
     }
 
@@ -435,7 +435,7 @@ pub fn execute_undo(entry: &UndoEntry) -> Result<(String, Option<UndoEntry>), St
                 .collect();
             apply_rename_batch(&rev, false)?;
             Ok((
-                format!("Undid rename ({} item(s))", pairs.len()),
+                crate::i18n::tr_fmt1("Renomeação desfeita ({} item(ns))", &pairs.len().to_string()),
                 Some(entry.clone()),
             ))
         }
@@ -446,13 +446,13 @@ pub fn execute_undo(entry: &UndoEntry) -> Result<(String, Option<UndoEntry>), St
                 .collect();
             apply_rename_batch(&rev, true)?;
             Ok((
-                format!("Undid move ({} item(s))", pairs.len()),
+                crate::i18n::tr_fmt1("Movimentação desfeita ({} item(ns))", &pairs.len().to_string()),
                 Some(entry.clone()),
             ))
         }
         UndoEntry::CreateItem { path, is_dir } => {
             if fs::symlink_metadata(path).is_err() {
-                return Err("Created item no longer exists".into());
+                return Err(crate::i18n::tr("O item criado não existe mais").into_owned());
             }
             let deleted_after = crate::files::fs_list::now_unix_secs().saturating_sub(2);
             let can_restore = crate::files::ops::supports_recycle_bin(path);
@@ -461,7 +461,7 @@ pub fn execute_undo(entry: &UndoEntry) -> Result<(String, Option<UndoEntry>), St
                     Some(entry.clone())
                 } else {
                     recycle_delete_sync(&[path.clone()])
-                        .map_err(|e| format!("Undo create failed: {e}"))?;
+                        .map_err(|e| crate::i18n::tr_fmt1("Falha ao desfazer criação: {}", &e))?;
                     can_restore.then(|| UndoEntry::RestoreTrashed {
                         original_paths: vec![path.clone()],
                         deleted_after_unix: deleted_after,
@@ -471,18 +471,16 @@ pub fn execute_undo(entry: &UndoEntry) -> Result<(String, Option<UndoEntry>), St
             } else {
                 // Move created file (e.g. pasted clipboard PNG) to Recycle Bin so Redo restores the exact bytes!
                 recycle_delete_sync(&[path.clone()])
-                    .map_err(|e| format!("Undo create failed: {e}"))?;
+                    .map_err(|e| crate::i18n::tr_fmt1("Falha ao desfazer criação: {}", &e))?;
                 can_restore.then(|| UndoEntry::RestoreTrashed {
                     original_paths: vec![path.clone()],
                     deleted_after_unix: deleted_after,
                     was_copy: false,
                 })
             };
+            let fname = path.file_name().unwrap_or_default().to_string_lossy();
             Ok((
-                format!(
-                    "Undid create '{}'",
-                    path.file_name().unwrap_or_default().to_string_lossy()
-                ),
+                crate::i18n::tr_fmt1("Criação de '{}' desfeita", &fname),
                 redo_entry,
             ))
         }
@@ -493,7 +491,7 @@ pub fn execute_undo(entry: &UndoEntry) -> Result<(String, Option<UndoEntry>), St
                 .cloned()
                 .collect();
             if existing.is_empty() {
-                return Err("Copied items no longer exist".into());
+                return Err(crate::i18n::tr("Os itens copiados não existem mais").into_owned());
             }
             let deleted_after = crate::files::fs_list::now_unix_secs().saturating_sub(2);
             let recycled = recycle_delete_sync(&existing).is_ok();
@@ -512,7 +510,10 @@ pub fn execute_undo(entry: &UndoEntry) -> Result<(String, Option<UndoEntry>), St
                 was_copy: true,
             });
             Ok((
-                format!("Undid copy ({} item(s) removed)", existing.len()),
+                crate::i18n::tr_fmt1(
+                    "Cópia desfeita ({} item(ns) removido(s))",
+                    &existing.len().to_string(),
+                ),
                 redo_entry,
             ))
         }
@@ -522,7 +523,10 @@ pub fn execute_undo(entry: &UndoEntry) -> Result<(String, Option<UndoEntry>), St
         } => {
             let restored = restore_from_recycle_bin(original_paths, *deleted_after_unix)?;
             Ok((
-                format!("Restored {restored} item(s) from Recycle Bin"),
+                crate::i18n::tr_fmt1(
+                    "{} item(ns) restaurado(s) da Lixeira",
+                    &restored.to_string(),
+                ),
                 Some(entry.clone()),
             ))
         }
@@ -533,7 +537,10 @@ pub fn execute_undo(entry: &UndoEntry) -> Result<(String, Option<UndoEntry>), St
         } => {
             let restored = restore_from_recycle_bin(original_paths, *deleted_after_unix)?;
             Ok((
-                format!("Restored {restored} item(s) from Recycle Bin"),
+                crate::i18n::tr_fmt1(
+                    "{} item(ns) restaurado(s) da Lixeira",
+                    &restored.to_string(),
+                ),
                 Some(UndoEntry::CopyItems {
                     created: original_paths.clone(),
                 }),
@@ -547,39 +554,40 @@ pub fn execute_redo(entry: &UndoEntry) -> Result<(String, Option<UndoEntry>), St
         UndoEntry::RenameBatch { pairs } => {
             apply_rename_batch(pairs, false)?;
             Ok((
-                format!("Redid rename ({} item(s))", pairs.len()),
+                crate::i18n::tr_fmt1("Renomeação refeita ({} item(ns))", &pairs.len().to_string()),
                 Some(entry.clone()),
             ))
         }
         UndoEntry::MoveItems { pairs } => {
             apply_rename_batch(pairs, true)?;
             Ok((
-                format!("Redid move ({} item(s))", pairs.len()),
+                crate::i18n::tr_fmt1("Movimentação refeita ({} item(ns))", &pairs.len().to_string()),
                 Some(entry.clone()),
             ))
         }
         UndoEntry::CreateItem { path, is_dir } => {
             if fs::symlink_metadata(path).is_ok() {
-                return Err("Destination already exists".into());
+                return Err(crate::i18n::tr("O destino já existe").into_owned());
             }
             if *is_dir {
-                fs::create_dir_all(path).map_err(|e| format!("Redo create dir failed: {e}"))?;
+                fs::create_dir_all(path)
+                    .map_err(|e| crate::i18n::tr_fmt1("Falha ao refazer criação de pasta: {}", &e.to_string()))?;
             } else {
                 fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
                     .open(path)
-                    .map_err(|e| format!("Redo create file failed: {e}"))?;
+                    .map_err(|e| crate::i18n::tr_fmt1("Falha ao refazer criação de arquivo: {}", &e.to_string()))?;
             }
+            let fname = path.file_name().unwrap_or_default().to_string_lossy();
             Ok((
-                format!(
-                    "Redid create '{}'",
-                    path.file_name().unwrap_or_default().to_string_lossy()
-                ),
+                crate::i18n::tr_fmt1("Criação de '{}' refeita", &fname),
                 Some(entry.clone()),
             ))
         }
-        UndoEntry::CopyItems { .. } => Err("Redo copy is not available after permanent removal".into()),
+        UndoEntry::CopyItems { .. } => {
+            Err(crate::i18n::tr("Não é possível refazer a cópia após remoção permanente").into_owned())
+        }
         UndoEntry::RestoreTrashed {
             original_paths,
             deleted_after_unix,
@@ -596,11 +604,13 @@ pub fn execute_redo(entry: &UndoEntry) -> Result<(String, Option<UndoEntry>), St
                     is_dir: original_paths[0].is_dir(),
                 }
             };
+            let msg_key = if *was_copy {
+                "Cópia refeita ({} item(ns) restaurado(s))"
+            } else {
+                "Criação refeita ({} item(ns) restaurado(s))"
+            };
             Ok((
-                format!(
-                    "Redid {} ({restored} item(s) restored)",
-                    if *was_copy { "copy" } else { "create" }
-                ),
+                crate::i18n::tr_fmt1(msg_key, &restored.to_string()),
                 Some(undo_entry),
             ))
         }
@@ -612,11 +622,16 @@ pub fn execute_redo(entry: &UndoEntry) -> Result<(String, Option<UndoEntry>), St
                 .cloned()
                 .collect();
             if existing.is_empty() {
-                return Err("Items to re-delete no longer exist".into());
+                return Err(
+                    crate::i18n::tr("Os itens para excluir novamente não existem mais").into_owned(),
+                );
             }
             let n = recycle_delete_sync(&existing)?;
             Ok((
-                format!("Redid delete ({n} item(s) moved to Recycle Bin)"),
+                crate::i18n::tr_fmt1(
+                    "Exclusão refeita ({} item(ns) movido(s) para a Lixeira)",
+                    &n.to_string(),
+                ),
                 Some(UndoEntry::TrashItems {
                     original_paths: existing,
                     deleted_after_unix: deleted_after,
@@ -2183,14 +2198,16 @@ mod tests {
         // 2. Undo & Redo via UndoJournal!
         let mut journal = UndoJournal::default();
         journal.push(UndoEntry::RenameBatch { pairs: done });
-        assert_eq!(journal.next_undo_label(), Some("Undo rename"));
-        journal.undo().unwrap();
+        assert_eq!(journal.next_undo_label(), Some("Desfazer renomeação"));
+        let undo_msg = journal.undo().unwrap();
+        assert_eq!(undo_msg, "Renomeação desfeita (3 item(ns))");
         assert_eq!(fs::read(&a).unwrap(), b"AAA");
         assert_eq!(fs::read(&b).unwrap(), b"BBB");
         assert_eq!(fs::read(&c).unwrap(), b"CCC");
-        assert_eq!(journal.next_redo_label(), Some("Redo rename"));
+        assert_eq!(journal.next_redo_label(), Some("Refazer renomeação"));
 
-        journal.redo().unwrap();
+        let redo_msg = journal.redo().unwrap();
+        assert_eq!(redo_msg, "Renomeação refeita (3 item(ns))");
         assert_eq!(fs::read(&b).unwrap(), b"AAA");
         assert_eq!(fs::read(&c).unwrap(), b"BBB");
         assert_eq!(fs::read(&a).unwrap(), b"CCC");
@@ -2212,7 +2229,7 @@ mod tests {
             path: created_dir.clone(),
             is_dir: true,
         });
-        assert_eq!(journal.next_undo_label(), Some("Undo create"));
+        assert_eq!(journal.next_undo_label(), Some("Desfazer criação"));
         journal.undo().unwrap();
         assert!(!created_dir.exists());
         journal.redo().unwrap();

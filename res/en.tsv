@@ -7223,3 +7223,171 @@ Risco zero: mantém a barra e área de trabalho do Windows 11 intactas e ativa P
 Substitui a Barra de Tarefas e o Explorador mantendo explorer.exe vivo, com Modo Teste de 15 minutos e reversão automática.	Replaces the Taskbar and File Explorer while keeping explorer.exe alive, with 15-Minute Safe Test Mode and auto-revert.
 Assume o Shell completo sem explorer.exe (Winlogon\Shell opt-in), com ícones da Área de Trabalho, Snap, Áreas Virtuais e sentinela --bar-watch.	Takes over the full Shell without explorer.exe (Winlogon\Shell opt-in), with Desktop icons, Snap, Virtual Desktops, and --bar-watch watchdog.
 Confirmar	Confirm
+
+Documento de texto (.txt)	Text Document (.txt)
+Novo documento de texto	New Text Document
+Documento Markdown (.md)	Markdown Document (.md)
+Novo documento	New Document
+Arquivo {}	{} File
+Novo {}	New {}
+Novo arquivo	New File
+Novo arquivo {}	New {} File
+Nova pasta	New folder
+Novo	New
+Colar atalho	Paste shortcut
+Colar verificado (SHA-256)	Paste verified (SHA-256)
+Colar imagem copiada como .png	Paste clipboard image as .png
+Refazer	Redo
+Terminal	Terminal
+Terminal (Administrador)	Terminal (Administrator)
+Abrir no VS Code	Open in VS Code
+Abrir no Cursor	Open in Cursor
+Exibir	View
+Lista	List
+Ícones — Pequenos	Icons — Small
+Ícones — Médios	Icons — Medium
+Ícones — Grandes	Icons — Large
+Blocos	Tiles
+Data de modificação	Date modified
+Crescente	Ascending
+Decrescente	Descending
+Agrupar por	Group by
+Status na nuvem	Cloud status
+Ajustes rápidos	Quick toggles
+Pré-visualizar ao passar o mouse	Preview on hover
+Itens ocultos	Hidden items
+Extensões de nomes de arquivos	File name extensions
+Todas as pastas na mesma janela	All folders in one window
+Pasta inicial	Start folder
+Usar pasta atual	Use current folder
+Este Computador (padrão)	This PC (default)
+Calcular tamanho das pastas automaticamente	Auto-calculate folder sizes
+Abrir arquivos .zip com o programa padrão	Open .zip files with the default app
+Perguntar antes de mover para a Lixeira	Ask before moving to the Recycle Bin
+Mostrar menu clássico do Windows no botão direito	Show classic Windows right-click menu
+Calcular tamanho das pastas	Calculate folder sizes
+Uso do disco (Mapa em 0 ms)	Disk usage (0 ms Treemap)
+Mostrar mais opções	Show more options
+Abrir em nova aba	Open in new tab
+Abrir no painel lateral	Open in secondary pane
+Escolher outro aplicativo…	Choose another app…
+Executar como Administrador	Run as Administrator
+Definir como papel de parede	Set as desktop background
+Montar disco virtual	Mount virtual disk
+Recortar	Cut
+Copiar como caminho	Copy as path
+Copiar caminho POSIX / WSL	Copy POSIX / WSL path
+Prisma P2P (prisma://)	Prisma P2P (prisma://)
+Compartilhar do Windows / Próximo	Windows Share / Nearby
+Enviar para	Send to
+Área de Trabalho (criar atalho)	Desktop (create shortcut)
+Criar atalho aqui	Create shortcut here
+Criar link	Create link
+Link simbólico	Symbolic link
+Link físico (Hardlink)	Hardlink
+Renomear em lote…	Batch Rename…
+Exclusão Protegida Prisma	Prisma Protected Delete
+Compactar em .zip	Compress to .zip
+Compactar em .7z	Compress to .7z
+Compactar em .tar.gz	Compress to .tar.gz
+Extrair aqui	Extract here
+Extrair para "{}\"	Extract to "{}\"
+Abrir no Terminal	Open in Terminal
+Integridade e Assinatura	Integrity & Signature
+Hash SHA-256	SHA-256 checksum
+Hash BLAKE3	BLAKE3 checksum
+Hash MD5	MD5 checksum
+Verificar assinatura Authenticode / ECDSA	Verify Authenticode / ECDSA Signature
+Compartilhar via P2P (prisma://)	Share via P2P (prisma://)
+Adicionar ao Backup no Google Drive	Add to Google Drive Backup
+Nuvem: Manter sempre neste dispositivo	Cloud: Always keep on this device
+Nuvem: Liberar espaço	Cloud: Free up space
+Desbloqueador de Arquivo (Quem está usando?)	File Locksmith (Who is locking this?)
+Vincular .exe a Perfil de Jogo / Surround 5.1 / CPU	Link .exe to Game Profile / Surround 5.1 / CPU
+Extensões	Extensions
+Carregando extensões do sistema…	Loading shell extensions…
+Nenhuma extensão de terceiros	No third-party extensions
+Desfazer renomeação	Undo rename
+Desfazer criação	Undo create
+Desfazer cópia	Undo copy
+Desfazer movimentação	Undo move
+Desfazer exclusão	Undo delete
+Refazer renomeação	Redo rename
+Refazer criação	Redo create
+Refazer cópia	Redo copy
+Refazer movimentação	Redo move
+Refazer exclusão	Redo delete
+Nada para desfazer	Nothing to undo
+Nada para refazer	Nothing to redo
+As propriedades exigem um arquivo ou pasta do sistema	Properties require a filesystem item or folder
+O mapa de uso do disco exige uma pasta do sistema	Disk usage treemap requires a filesystem folder
+Não é possível criar itens em um local virtual	Cannot create new items in a virtual location
+{} atalho(s) criado(s)	Created {} shortcut(s)
+Imagem da área de transferência salva como {}	Saved clipboard image as {}
+Menu clássico do Windows ativado (Shift+Botão direito abre o menu Prisma)	Windows classic right-click enabled (Shift+Right-Click opens Prisma menu)
+Pasta inicial definida para {}	Start folder set to {}
+Calculando tamanho das pastas…	Calculating folder sizes…
+Papel de parede atualizado	Desktop background updated
+imagem de disco	disk image
+Montando {}…	Mounting {}…
+{} montado em {}	Mounted {} at {}
+{} montado	Mounted {}
+Falha ao montar: {}	Mount failed: {}
+Caminho(s) copiado(s) para a área de transferência	Copied path(s) to clipboard
+Caminho(s) POSIX / WSL copiado(s) para a área de transferência	Copied POSIX / WSL path(s) to clipboard
+Enviado para o Compartilhamento P2P do Prisma	Handed off to Prisma P2P Share
+Falha ao abrir Compartilhamento Prisma: {}	Prisma Share launch failed: {}
+{} atalho(s) enviado(s) para a Área de Trabalho	Sent {} shortcut(s) to Desktop
+Hardlink NTFS criado	Created NTFS hardlink
+Link simbólico criado	Created symbolic link
+Compactando para {}…	Compressing to {}…
+{} criado	Created {}
+Falha na compactação: {}	Compression failed: {}
+Extraindo arquivo…	Extracting archive…
+{} item(ns) extraído(s)	Extracted {} item(s)
+Falha na extração: {}	Extract failed: {}
+Extraído	Extracted
+Calculando {}…	Computing {}…
+{} ({}…) — Confere com a área de transferência ✓	{} ({}…) — Matches Clipboard ✓
+{} ({}…) copiado — Diferente da área de transferência ✕	{} ({}…) copied — Mismatch vs Clipboard ✕
+{} copiado: {}…	{} copied: {}…
+Falha ao calcular hash: {}	Checksum failed: {}
+Enviado para o Backup no Google Drive do Prisma	Handed off to Prisma Google Drive Backup
+Falha ao enviar para o Backup: {}	Backup handoff failed: {}
+Fixando item(ns) da nuvem localmente…	Pinning cloud item(s) locally…
+Liberando espaço local da nuvem…	Freeing up local cloud space…
+{} item(ns) da nuvem fixado(s) neste dispositivo	Pinned {} cloud item(s) on this device
+Espaço local liberado para {} item(ns) da nuvem	Freed local space for {} cloud item(s)
+Estado na nuvem: {}	Cloud state: {}
+Arquivo compactado	Archive
+Apenas arquivos .exe podem ser vinculados a um Perfil de Jogo do Prisma	Only .exe files can be linked to a Prisma Game Profile
+{} já está vinculado aos Perfis de Jogo do Prisma	{} is already linked in Prisma Game Profiles
+{} vinculado ao Perfil de Jogo do Prisma (Surround 5.1 e CPU Sets prontos)	Linked {} to Prisma Game Profile (Surround 5.1 & CPU Sets ready)
+{} item(ns) recortado(s)	Cut {} item(s)
+{} item(ns) copiado(s)	Copied {} item(s)
+Não é possível colar em um local virtual	Cannot paste into a virtual location
+Na fila do HDD (evitando sobrecarga do disco)…	Queued on HDD (preventing head thrashing)…
+Movendo itens da área de transferência…	Moving clipboard items…
+Colando com verificação (SHA-256)…	Pasting verified (SHA-256)…
+Copiando itens da área de transferência…	Copying clipboard items…
+Não é possível colar atalhos em um local virtual	Cannot paste shortcuts into a virtual location
+Nenhum arquivo na área de transferência para criar atalhos	No files on clipboard to create shortcuts
+Renomeação desfeita ({} item(ns))	Undid rename ({} item(s))
+Movimentação desfeita ({} item(ns))	Undid move ({} item(s))
+O item criado não existe mais	Created item no longer exists
+Falha ao desfazer criação: {}	Undo create failed: {}
+Criação de '{}' desfeita	Undid create '{}'
+Os itens copiados não existem mais	Copied items no longer exist
+Cópia desfeita ({} item(ns) removido(s))	Undid copy ({} item(s) removed)
+{} item(ns) restaurado(s) da Lixeira	Restored {} item(s) from Recycle Bin
+Renomeação refeita ({} item(ns))	Redid rename ({} item(s))
+Movimentação refeita ({} item(ns))	Redid move ({} item(s))
+O destino já existe	Destination already exists
+Falha ao refazer criação de pasta: {}	Redo create dir failed: {}
+Falha ao refazer criação de arquivo: {}	Redo create file failed: {}
+Criação de '{}' refeita	Redid create '{}'
+Não é possível refazer a cópia após remoção permanente	Redo copy is not available after permanent removal
+Cópia refeita ({} item(ns) restaurado(s))	Redid copy ({} item(s) restored)
+Criação refeita ({} item(ns) restaurado(s))	Redid create ({} item(s) restored)
+Os itens para excluir novamente não existem mais	Items to re-delete no longer exist
+Exclusão refeita ({} item(ns) movido(s) para a Lixeira)	Redid delete ({} item(s) moved to Recycle Bin)

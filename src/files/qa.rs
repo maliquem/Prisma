@@ -914,7 +914,7 @@ pub fn run_files_qa_capture(out_dir: &Path) -> i32 {
             is_real_fs: true,
             clipboard_has_files: true,
             clipboard_has_image: false,
-            undo_label: Some("Undo rename"),
+            undo_label: Some("Desfazer renomeação"),
             redo_label: None,
         };
         let mut menu = context_menu::Direct2DContextMenu::build_selection(
@@ -1334,7 +1334,7 @@ pub fn run_files_smoke_test() -> i32 {
         is_real_fs: true,
         clipboard_has_files: true,
         clipboard_has_image: true,
-        undo_label: Some("Undo rename"),
+        undo_label: Some("Desfazer renomeação"),
         redo_label: None,
     };
     let mut bg_menu = context_menu::Direct2DContextMenu::build_background(

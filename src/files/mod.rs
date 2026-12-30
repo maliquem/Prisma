@@ -2884,15 +2884,16 @@ impl FilesHost {
         }
         if ops::clipboard_set_files(self.hwnd, &paths, is_cut) {
             self.workspace.cut_paths.clear();
+            let count_s = paths.len().to_string();
             if is_cut {
                 for p in &paths {
                     self.workspace.cut_paths.insert(
                         normalize_display_path(&p.to_string_lossy()).to_ascii_lowercase(),
                     );
                 }
-                self.set_notice_timed(format!("Cut {} item(s)", paths.len()));
+                self.set_notice_timed(crate::i18n::tr_fmt1("{} item(ns) recortado(s)", &count_s));
             } else {
-                self.set_notice_timed(format!("Copied {} item(s)", paths.len()));
+                self.set_notice_timed(crate::i18n::tr_fmt1("{} item(ns) copiado(s)", &count_s));
             }
             self.mark_dirty();
         }
@@ -2900,7 +2901,7 @@ impl FilesHost {
 
     fn paste_into_active(&mut self, verified_sha256: bool) {
         let Some(dst_dir) = self.active_real_dir() else {
-            self.set_notice_timed("Cannot paste into a virtual location");
+            self.set_notice_timed(crate::i18n::tr("Não é possível colar em um local virtual"));
             return;
         };
         if let Some((sources, is_cut)) = ops::clipboard_get_files(self.hwnd) {
@@ -2924,15 +2925,15 @@ impl FilesHost {
                     self.ensure_xfer_timer(true);
                     self.sync_taskbar_progress();
                     let label = if queued {
-                        "Queued on HDD (preventing head thrashing)…"
+                        "Na fila do HDD (evitando sobrecarga do disco)…"
                     } else if is_cut {
-                        "Moving clipboard items…"
+                        "Movendo itens da área de transferência…"
                     } else if verified_sha256 {
-                        "Pasting verified (SHA-256)…"
+                        "Colando com verificação (SHA-256)…"
                     } else {
-                        "Copying clipboard items…"
+                        "Copiando itens da área de transferência…"
                     };
-                    self.set_notice_timed(label);
+                    self.set_notice_timed(crate::i18n::tr(label));
                 }
                 Err(e) => self.set_notice_timed(e),
             }
@@ -2949,7 +2950,10 @@ impl FilesHost {
                         is_dir: false,
                     });
                     self.reload_all_panes();
-                    self.set_notice_timed(format!("Saved clipboard image as {name}"));
+                    self.set_notice_timed(crate::i18n::tr_fmt1(
+                        "Imagem da área de transferência salva como {}",
+                        &name,
+                    ));
                 }
                 Err(e) => self.set_notice_timed(e),
             }
@@ -2958,11 +2962,15 @@ impl FilesHost {
 
     fn paste_shortcuts_into_active(&mut self) {
         let Some(dst_dir) = self.active_real_dir() else {
-            self.set_notice_timed("Cannot paste shortcuts into a virtual location");
+            self.set_notice_timed(crate::i18n::tr(
+                "Não é possível colar atalhos em um local virtual",
+            ));
             return;
         };
         let Some((sources, _)) = ops::clipboard_get_files(self.hwnd) else {
-            self.set_notice_timed("No files on clipboard to create shortcuts");
+            self.set_notice_timed(crate::i18n::tr(
+                "Nenhum arquivo na área de transferência para criar atalhos",
+            ));
             return;
         };
         match ops::paste_shortcuts(&sources, &dst_dir) {
@@ -2972,7 +2980,10 @@ impl FilesHost {
                     .undo_journal
                     .push(undo_rename::UndoEntry::CopyItems { created });
                 self.reload_all_panes();
-                self.set_notice_timed(format!("Created {n} shortcut(s)"));
+                self.set_notice_timed(crate::i18n::tr_fmt1(
+                    "{} atalho(s) criado(s)",
+                    &n.to_string(),
+                ));
             }
             Err(e) => self.set_notice_timed(e),
         }
@@ -2980,7 +2991,7 @@ impl FilesHost {
 
     fn run_undo(&mut self) {
         let Some(entry) = self.workspace.undo_journal.pop_undo() else {
-            self.set_notice_timed("Nothing to undo");
+            self.set_notice_timed(crate::i18n::tr("Nada para desfazer"));
             return;
         };
         if entry.is_potentially_slow() {
@@ -2988,7 +2999,7 @@ impl FilesHost {
             let notice_slot = std::sync::Arc::clone(&self.sidebar.async_action_notice);
             let redo_queue = std::sync::Arc::clone(&self.async_redo_queue);
             let undo_queue = std::sync::Arc::clone(&self.async_undo_queue);
-            self.set_notice_timed(format!("{}…", entry.undo_label()));
+            self.set_notice_timed(format!("{}…", crate::i18n::tr(entry.undo_label())));
             let _ = std::thread::Builder::new()
                 .name("prisma-files-undo".into())
                 .spawn(move || {
@@ -3042,7 +3053,7 @@ impl FilesHost {
 
     fn run_redo(&mut self) {
         let Some(entry) = self.workspace.undo_journal.pop_redo() else {
-            self.set_notice_timed("Nothing to redo");
+            self.set_notice_timed(crate::i18n::tr("Nada para refazer"));
             return;
         };
         if entry.is_potentially_slow() {
@@ -3050,7 +3061,7 @@ impl FilesHost {
             let notice_slot = std::sync::Arc::clone(&self.sidebar.async_action_notice);
             let redo_queue = std::sync::Arc::clone(&self.async_redo_queue);
             let undo_queue = std::sync::Arc::clone(&self.async_undo_queue);
-            self.set_notice_timed(format!("{}…", entry.redo_label()));
+            self.set_notice_timed(format!("{}…", crate::i18n::tr(entry.redo_label())));
             let _ = std::thread::Builder::new()
                 .name("prisma-files-redo".into())
                 .spawn(move || {
@@ -5449,7 +5460,9 @@ impl FilesHost {
 
     fn open_properties_for_active(&mut self, tab_kind: properties::PropertiesTab) {
         let Some(real_dir) = self.active_real_dir() else {
-            self.set_notice_timed("Properties require a filesystem item or folder");
+            self.set_notice_timed(crate::i18n::tr(
+                "As propriedades exigem um arquivo ou pasta do sistema",
+            ));
             return;
         };
         let target = {
@@ -5473,7 +5486,9 @@ impl FilesHost {
 
     fn open_treemap_for_active(&mut self) {
         let Some(real_dir) = self.active_real_dir() else {
-            self.set_notice_timed("Disk usage treemap requires a filesystem folder");
+            self.set_notice_timed(crate::i18n::tr(
+                "O mapa de uso do disco exige uma pasta do sistema",
+            ));
             return;
         };
         self.context_menu = None;
@@ -5489,7 +5504,9 @@ impl FilesHost {
 
     fn create_new_item_and_rename(&mut self, template: Option<&context_menu::ShellNewTemplate>) {
         let Some(dir) = self.active_real_dir() else {
-            self.set_notice_timed("Cannot create new items in a virtual location");
+            self.set_notice_timed(crate::i18n::tr(
+                "Não é possível criar itens em um local virtual",
+            ));
             return;
         };
         match context_menu::create_shell_new_item(&dir, template) {
@@ -5545,7 +5562,10 @@ impl FilesHost {
                                         .push(undo_rename::UndoEntry::CopyItems { created });
                                 }
                                 self.reload_all_panes();
-                                self.set_notice_timed(format!("Created {count} shortcut(s)"));
+                                self.set_notice_timed(crate::i18n::tr_fmt1(
+                                    "{} atalho(s) criado(s)",
+                                    &count.to_string(),
+                                ));
                             }
                             Err(e) => self.set_notice_timed(e),
                         }
@@ -5567,7 +5587,10 @@ impl FilesHost {
                                 },
                             );
                             self.reload_all_panes();
-                            self.set_notice_timed(format!("Saved clipboard image as {name}"));
+                            self.set_notice_timed(crate::i18n::tr_fmt1(
+                                "Imagem da área de transferência salva como {}",
+                                &name,
+                            ));
                         }
                         Err(e) => self.set_notice_timed(e),
                     }
@@ -5655,9 +5678,9 @@ impl FilesHost {
                         st.show_full_windows_menu_on_right_click =
                             !st.show_full_windows_menu_on_right_click;
                         if st.show_full_windows_menu_on_right_click {
-                            self.set_notice_timed(
-                                "Windows classic right-click enabled (Shift+Right-Click opens Prisma menu)",
-                            );
+                            self.set_notice_timed(crate::i18n::tr(
+                                "Menu clássico do Windows ativado (Shift+Botão direito abre o menu Prisma)",
+                            ));
                         }
                     }
                 }
@@ -5673,7 +5696,10 @@ impl FilesHost {
                 };
                 self.workspace.state.start_folder = target.clone();
                 self.save_state_now();
-                self.set_notice_timed(format!("Start folder set to {target}"));
+                self.set_notice_timed(crate::i18n::tr_fmt1(
+                    "Pasta inicial definida para {}",
+                    &target,
+                ));
             }
             ContextAction::CalculateFolderSizes => {
                 let p = self.workspace.active_pane;
@@ -5687,7 +5713,7 @@ impl FilesHost {
                 for d in dirs {
                     self.size_engine.request_fallback(p, d);
                 }
-                self.set_notice_timed("Calculating folder sizes…");
+                self.set_notice_timed(crate::i18n::tr("Calculando tamanho das pastas…"));
             }
             ContextAction::Refresh => self.refresh_active_pane(),
             ContextAction::OpenTreemap => self.open_treemap_for_active(),
@@ -5773,7 +5799,7 @@ impl FilesHost {
             ContextAction::SetAsDesktopBackground => {
                 if let Some(first) = ctx.selected_paths.first() {
                     match context_menu::set_desktop_wallpaper(first) {
-                        Ok(()) => self.set_notice_timed("Desktop background updated"),
+                        Ok(()) => self.set_notice_timed(crate::i18n::tr("Papel de parede atualizado")),
                         Err(e) => self.set_notice_timed(e),
                     }
                 }
@@ -5783,11 +5809,11 @@ impl FilesHost {
                     let name = first
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "disk image".into());
+                        .unwrap_or_else(|| crate::i18n::tr("imagem de disco").into_owned());
                     let hwnd_raw = self.hwnd.0 as usize;
                     let slot = std::sync::Arc::clone(&self.sidebar.async_action_notice);
                     let nav_q = std::sync::Arc::clone(&self.async_nav_queue);
-                    self.set_notice_timed(format!("Mounting {name}…"));
+                    self.set_notice_timed(crate::i18n::tr_fmt1("Montando {}…", &name));
                     let _ = std::thread::Builder::new()
                         .name("prisma-ctx-mount".into())
                         .spawn(move || {
@@ -5796,10 +5822,12 @@ impl FilesHost {
                                     if let Ok(mut g) = nav_q.lock() {
                                         g.push_back(drive.clone());
                                     }
-                                    format!("Mounted {name} at {drive}")
+                                    crate::i18n::tr_fmt2("{} montado em {}", &name, &drive)
                                 }
-                                Ok(None) => format!("Mounted {name}"),
-                                Err(e) => format!("Mount failed: {e}"),
+                                Ok(None) => crate::i18n::tr_fmt1("{} montado", &name),
+                                Err(e) => {
+                                    crate::i18n::tr_fmt1("Falha ao montar: {}", &e.to_string())
+                                }
                             };
                             if let Ok(mut g) = slot.lock() {
                                 *g = Some(msg);
@@ -5828,7 +5856,9 @@ impl FilesHost {
                     .collect::<Vec<_>>()
                     .join("\r\n");
                 if !text.is_empty() && clipboard_set_text(self.hwnd, &text) {
-                    self.set_notice_timed("Copied path(s) to clipboard");
+                    self.set_notice_timed(crate::i18n::tr(
+                        "Caminho(s) copiado(s) para a área de transferência",
+                    ));
                 }
             }
             ContextAction::CopyPosixWslPath => {
@@ -5839,7 +5869,9 @@ impl FilesHost {
                     .collect::<Vec<_>>()
                     .join("\n");
                 if !text.is_empty() && clipboard_set_text(self.hwnd, &text) {
-                    self.set_notice_timed("Copied POSIX / WSL path(s) to clipboard");
+                    self.set_notice_timed(crate::i18n::tr(
+                        "Caminho(s) POSIX / WSL copiado(s) para a área de transferência",
+                    ));
                 }
             }
             ContextAction::SharePrismaP2p => {
@@ -5848,8 +5880,13 @@ impl FilesHost {
                     match std::env::current_exe().and_then(|exe| {
                         std::process::Command::new(exe).arg(&arg).spawn()
                     }) {
-                        Ok(_) => self.set_notice_timed("Handed off to Prisma P2P Share"),
-                        Err(e) => self.set_notice_timed(format!("Prisma Share launch failed: {e}")),
+                        Ok(_) => self.set_notice_timed(crate::i18n::tr(
+                            "Enviado para o Compartilhamento P2P do Prisma",
+                        )),
+                        Err(e) => self.set_notice_timed(crate::i18n::tr_fmt1(
+                            "Falha ao abrir Compartilhamento Prisma: {}",
+                            &e.to_string(),
+                        )),
                     }
                 }
             }
@@ -5871,7 +5908,10 @@ impl FilesHost {
                                     .push(undo_rename::UndoEntry::CopyItems { created });
                             }
                             self.reload_all_panes();
-                            self.set_notice_timed(format!("Created {n} shortcut(s)"));
+                            self.set_notice_timed(crate::i18n::tr_fmt1(
+                                "{} atalho(s) criado(s)",
+                                &n.to_string(),
+                            ));
                         }
                         Err(e) => self.set_notice_timed(e),
                     }
@@ -5884,9 +5924,9 @@ impl FilesHost {
                 if let Some(desk_dir) = desktop {
                     match ops::paste_shortcuts(&ctx.selected_paths, &desk_dir) {
                         Ok(created) => {
-                            self.set_notice_timed(format!(
-                                "Sent {} shortcut(s) to Desktop",
-                                created.len()
+                            self.set_notice_timed(crate::i18n::tr_fmt1(
+                                "{} atalho(s) enviado(s) para a Área de Trabalho",
+                                &created.len().to_string(),
                             ));
                         }
                         Err(e) => self.set_notice_timed(e),
@@ -5917,11 +5957,11 @@ impl FilesHost {
                                     is_dir,
                                 });
                             self.reload_all_panes();
-                            self.set_notice_timed(if hard {
-                                "Created NTFS hardlink"
+                            self.set_notice_timed(crate::i18n::tr(if hard {
+                                "Hardlink NTFS criado"
                             } else {
-                                "Created symbolic link"
-                            });
+                                "Link simbólico criado"
+                            }));
                         }
                         Err(e) => self.set_notice_timed(e),
                     }
@@ -5942,18 +5982,18 @@ impl FilesHost {
                         single
                             .file_name()
                             .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "Archive".into())
+                            .unwrap_or_else(|| crate::i18n::tr("Arquivo compactado").into_owned())
                     } else {
                         single
                             .file_stem()
                             .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "Archive".into())
+                            .unwrap_or_else(|| crate::i18n::tr("Arquivo compactado").into_owned())
                     }
                 } else {
                     ctx.target_dir
                         .file_name()
                         .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "Archive".into())
+                        .unwrap_or_else(|| crate::i18n::tr("Arquivo compactado").into_owned())
                 };
                 let ext = match kind {
                     CompressTargetKind::TarLz4 => ".tar.lz4",
@@ -5969,8 +6009,8 @@ impl FilesHost {
                 let dst_name = dst
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "archive".into());
-                self.set_notice_timed(format!("Compressing to {dst_name}…"));
+                    .unwrap_or_else(|| crate::i18n::tr("Arquivo compactado").into_owned());
+                self.set_notice_timed(crate::i18n::tr_fmt1("Compactando para {}…", &dst_name));
                 let _ = std::thread::Builder::new()
                     .name("prisma-ctx-compress".into())
                     .spawn(move || {
@@ -5989,27 +6029,39 @@ impl FilesHost {
                                             .file_name()
                                             .map(|n| n.to_string_lossy().into_owned())
                                             .unwrap_or(dst_name);
-                                        format!("Created {created_name}")
+                                        crate::i18n::tr_fmt1("{} criado", &created_name)
                                     }
-                                    Err(e) => format!("Compression failed: {e}"),
+                                    Err(e) => crate::i18n::tr_fmt1(
+                                        "Falha na compactação: {}",
+                                        &e.to_string(),
+                                    ),
                                 }
                             }
                             CompressTargetKind::Zip => {
                                 match archive::create_zip_multicore(&sources, &dst) {
-                                    Ok(_) => format!("Created {dst_name}"),
-                                    Err(e) => format!("Compression failed: {e}"),
+                                    Ok(_) => crate::i18n::tr_fmt1("{} criado", &dst_name),
+                                    Err(e) => crate::i18n::tr_fmt1(
+                                        "Falha na compactação: {}",
+                                        &e.to_string(),
+                                    ),
                                 }
                             }
                             CompressTargetKind::SevenZip => {
                                 match archive::create_7z_archive(&sources, &dst) {
-                                    Ok(()) => format!("Created {dst_name}"),
-                                    Err(e) => format!("Compression failed: {e}"),
+                                    Ok(()) => crate::i18n::tr_fmt1("{} criado", &dst_name),
+                                    Err(e) => crate::i18n::tr_fmt1(
+                                        "Falha na compactação: {}",
+                                        &e.to_string(),
+                                    ),
                                 }
                             }
                             CompressTargetKind::TarGz => {
                                 match archive::create_tar_archive(&sources, &dst, true) {
-                                    Ok(_) => format!("Created {dst_name}"),
-                                    Err(e) => format!("Compression failed: {e}"),
+                                    Ok(_) => crate::i18n::tr_fmt1("{} criado", &dst_name),
+                                    Err(e) => crate::i18n::tr_fmt1(
+                                        "Falha na compactação: {}",
+                                        &e.to_string(),
+                                    ),
                                 }
                             }
                         };
@@ -6040,7 +6092,7 @@ impl FilesHost {
                     let dst_parent = ctx.target_dir.clone();
                     let hwnd_raw = self.hwnd.0 as usize;
                     let slot = std::sync::Arc::clone(&self.sidebar.async_action_notice);
-                    self.set_notice_timed("Extracting archive…");
+                    self.set_notice_timed(crate::i18n::tr("Extraindo arquivo…"));
                     let _ = std::thread::Builder::new()
                         .name("prisma-ctx-extract-smart".into())
                         .spawn(move || {
@@ -6053,13 +6105,19 @@ impl FilesHost {
                                 match archive::extract_archive_smart(arch, &dst_parent) {
                                     Ok(out) => total_files += out.files,
                                     Err(e) => {
-                                        err_msg = Some(format!("Extract failed: {e}"));
+                                        err_msg = Some(crate::i18n::tr_fmt1(
+                                            "Falha na extração: {}",
+                                            &e.to_string(),
+                                        ));
                                         break;
                                     }
                                 }
                             }
                             let msg = err_msg.unwrap_or_else(|| {
-                                format!("Extracted {total_files} item(s)")
+                                crate::i18n::tr_fmt1(
+                                    "{} item(ns) extraído(s)",
+                                    &total_files.to_string(),
+                                )
                             });
                             if let Ok(mut g) = slot.lock() {
                                 *g = Some(msg);
@@ -6088,20 +6146,27 @@ impl FilesHost {
                 {
                     let dst = if to_stem {
                         let stem = archive::archive_stem_clean(&arch);
-                        let stem = if stem.is_empty() { "Extracted" } else { &stem };
+                        let fallback = crate::i18n::tr("Extraído");
+                        let stem = if stem.is_empty() { fallback.as_ref() } else { &stem };
                         context_menu::next_collision_safe_path(&ctx.target_dir, stem, "")
                     } else {
                         ctx.target_dir.clone()
                     };
                     let hwnd_raw = self.hwnd.0 as usize;
                     let slot = std::sync::Arc::clone(&self.sidebar.async_action_notice);
-                    self.set_notice_timed("Extracting archive…");
+                    self.set_notice_timed(crate::i18n::tr("Extraindo arquivo…"));
                     let _ = std::thread::Builder::new()
                         .name("prisma-ctx-extract".into())
                         .spawn(move || {
                             let msg = match archive::extract_archive_all(&arch, &dst) {
-                                Ok(n) => format!("Extracted {n} item(s)"),
-                                Err(e) => format!("Extract failed: {e}"),
+                                Ok(n) => crate::i18n::tr_fmt1(
+                                    "{} item(ns) extraído(s)",
+                                    &n.to_string(),
+                                ),
+                                Err(e) => crate::i18n::tr_fmt1(
+                                    "Falha na extração: {}",
+                                    &e.to_string(),
+                                ),
                             };
                             if let Ok(mut g) = slot.lock() {
                                 *g = Some(msg);
@@ -6125,7 +6190,7 @@ impl FilesHost {
                     let prev_clip = clipboard_get_text(self.hwnd).unwrap_or_default();
                     let hwnd_raw = self.hwnd.0 as usize;
                     let slot = std::sync::Arc::clone(&self.sidebar.async_action_notice);
-                    self.set_notice_timed(format!("Computing {}…", algo.label()));
+                    self.set_notice_timed(crate::i18n::tr_fmt1("Calculando {}…", algo.label()));
                     let _ = std::thread::Builder::new()
                         .name("prisma-ctx-hash".into())
                         .spawn(move || {
@@ -6148,19 +6213,28 @@ impl FilesHost {
                                         properties::ClipboardHashMatch::Matched(m)
                                             if m == algo =>
                                         {
-                                            format!(
-                                                "{} ({short}…) — Matches Clipboard ✓",
-                                                algo.label()
+                                            crate::i18n::tr_fmt2(
+                                                "{} ({}…) — Confere com a área de transferência ✓",
+                                                algo.label(),
+                                                short,
                                             )
                                         }
-                                        properties::ClipboardHashMatch::Mismatch => format!(
-                                            "{} ({short}…) copied — Mismatch vs Clipboard ✕",
-                                            algo.label()
+                                        properties::ClipboardHashMatch::Mismatch => crate::i18n::tr_fmt2(
+                                            "{} ({}…) copiado — Diferente da área de transferência ✕",
+                                            algo.label(),
+                                            short,
                                         ),
-                                        _ => format!("{} copied: {short}…", algo.label()),
+                                        _ => crate::i18n::tr_fmt2(
+                                            "{} copiado: {}…",
+                                            algo.label(),
+                                            short,
+                                        ),
                                     }
                                 }
-                                Err(e) => format!("Checksum failed: {e}"),
+                                Err(e) => crate::i18n::tr_fmt1(
+                                    "Falha ao calcular hash: {}",
+                                    &e.to_string(),
+                                ),
                             };
                             if let Ok(mut g) = slot.lock() {
                                 *g = Some(msg);
@@ -6188,8 +6262,13 @@ impl FilesHost {
                     match std::env::current_exe().and_then(|exe| {
                         std::process::Command::new(exe).arg(&arg).spawn()
                     }) {
-                        Ok(_) => self.set_notice_timed("Handed off to Prisma Google Drive Backup"),
-                        Err(e) => self.set_notice_timed(format!("Backup handoff failed: {e}")),
+                        Ok(_) => self.set_notice_timed(crate::i18n::tr(
+                            "Enviado para o Backup no Google Drive do Prisma",
+                        )),
+                        Err(e) => self.set_notice_timed(crate::i18n::tr_fmt1(
+                            "Falha ao enviar para o Backup: {}",
+                            &e.to_string(),
+                        )),
                     }
                 }
             }
@@ -6198,23 +6277,29 @@ impl FilesHost {
                 let paths = ctx.selected_paths.clone();
                 let hwnd_raw = self.hwnd.0 as usize;
                 let slot = std::sync::Arc::clone(&self.sidebar.async_action_notice);
-                self.set_notice_timed(if pin_local {
-                    "Pinning cloud item(s) locally…"
+                self.set_notice_timed(crate::i18n::tr(if pin_local {
+                    "Fixando item(ns) da nuvem localmente…"
                 } else {
-                    "Freeing up local cloud space…"
-                });
+                    "Liberando espaço local da nuvem…"
+                }));
                 let _ = std::thread::Builder::new()
                     .name("prisma-ctx-cfapi".into())
                     .spawn(move || {
                         let msg = match context_menu::cfapi_set_cloud_state(&paths, pin_local) {
                             Ok(n) => {
                                 if pin_local {
-                                    format!("Pinned {n} cloud item(s) on this device")
+                                    crate::i18n::tr_fmt1(
+                                        "{} item(ns) da nuvem fixado(s) neste dispositivo",
+                                        &n.to_string(),
+                                    )
                                 } else {
-                                    format!("Freed local space for {n} cloud item(s)")
+                                    crate::i18n::tr_fmt1(
+                                        "Espaço local liberado para {} item(ns) da nuvem",
+                                        &n.to_string(),
+                                    )
                                 }
                             }
-                            Err(e) => format!("Cloud state: {e}"),
+                            Err(e) => crate::i18n::tr_fmt1("Estado na nuvem: {}", &e.to_string()),
                         };
                         if let Ok(mut g) = slot.lock() {
                             *g = Some(msg);

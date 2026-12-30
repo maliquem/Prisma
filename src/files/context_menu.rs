@@ -137,24 +137,58 @@ pub enum ShellNewPayload {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShellNewTemplate {
     pub extension: String, // e.g. ".txt"
-    pub label: String,     // e.g. "Text Document (.txt)"
+    pub label: String,     // canonical PT key (builtins) or raw ProgID label
     pub default_stem: String,
     pub payload: ShellNewPayload,
+    /// `None` => builtin PT-BR `label`/`default_stem` keys translated lazily;
+    /// `Some(Some(friendly))` => registry ProgID friendly name;
+    /// `Some(None)` => registry extension without ProgID friendly name (uses `"Arquivo {}"`).
+    raw_friendly: Option<Option<String>>,
+}
+
+impl ShellNewTemplate {
+    /// Resolves the localized menu item label lazily at menu build time.
+    pub fn display_label(&self) -> String {
+        match &self.raw_friendly {
+            None => crate::i18n::tr(&self.label).into_owned(),
+            Some(Some(friendly)) => format!("{friendly} ({})", self.extension),
+            Some(None) => {
+                let ext_tag = self.extension.trim_start_matches('.').to_ascii_uppercase();
+                let friendly = crate::i18n::tr_fmt1("Arquivo {}", &ext_tag);
+                format!("{friendly} ({})", self.extension)
+            }
+        }
+    }
+
+    /// Resolves the localized default filename stem lazily at item creation time.
+    pub fn resolved_stem(&self) -> String {
+        match &self.raw_friendly {
+            None => crate::i18n::tr(&self.default_stem).into_owned(),
+            Some(Some(friendly)) => crate::i18n::tr_fmt1("Novo {}", friendly),
+            Some(None) => {
+                let ext_tag = self.extension.trim_start_matches('.').to_ascii_uppercase();
+                let friendly = crate::i18n::tr_fmt1("Arquivo {}", &ext_tag);
+                crate::i18n::tr_fmt1("Novo {}", &friendly)
+            }
+        }
+    }
 }
 
 fn builtin_shell_new_templates() -> Vec<ShellNewTemplate> {
     vec![
         ShellNewTemplate {
             extension: ".txt".into(),
-            label: "Text Document (.txt)".into(),
-            default_stem: "New Text Document".into(),
+            label: "Documento de texto (.txt)".into(),
+            default_stem: "Novo documento de texto".into(),
             payload: ShellNewPayload::Empty,
+            raw_friendly: None,
         },
         ShellNewTemplate {
             extension: ".md".into(),
-            label: "Markdown Document (.md)".into(),
-            default_stem: "New Document".into(),
+            label: "Documento Markdown (.md)".into(),
+            default_stem: "Novo documento".into(),
             payload: ShellNewPayload::Empty,
+            raw_friendly: None,
         },
     ]
 }
@@ -324,7 +358,7 @@ fn scan_shell_new_hive(root: HKEY, prefix: &str, seen_exts: &mut HashSet<String>
         };
 
         // Resolve human-friendly label from ProgID default value.
-        let friendly = prog_id
+        let raw_friendly = prog_id
             .as_deref()
             .and_then(|pid| {
                 let pw = HSTRING::from(pid);
@@ -336,16 +370,18 @@ fn scan_shell_new_hive(root: HKEY, prefix: &str, seen_exts: &mut HashSet<String>
                     None
                 }
             })
-            .filter(|s| s.len() <= 48)
-            .unwrap_or_else(|| format!("{} File", ext_lower.trim_start_matches('.').to_ascii_uppercase()));
+            .filter(|s| s.len() <= 48);
+
+        let fallback_friendly = format!("Arquivo {}", ext_lower.trim_start_matches('.').to_ascii_uppercase());
+        let friendly = raw_friendly.as_deref().unwrap_or(&fallback_friendly);
 
         seen_exts.insert(ext_lower.clone());
-        let default_stem = format!("New {friendly}");
         out.push(ShellNewTemplate {
             label: format!("{friendly} ({ext_lower})"),
             extension: ext_lower,
-            default_stem,
+            default_stem: format!("Novo {friendly}"),
             payload,
+            raw_friendly: Some(raw_friendly),
         });
     }
 }
@@ -369,9 +405,9 @@ fn sanitize_shellnew_stem(raw: &str, fallback_ext: &str) -> String {
     if cleaned.is_empty() || reserved {
         let ext_tag = fallback_ext.trim_start_matches('.').to_ascii_uppercase();
         if ext_tag.is_empty() {
-            "New File".to_string()
+            crate::i18n::tr("Novo arquivo").into_owned()
         } else {
-            format!("New {ext_tag} File")
+            crate::i18n::tr_fmt1("Novo arquivo {}", &ext_tag)
         }
     } else {
         cleaned
@@ -408,7 +444,8 @@ pub fn next_collision_safe_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
 pub fn create_shell_new_item(dir: &Path, template: Option<&ShellNewTemplate>) -> Result<(PathBuf, bool), String> {
     use std::io::Write;
     if let Some(tpl) = template {
-        let safe_stem = sanitize_shellnew_stem(&tpl.default_stem, &tpl.extension);
+        let resolved = tpl.resolved_stem();
+        let safe_stem = sanitize_shellnew_stem(&resolved, &tpl.extension);
         let payload_bytes: Vec<u8> = match &tpl.payload {
             ShellNewPayload::Empty => Vec::new(),
             ShellNewPayload::Bytes(b) => b.clone(),
@@ -441,11 +478,12 @@ pub fn create_shell_new_item(dir: &Path, template: Option<&ShellNewTemplate>) ->
         }
         Err("Unable to allocate unique filename in directory".into())
     } else {
+        let base_folder = crate::i18n::tr("Nova pasta");
         for n in 1..=9999u32 {
             let name = if n == 1 {
-                "New folder".to_string()
+                base_folder.as_ref().to_string()
             } else {
-                format!("New folder ({n})")
+                format!("{base_folder} ({n})")
             };
             let dst = dir.join(&name);
             match fs::create_dir(&dst) {
@@ -1380,7 +1418,7 @@ pub fn show_windows_share_sheet(owner_hwnd: HWND, paths: &[PathBuf]) -> bool {
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_else(|| "Prisma Files".into())
                     } else {
-                        format!("{} items", list.len())
+                        crate::i18n::tr_fmt1("{} itens", &list.len().to_string())
                     };
                     let _ = data
                         .Properties()
@@ -1546,7 +1584,10 @@ pub fn cfapi_set_cloud_state(paths: &[PathBuf], pin_locally: bool) -> Result<usi
 pub fn link_exe_to_prisma_game_profile(exe_path: &Path) -> Result<String, String> {
     let path_str = exe_path.to_string_lossy().replace('/', "\\");
     if !path_str.to_ascii_lowercase().ends_with(".exe") {
-        return Err("Only .exe files can be linked to a Prisma Game Profile".into());
+        return Err(
+            crate::i18n::tr("Apenas arquivos .exe podem ser vinculados a um Perfil de Jogo do Prisma")
+                .into_owned(),
+        );
     }
     let name = crate::games::title(crate::games::exe_of(&path_str));
     let mut cfg = crate::config::Config::load();
@@ -1555,7 +1596,10 @@ pub fn link_exe_to_prisma_game_profile(exe_path: &Path) -> Result<String, String
         .iter()
         .any(|g| g.path.eq_ignore_ascii_case(&path_str))
     {
-        return Ok(format!("{name} is already linked in Prisma Game Profiles"));
+        return Ok(crate::i18n::tr_fmt1(
+            "{} já está vinculado aos Perfis de Jogo do Prisma",
+            &name,
+        ));
     }
     cfg.games.push(crate::games::Game {
         name: name.clone(),
@@ -1564,8 +1608,9 @@ pub fn link_exe_to_prisma_game_profile(exe_path: &Path) -> Result<String, String
         size: 0,
     });
     cfg.save();
-    Ok(format!(
-        "Linked {name} to Prisma Game Profile (Surround 5.1 & CPU Sets ready)"
+    Ok(crate::i18n::tr_fmt1(
+        "{} vinculado ao Perfil de Jogo do Prisma (Surround 5.1 e CPU Sets prontos)",
+        &name,
     ))
 }
 
@@ -2041,7 +2086,7 @@ impl Direct2DContextMenu {
         // 8.1: New > (Folder + dynamic ShellNew templates).
         let mut new_children = vec![
             ContextEntry::action(
-                "Folder",
+                crate::i18n::tr("Pasta"),
                 Some("Ctrl+Shift+N"),
                 ContextIcon::Folder,
                 ContextAction::NewFolder,
@@ -2050,17 +2095,22 @@ impl Direct2DContextMenu {
         ];
         for tpl in shell_new.iter().take(16) {
             new_children.push(ContextEntry::action(
-                tpl.label.clone(),
+                tpl.display_label(),
                 None,
                 ContextIcon::File,
                 ContextAction::NewFromTemplate(tpl.clone()),
             ));
         }
-        entries.push(ContextEntry::submenu("new", "New", ContextIcon::Plus, new_children));
+        entries.push(ContextEntry::submenu(
+            "new",
+            crate::i18n::tr("Novo"),
+            ContextIcon::Plus,
+            new_children,
+        ));
 
         // 8.1: Paste variants.
         entries.push(ContextEntry::Action {
-            label: "Paste".into(),
+            label: crate::i18n::tr("Colar").into_owned(),
             shortcut: Some("Ctrl+V".into()),
             icon: ContextIcon::Paste,
             checked: false,
@@ -2070,13 +2120,13 @@ impl Direct2DContextMenu {
         });
         if ctx.clipboard_has_files {
             entries.push(ContextEntry::action(
-                "Paste shortcut",
+                crate::i18n::tr("Colar atalho"),
                 None,
                 ContextIcon::Link,
                 ContextAction::PasteShortcut,
             ));
             entries.push(ContextEntry::action(
-                "Paste verified (SHA-256)",
+                crate::i18n::tr("Colar verificado (SHA-256)"),
                 Some("Ctrl+Shift+V"),
                 ContextIcon::Shield,
                 ContextAction::PasteVerifiedSha256,
@@ -2084,7 +2134,7 @@ impl Direct2DContextMenu {
         }
         if ctx.clipboard_has_image {
             entries.push(ContextEntry::action(
-                "Paste clipboard image as .png",
+                crate::i18n::tr("Colar imagem copiada como .png"),
                 None,
                 ContextIcon::Image,
                 ContextAction::PasteClipboardImagePng,
@@ -2094,7 +2144,7 @@ impl Direct2DContextMenu {
         // 8.2: Undo / Redo <operation>, Terminal >, View >, Sort by >, Group by >.
         entries.push(ContextEntry::Separator);
         entries.push(ContextEntry::Action {
-            label: ctx.undo_label.unwrap_or("Undo").to_string(),
+            label: crate::i18n::tr(ctx.undo_label.unwrap_or("Desfazer")).into_owned(),
             shortcut: Some("Ctrl+Z".into()),
             icon: ContextIcon::Undo,
             checked: false,
@@ -2103,7 +2153,7 @@ impl Direct2DContextMenu {
             action: ContextAction::Undo,
         });
         entries.push(ContextEntry::Action {
-            label: ctx.redo_label.unwrap_or("Redo").to_string(),
+            label: crate::i18n::tr(ctx.redo_label.unwrap_or("Refazer")).into_owned(),
             shortcut: Some("Ctrl+Y".into()),
             icon: ContextIcon::Redo,
             checked: false,
@@ -2115,16 +2165,16 @@ impl Direct2DContextMenu {
         let mut term_children = vec![
             ContextEntry::action(
                 if tools.windows_terminal.is_some() {
-                    "Windows Terminal"
+                    crate::i18n::tr("Windows Terminal")
                 } else {
-                    "PowerShell"
+                    crate::i18n::tr("PowerShell")
                 },
                 None,
                 ContextIcon::Terminal,
                 ContextAction::LaunchTerminal(TerminalLaunchKind::Normal),
             ),
             ContextEntry::action(
-                "Terminal (Administrator)",
+                crate::i18n::tr("Terminal (Administrador)"),
                 None,
                 ContextIcon::Shield,
                 ContextAction::LaunchTerminal(TerminalLaunchKind::Admin),
@@ -2132,7 +2182,7 @@ impl Direct2DContextMenu {
         ];
         if tools.vscode.is_some() {
             term_children.push(ContextEntry::action(
-                "Open in VS Code",
+                crate::i18n::tr("Abrir no VS Code"),
                 None,
                 ContextIcon::Open,
                 ContextAction::LaunchTerminal(TerminalLaunchKind::VsCode),
@@ -2140,7 +2190,7 @@ impl Direct2DContextMenu {
         }
         if tools.cursor.is_some() {
             term_children.push(ContextEntry::action(
-                "Open in Cursor",
+                crate::i18n::tr("Abrir no Cursor"),
                 None,
                 ContextIcon::Open,
                 ContextAction::LaunchTerminal(TerminalLaunchKind::Cursor),
@@ -2148,32 +2198,32 @@ impl Direct2DContextMenu {
         }
         entries.push(ContextEntry::submenu(
             "terminal",
-            "Terminal",
+            crate::i18n::tr("Terminal"),
             ContextIcon::Terminal,
             term_children,
         ));
 
         let view_children = vec![
             ContextEntry::check(
-                "Details",
+                crate::i18n::tr("Detalhes"),
                 ContextIcon::View,
                 state.view_mode == ViewMode::Details,
                 ContextAction::SetViewMode(ViewMode::Details),
             ),
             ContextEntry::check(
-                "List",
+                crate::i18n::tr("Lista"),
                 ContextIcon::View,
                 state.view_mode == ViewMode::List,
                 ContextAction::SetViewMode(ViewMode::List),
             ),
             ContextEntry::check(
-                "Icons — Small",
+                crate::i18n::tr("Ícones — Pequenos"),
                 ContextIcon::View,
                 state.view_mode == ViewMode::Icons && state.icon_size_dip <= ICON_SIZE_SMALL_DIP,
                 ContextAction::SetIconSize(ICON_SIZE_SMALL_DIP),
             ),
             ContextEntry::check(
-                "Icons — Medium",
+                crate::i18n::tr("Ícones — Médios"),
                 ContextIcon::View,
                 state.view_mode == ViewMode::Icons
                     && state.icon_size_dip > ICON_SIZE_SMALL_DIP
@@ -2181,94 +2231,109 @@ impl Direct2DContextMenu {
                 ContextAction::SetIconSize(ICON_SIZE_MEDIUM_DIP),
             ),
             ContextEntry::check(
-                "Icons — Large",
+                crate::i18n::tr("Ícones — Grandes"),
                 ContextIcon::View,
                 state.view_mode == ViewMode::Icons && state.icon_size_dip > ICON_SIZE_MEDIUM_DIP,
                 ContextAction::SetIconSize(ICON_SIZE_LARGE_DIP),
             ),
             ContextEntry::check(
-                "Tiles",
+                crate::i18n::tr("Blocos"),
                 ContextIcon::View,
                 state.view_mode == ViewMode::Tiles,
                 ContextAction::SetViewMode(ViewMode::Tiles),
             ),
         ];
-        entries.push(ContextEntry::submenu("view", "View", ContextIcon::View, view_children));
+        entries.push(ContextEntry::submenu(
+            "view",
+            crate::i18n::tr("Exibir"),
+            ContextIcon::View,
+            view_children,
+        ));
 
         let sort_children = vec![
             ContextEntry::check(
-                "Name",
+                crate::i18n::tr("Nome"),
                 ContextIcon::Sort,
                 state.sort_column == SortColumn::Name,
                 ContextAction::SetSortColumn(SortColumn::Name),
             ),
             ContextEntry::check(
-                "Date modified",
+                crate::i18n::tr("Data de modificação"),
                 ContextIcon::Sort,
                 state.sort_column == SortColumn::Modified,
                 ContextAction::SetSortColumn(SortColumn::Modified),
             ),
             ContextEntry::check(
-                "Type",
+                crate::i18n::tr("Tipo"),
                 ContextIcon::Sort,
                 state.sort_column == SortColumn::Type,
                 ContextAction::SetSortColumn(SortColumn::Type),
             ),
             ContextEntry::check(
-                "Size",
+                crate::i18n::tr("Tamanho"),
                 ContextIcon::Sort,
                 state.sort_column == SortColumn::Size,
                 ContextAction::SetSortColumn(SortColumn::Size),
             ),
             ContextEntry::Separator,
             ContextEntry::check(
-                "Ascending",
+                crate::i18n::tr("Crescente"),
                 ContextIcon::None,
                 state.sort_ascending,
                 ContextAction::SetSortAscending(true),
             ),
             ContextEntry::check(
-                "Descending",
+                crate::i18n::tr("Decrescente"),
                 ContextIcon::None,
                 !state.sort_ascending,
                 ContextAction::SetSortAscending(false),
             ),
         ];
-        entries.push(ContextEntry::submenu("sort", "Sort by", ContextIcon::Sort, sort_children));
+        entries.push(ContextEntry::submenu(
+            "sort",
+            crate::i18n::tr("Ordenar por"),
+            ContextIcon::Sort,
+            sort_children,
+        ));
 
         let group_children = vec![
             ContextEntry::check(
-                "None",
+                crate::i18n::tr("Nenhum"),
                 ContextIcon::Group,
                 state.group_by == GroupBy::None,
                 ContextAction::SetGroupBy(GroupBy::None),
             ),
             ContextEntry::check(
-                "Date",
+                crate::i18n::tr("Data"),
                 ContextIcon::Group,
                 state.group_by == GroupBy::Date,
                 ContextAction::SetGroupBy(GroupBy::Date),
             ),
             ContextEntry::check(
-                "Type",
+                crate::i18n::tr("Tipo"),
                 ContextIcon::Group,
                 state.group_by == GroupBy::Type,
                 ContextAction::SetGroupBy(GroupBy::Type),
             ),
             ContextEntry::check(
-                "Size",
+                crate::i18n::tr("Tamanho"),
                 ContextIcon::Group,
                 state.group_by == GroupBy::Size,
                 ContextAction::SetGroupBy(GroupBy::Size),
             ),
             ContextEntry::check(
-                "Cloud status",
+                crate::i18n::tr("Status na nuvem"),
                 ContextIcon::Cloud,
                 state.group_by == GroupBy::CloudStatus,
                 ContextAction::SetGroupBy(GroupBy::CloudStatus),
             ),
         ];
-        entries.push(ContextEntry::submenu("group", "Group by", ContextIcon::Group, group_children));
+        entries.push(ContextEntry::submenu(
+            "group",
+            crate::i18n::tr("Agrupar por"),
+            ContextIcon::Group,
+            group_children,
+        ));
 
         // 8.3: All 9 WinRust Quick Toggles with live checkmarks persisted to `files_state.json`.
         let start_low = state.start_folder.trim_end_matches('\\').to_ascii_lowercase();
@@ -2279,25 +2344,25 @@ impl Direct2DContextMenu {
             .to_ascii_lowercase();
         let start_folder_children = vec![
             ContextEntry::check(
-                "Use current folder",
+                crate::i18n::tr("Usar pasta atual"),
                 ContextIcon::Folder,
                 !start_low.is_empty() && !target_low.is_empty() && start_low == target_low,
                 ContextAction::SetStartFolder(StartFolderChoice::CurrentFolder),
             ),
             ContextEntry::check(
-                "This PC (default)",
+                crate::i18n::tr("Este Computador (padrão)"),
                 ContextIcon::Folder,
                 start_low.is_empty() || start_low == "virtual://this-pc",
                 ContextAction::SetStartFolder(StartFolderChoice::ThisPc),
             ),
             ContextEntry::check(
-                "Downloads",
+                crate::i18n::tr("Downloads"),
                 ContextIcon::Folder,
                 start_low == "shell:downloads",
                 ContextAction::SetStartFolder(StartFolderChoice::Downloads),
             ),
             ContextEntry::check(
-                "Desktop",
+                crate::i18n::tr("Área de Trabalho"),
                 ContextIcon::Folder,
                 start_low == "shell:desktop",
                 ContextAction::SetStartFolder(StartFolderChoice::Desktop),
@@ -2305,55 +2370,55 @@ impl Direct2DContextMenu {
         ];
         let quick_toggles = vec![
             ContextEntry::check(
-                "Preview on hover",
+                crate::i18n::tr("Pré-visualizar ao passar o mouse"),
                 ContextIcon::Toggle,
                 state.preview_on_hover,
                 ContextAction::QuickToggle(QuickToggleKind::PreviewOnHover),
             ),
             ContextEntry::check(
-                "Hidden items",
+                crate::i18n::tr("Itens ocultos"),
                 ContextIcon::Toggle,
                 state.show_hidden,
                 ContextAction::QuickToggle(QuickToggleKind::HiddenItems),
             ),
             ContextEntry::check(
-                "File name extensions",
+                crate::i18n::tr("Extensões de nomes de arquivos"),
                 ContextIcon::Toggle,
                 state.show_extensions,
                 ContextAction::QuickToggle(QuickToggleKind::FileExtensions),
             ),
             ContextEntry::check(
-                "All folders in one window",
+                crate::i18n::tr("Todas as pastas na mesma janela"),
                 ContextIcon::Toggle,
                 state.open_folders_in_single_window,
                 ContextAction::QuickToggle(QuickToggleKind::SingleWindow),
             ),
             ContextEntry::submenu(
                 "start_folder",
-                "Start folder",
+                crate::i18n::tr("Pasta inicial"),
                 ContextIcon::Folder,
                 start_folder_children,
             ),
             ContextEntry::check(
-                "Auto-calculate folder sizes",
+                crate::i18n::tr("Calcular tamanho das pastas automaticamente"),
                 ContextIcon::Toggle,
                 state.auto_folder_sizes,
                 ContextAction::QuickToggle(QuickToggleKind::AutoFolderSizes),
             ),
             ContextEntry::check(
-                "Open .zip files with the default app",
+                crate::i18n::tr("Abrir arquivos .zip com o programa padrão"),
                 ContextIcon::Archive,
                 state.open_zip_with_default_app,
                 ContextAction::QuickToggle(QuickToggleKind::OpenZipWithDefaultApp),
             ),
             ContextEntry::check(
-                "Ask before moving to the Recycle Bin",
+                crate::i18n::tr("Perguntar antes de mover para a Lixeira"),
                 ContextIcon::Trash,
                 state.confirm_recycle_delete,
                 ContextAction::QuickToggle(QuickToggleKind::ConfirmRecycleDelete),
             ),
             ContextEntry::check(
-                "Show the full Windows menu on right-click",
+                crate::i18n::tr("Mostrar menu clássico do Windows no botão direito"),
                 ContextIcon::MoreOptions,
                 state.show_full_windows_menu_on_right_click,
                 ContextAction::QuickToggle(QuickToggleKind::FullWindowsMenuOnRightClick),
@@ -2361,7 +2426,7 @@ impl Direct2DContextMenu {
         ];
         entries.push(ContextEntry::submenu(
             "quick_toggles",
-            "Quick toggles (WinRust)",
+            crate::i18n::tr("Ajustes rápidos"),
             ContextIcon::Toggle,
             quick_toggles,
         ));
@@ -2369,32 +2434,32 @@ impl Direct2DContextMenu {
         // 8.4: Calculate folder sizes, Refresh, Disk usage (0 ms Treemap), Properties, Show more options.
         entries.push(ContextEntry::Separator);
         entries.push(ContextEntry::action(
-            "Calculate folder sizes",
+            crate::i18n::tr("Calcular tamanho das pastas"),
             None,
             ContextIcon::Sort,
             ContextAction::CalculateFolderSizes,
         ));
         entries.push(ContextEntry::action(
-            "Refresh",
+            crate::i18n::tr("Recarregar"),
             Some("F5"),
             ContextIcon::Refresh,
             ContextAction::Refresh,
         ));
         entries.push(ContextEntry::action(
-            "Disk usage (0 ms Treemap)",
+            crate::i18n::tr("Uso do disco (Mapa em 0 ms)"),
             None,
             ContextIcon::Treemap,
             ContextAction::OpenTreemap,
         ));
         entries.push(ContextEntry::Separator);
         entries.push(ContextEntry::action(
-            "Properties",
+            crate::i18n::tr("Propriedades"),
             Some("Alt+Enter"),
             ContextIcon::Properties,
             ContextAction::Properties,
         ));
         entries.push(ContextEntry::action(
-            "Show more options",
+            crate::i18n::tr("Mostrar mais opções"),
             Some("Shift+F10"),
             ContextIcon::MoreOptions,
             ContextAction::ShowMoreOptions,
@@ -2458,20 +2523,20 @@ impl Direct2DContextMenu {
 
         // 8.5: Open / Open in new tab / Open in secondary pane / Open with > / Run as Admin / Wallpaper / Mount.
         entries.push(ContextEntry::action(
-            "Open",
+            crate::i18n::tr("Abrir"),
             Some("Enter"),
             ContextIcon::Open,
             ContextAction::Open,
         ));
         if first_is_dir || any_archive {
             entries.push(ContextEntry::action(
-                "Open in new tab",
+                crate::i18n::tr("Abrir em nova aba"),
                 None,
                 ContextIcon::NewTab,
                 ContextAction::OpenInNewTab,
             ));
             entries.push(ContextEntry::action(
-                "Open in secondary pane",
+                crate::i18n::tr("Abrir no painel lateral"),
                 None,
                 ContextIcon::SplitPane,
                 ContextAction::OpenInSecondaryPane,
@@ -2493,21 +2558,21 @@ impl Direct2DContextMenu {
                 }
             }
             ow_children.push(ContextEntry::action(
-                "Choose another app…",
+                crate::i18n::tr("Escolher outro aplicativo…"),
                 None,
                 ContextIcon::MoreOptions,
                 ContextAction::OpenWithChooseAnother,
             ));
             entries.push(ContextEntry::submenu(
                 "open_with",
-                "Open with",
+                crate::i18n::tr("Abrir com"),
                 ContextIcon::Open,
                 ow_children,
             ));
         }
         if single && is_exec {
             entries.push(ContextEntry::action(
-                "Run as Administrator",
+                crate::i18n::tr("Executar como Administrador"),
                 None,
                 ContextIcon::Shield,
                 ContextAction::RunAsAdmin,
@@ -2515,7 +2580,7 @@ impl Direct2DContextMenu {
         }
         if single && is_image {
             entries.push(ContextEntry::action(
-                "Set as desktop background",
+                crate::i18n::tr("Definir como papel de parede"),
                 None,
                 ContextIcon::Image,
                 ContextAction::SetAsDesktopBackground,
@@ -2523,7 +2588,7 @@ impl Direct2DContextMenu {
         }
         if single && is_mountable {
             entries.push(ContextEntry::action(
-                "Mount virtual disk",
+                crate::i18n::tr("Montar disco virtual"),
                 None,
                 ContextIcon::Disc,
                 ContextAction::MountVirtualDisk,
@@ -2533,30 +2598,30 @@ impl Direct2DContextMenu {
         // 8.6: Cut, Copy, Copy as path, Copy POSIX / WSL path, Share >, Send to >, Create link >, Rename, Delete.
         entries.push(ContextEntry::Separator);
         entries.push(ContextEntry::action(
-            "Cut",
+            crate::i18n::tr("Recortar"),
             Some("Ctrl+X"),
             ContextIcon::Cut,
             ContextAction::Cut,
         ));
         entries.push(ContextEntry::action(
-            "Copy",
+            crate::i18n::tr("Copiar"),
             Some("Ctrl+C"),
             ContextIcon::Copy,
             ContextAction::Copy,
         ));
         entries.push(ContextEntry::submenu(
             "copy_path",
-            "Copy path",
+            crate::i18n::tr("Copiar caminho"),
             ContextIcon::Copy,
             vec![
                 ContextEntry::action(
-                    "Copy as path",
+                    crate::i18n::tr("Copiar como caminho"),
                     Some("Ctrl+Shift+C"),
                     ContextIcon::Copy,
                     ContextAction::CopyAsPath,
                 ),
                 ContextEntry::action(
-                    "Copy POSIX / WSL path",
+                    crate::i18n::tr("Copiar caminho POSIX / WSL"),
                     None,
                     ContextIcon::Terminal,
                     ContextAction::CopyPosixWslPath,
@@ -2566,17 +2631,17 @@ impl Direct2DContextMenu {
 
         entries.push(ContextEntry::submenu(
             "share",
-            "Share",
+            crate::i18n::tr("Compartilhar"),
             ContextIcon::Share,
             vec![
                 ContextEntry::action(
-                    "Prisma P2P (prisma://)",
+                    crate::i18n::tr("Prisma P2P (prisma://)"),
                     None,
                     ContextIcon::Prisma,
                     ContextAction::SharePrismaP2p,
                 ),
                 ContextEntry::action(
-                    "Windows Share / Nearby",
+                    crate::i18n::tr("Compartilhar do Windows / Próximo"),
                     None,
                     ContextIcon::Share,
                     ContextAction::ShareWindowsNearby,
@@ -2586,13 +2651,13 @@ impl Direct2DContextMenu {
 
         let mut sendto_children = vec![
             ContextEntry::action(
-                "Desktop (create shortcut)",
+                crate::i18n::tr("Área de Trabalho (criar atalho)"),
                 None,
                 ContextIcon::Link,
                 ContextAction::SendToDesktopShortcut,
             ),
             ContextEntry::action(
-                "Create shortcut here",
+                crate::i18n::tr("Criar atalho aqui"),
                 None,
                 ContextIcon::Link,
                 ContextAction::CreateShortcut,
@@ -2611,24 +2676,24 @@ impl Direct2DContextMenu {
         }
         entries.push(ContextEntry::submenu(
             "send_to",
-            "Send to",
+            crate::i18n::tr("Enviar para"),
             ContextIcon::Share,
             sendto_children,
         ));
 
         entries.push(ContextEntry::submenu(
             "create_link",
-            "Create link",
+            crate::i18n::tr("Criar link"),
             ContextIcon::Link,
             vec![
                 ContextEntry::action(
-                    "Symbolic link",
+                    crate::i18n::tr("Link simbólico"),
                     None,
                     ContextIcon::Link,
                     ContextAction::CreateSymlink,
                 ),
                 ContextEntry::Action {
-                    label: "Hardlink".into(),
+                    label: crate::i18n::tr("Link físico (Hardlink)").into_owned(),
                     shortcut: None,
                     icon: ContextIcon::Link,
                     checked: false,
@@ -2641,22 +2706,22 @@ impl Direct2DContextMenu {
 
         entries.push(ContextEntry::action(
             if ctx.selected_paths.len() >= 2 {
-                "Batch Rename Studio…"
+                crate::i18n::tr("Renomear em lote…")
             } else {
-                "Rename"
+                crate::i18n::tr("Renomear")
             },
             Some("F2"),
             ContextIcon::Rename,
             ContextAction::Rename,
         ));
         entries.push(ContextEntry::action(
-            "Delete",
+            crate::i18n::tr("Excluir"),
             Some("Del"),
             ContextIcon::Trash,
             ContextAction::DeleteRecycle,
         ));
         entries.push(ContextEntry::Action {
-            label: "Prisma Protected Delete".into(),
+            label: crate::i18n::tr("Exclusão Protegida Prisma").into_owned(),
             shortcut: Some("Shift+Del".into()),
             icon: ContextIcon::Shield,
             checked: false,
@@ -2689,19 +2754,19 @@ impl Direct2DContextMenu {
                 ContextAction::CompressTo(CompressTargetKind::TarLz4),
             ),
             ContextEntry::action(
-                "Compress to .zip",
+                crate::i18n::tr("Compactar em .zip"),
                 None,
                 ContextIcon::Archive,
                 ContextAction::CompressTo(CompressTargetKind::Zip),
             ),
             ContextEntry::action(
-                "Compress to .7z",
+                crate::i18n::tr("Compactar em .7z"),
                 None,
                 ContextIcon::Archive,
                 ContextAction::CompressTo(CompressTargetKind::SevenZip),
             ),
             ContextEntry::action(
-                "Compress to .tar.gz",
+                crate::i18n::tr("Compactar em .tar.gz"),
                 None,
                 ContextIcon::Archive,
                 ContextAction::CompressTo(CompressTargetKind::TarGz),
@@ -2714,16 +2779,16 @@ impl Direct2DContextMenu {
                 .find(|p| archive::is_supported_archive_path(p))
                 .map(|p| archive::archive_stem_clean(p))
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "Archive".into());
+                .unwrap_or_else(|| crate::i18n::tr("Arquivo compactado").into_owned());
             comp_children.push(ContextEntry::Separator);
             comp_children.push(ContextEntry::action(
-                "Extract here",
+                crate::i18n::tr("Extrair aqui"),
                 None,
                 ContextIcon::Archive,
                 ContextAction::ExtractHere,
             ));
             comp_children.push(ContextEntry::action(
-                format!("Extract to \"{stem}\\\""),
+                crate::i18n::tr_fmt1("Extrair para \"{}\\\"", &stem),
                 None,
                 ContextIcon::Folder,
                 ContextAction::ExtractToStem,
@@ -2740,7 +2805,7 @@ impl Direct2DContextMenu {
             comp_children,
         ));
         entries.push(ContextEntry::action(
-            "Open in Terminal",
+            crate::i18n::tr("Abrir no Terminal"),
             None,
             ContextIcon::Terminal,
             ContextAction::LaunchTerminal(TerminalLaunchKind::Normal),
@@ -2749,11 +2814,11 @@ impl Direct2DContextMenu {
         // 8.8: Integrity & Signature >.
         entries.push(ContextEntry::submenu(
             "integrity",
-            "Integrity & Signature",
+            crate::i18n::tr("Integridade e Assinatura"),
             ContextIcon::Hash,
             vec![
                 ContextEntry::Action {
-                    label: "SHA-256 checksum".into(),
+                    label: crate::i18n::tr("Hash SHA-256").into_owned(),
                     shortcut: None,
                     icon: ContextIcon::Hash,
                     checked: false,
@@ -2762,7 +2827,7 @@ impl Direct2DContextMenu {
                     action: ContextAction::ComputeHash(HashAlgo::Sha256),
                 },
                 ContextEntry::Action {
-                    label: "BLAKE3 checksum".into(),
+                    label: crate::i18n::tr("Hash BLAKE3").into_owned(),
                     shortcut: None,
                     icon: ContextIcon::Hash,
                     checked: false,
@@ -2771,7 +2836,7 @@ impl Direct2DContextMenu {
                     action: ContextAction::ComputeHash(HashAlgo::Blake3),
                 },
                 ContextEntry::Action {
-                    label: "MD5 checksum".into(),
+                    label: crate::i18n::tr("Hash MD5").into_owned(),
                     shortcut: None,
                     icon: ContextIcon::Hash,
                     checked: false,
@@ -2781,7 +2846,7 @@ impl Direct2DContextMenu {
                 },
                 ContextEntry::Separator,
                 ContextEntry::Action {
-                    label: "Verify Authenticode / ECDSA Signature".into(),
+                    label: crate::i18n::tr("Verificar assinatura Authenticode / ECDSA").into_owned(),
                     shortcut: None,
                     icon: ContextIcon::Shield,
                     checked: false,
@@ -2795,33 +2860,33 @@ impl Direct2DContextMenu {
         // 8.9: Prisma > submenu.
         let mut prisma_children = vec![
             ContextEntry::action(
-                "Share via P2P (prisma://)",
+                crate::i18n::tr("Compartilhar via P2P (prisma://)"),
                 None,
                 ContextIcon::Share,
                 ContextAction::SharePrismaP2p,
             ),
             ContextEntry::action(
-                "Add to Google Drive Backup",
+                crate::i18n::tr("Adicionar ao Backup no Google Drive"),
                 None,
                 ContextIcon::Cloud,
                 ContextAction::PrismaAddToDriveBackup,
             ),
             ContextEntry::Separator,
             ContextEntry::action(
-                "Cloud: Always keep on this device",
+                crate::i18n::tr("Nuvem: Manter sempre neste dispositivo"),
                 None,
                 ContextIcon::Cloud,
                 ContextAction::PrismaCloudPinLocal,
             ),
             ContextEntry::action(
-                "Cloud: Free up space",
+                crate::i18n::tr("Nuvem: Liberar espaço"),
                 None,
                 ContextIcon::Cloud,
                 ContextAction::PrismaCloudFreeSpace,
             ),
             ContextEntry::Separator,
             ContextEntry::action(
-                "File Locksmith (Who is locking this?)",
+                crate::i18n::tr("Desbloqueador de Arquivo (Quem está usando?)"),
                 None,
                 ContextIcon::Lock,
                 ContextAction::PrismaFileLocksmith,
@@ -2829,7 +2894,7 @@ impl Direct2DContextMenu {
         ];
         if single && is_exe {
             prisma_children.push(ContextEntry::action(
-                "Link .exe to Game Profile / Surround 5.1 / CPU Sets",
+                crate::i18n::tr("Vincular .exe a Perfil de Jogo / Surround 5.1 / CPU"),
                 None,
                 ContextIcon::Game,
                 ContextAction::PrismaLinkExeToGameProfile,
@@ -2837,7 +2902,7 @@ impl Direct2DContextMenu {
         }
         entries.push(ContextEntry::submenu(
             "prisma",
-            "Prisma",
+            crate::i18n::tr("Prisma"),
             ContextIcon::Prisma,
             prisma_children,
         ));
@@ -2845,10 +2910,10 @@ impl Direct2DContextMenu {
         // 8.10: Async out-of-UI-thread COM Shell Extensions (`Extensions >`).
         entries.push(ContextEntry::submenu(
             "extensions",
-            "Extensions",
+            crate::i18n::tr("Extensões"),
             ContextIcon::Extension,
             vec![ContextEntry::Action {
-                label: "Loading shell extensions…".into(),
+                label: crate::i18n::tr("Carregando extensões do sistema…").into_owned(),
                 shortcut: None,
                 icon: ContextIcon::Extension,
                 checked: false,
@@ -2860,13 +2925,13 @@ impl Direct2DContextMenu {
 
         entries.push(ContextEntry::Separator);
         entries.push(ContextEntry::action(
-            "Properties",
+            crate::i18n::tr("Propriedades"),
             Some("Alt+Enter"),
             ContextIcon::Properties,
             ContextAction::Properties,
         ));
         entries.push(ContextEntry::action(
-            "Show more options",
+            crate::i18n::tr("Mostrar mais opções"),
             Some("Shift+F10"),
             ContextIcon::MoreOptions,
             ContextAction::ShowMoreOptions,
@@ -2916,7 +2981,7 @@ impl Direct2DContextMenu {
                     let mut next = Vec::new();
                     if ext_items.is_empty() {
                         next.push(ContextEntry::Action {
-                            label: "No third-party extensions".into(),
+                            label: crate::i18n::tr("Nenhuma extensão de terceiros").into_owned(),
                             shortcut: None,
                             icon: ContextIcon::Extension,
                             checked: false,
@@ -2954,7 +3019,7 @@ impl Direct2DContextMenu {
                             next.push(ContextEntry::Separator);
                         }
                         next.push(ContextEntry::action(
-                            "Choose another app…",
+                            crate::i18n::tr("Escolher outro aplicativo…"),
                             None,
                             ContextIcon::MoreOptions,
                             ContextAction::OpenWithChooseAnother,
@@ -3705,8 +3770,39 @@ fn draw_context_icon(canvas: &Canvas, icon: ContextIcon, x: f32, y: f32, s: f32,
 mod tests {
     use super::*;
 
+    struct LangGuard {
+        prev: Option<u8>,
+    }
+
+    impl LangGuard {
+        fn new(lang: u8) -> Self {
+            let prev = crate::i18n::set_thread_lang(Some(lang));
+            Self { prev }
+        }
+    }
+
+    impl Drop for LangGuard {
+        fn drop(&mut self) {
+            crate::i18n::set_thread_lang(self.prev);
+        }
+    }
+
+    fn collect_menu_labels(entries: &[ContextEntry], out: &mut Vec<String>) {
+        for e in entries {
+            match e {
+                ContextEntry::Separator => {}
+                ContextEntry::Action { label, .. } => out.push(label.clone()),
+                ContextEntry::Submenu { label, children, .. } => {
+                    out.push(label.clone());
+                    collect_menu_labels(children, out);
+                }
+            }
+        }
+    }
+
     #[test]
     fn terminal_escape_blocks_injection_and_preserves_drive_roots() {
+        let _guard = LangGuard::new(crate::i18n::PT);
         assert_eq!(escape_wt_dir_arg(r"C:\"), r"C:\.");
         assert_eq!(
             escape_wt_dir_arg(r"C:\tmp\test; cmd /c calc"),
@@ -3717,7 +3813,7 @@ mod tests {
         assert!(!enc.contains(';'));
         assert!(!enc.contains('\''));
         assert_eq!(sanitize_shellnew_stem("Bad:Name/With*Chars...", ".txt"), "BadNameWithChars");
-        assert_eq!(sanitize_shellnew_stem("CON", ".txt"), "New TXT File");
+        assert_eq!(sanitize_shellnew_stem("CON", ".txt"), "Novo arquivo TXT");
     }
 
     #[test]
@@ -3729,8 +3825,9 @@ mod tests {
 
     #[test]
     fn context_menu_builds_under_4ms_and_clamps_magnetically() {
+        let _guard = LangGuard::new(crate::i18n::PT);
         // Warm up DirectWrite factory (always already initialized in live PrismaFilesWnd).
-        let _ = crate::ui::gfx::measure_raw("Open", 11.5, Weight::Regular);
+        let _ = crate::ui::gfx::measure_raw("Abrir", 11.5, Weight::Regular);
         let state = FilesState::default();
         let ctx = ContextMenuContext {
             target_dir: PathBuf::from(r"C:\Demo"),
@@ -3739,7 +3836,7 @@ mod tests {
             is_real_fs: true,
             clipboard_has_files: true,
             clipboard_has_image: true,
-            undo_label: Some("Undo rename"),
+            undo_label: Some("Desfazer renomeação"),
             redo_label: None,
         };
         // Anchor near bottom-right corner to verify magnetic left/up flip!
@@ -3821,8 +3918,8 @@ mod tests {
             is_real_fs: true,
             clipboard_has_files: true,
             clipboard_has_image: true,
-            undo_label: Some("Undo copy"),
-            redo_label: Some("Redo move"),
+            undo_label: Some("Desfazer cópia"),
+            redo_label: Some("Refazer movimentação"),
         };
         let mut bg = Direct2DContextMenu::build_background(
             bg_ctx,
@@ -3841,6 +3938,7 @@ mod tests {
 
     #[test]
     fn keyboard_navigation_skips_separators_and_opens_submenus() {
+        let _guard = LangGuard::new(crate::i18n::PT);
         let state = FilesState::default();
         let bg_ctx = ContextMenuContext {
             target_dir: PathBuf::from(r"C:\Demo"),
@@ -3862,11 +3960,11 @@ mod tests {
             960.0,
             600.0,
         );
-        // Down -> selects "New" submenu (index 0).
+        // Down -> selects "Novo" submenu (index 0).
         let (c, close, act) = menu.on_key(0x28, 960.0, 600.0);
         assert!(c && !close && act.is_none());
         assert_eq!(menu.levels[0].hovered_idx, Some(0));
-        // Right -> opens "New >" submenu and selects "Folder".
+        // Right -> opens "Novo >" submenu and selects "Pasta".
         let (c, close, act) = menu.on_key(0x27, 960.0, 600.0);
         assert!(c && !close && act.is_none());
         assert_eq!(menu.levels.len(), 2);
@@ -3874,5 +3972,320 @@ mod tests {
         let (c, close, act) = menu.on_key(0x0D, 960.0, 600.0);
         assert!(c && close);
         assert_eq!(act, Some(ContextAction::NewFolder));
+    }
+
+    #[test]
+    fn context_menu_labels_are_localized_pt_en_es() {
+        let _guard = LangGuard::new(crate::i18n::PT);
+        let _ = crate::ui::gfx::measure_raw("Abrir", 11.5, Weight::Regular);
+        let state = FilesState::default();
+        let tools = DetectedTools {
+            windows_terminal: Some(PathBuf::from("wt.exe")),
+            pwsh: None,
+            vscode: Some(PathBuf::from("Code.exe")),
+            cursor: Some(PathBuf::from("Cursor.exe")),
+        };
+        // Pre-build ShellNew templates once (simulating ContextMenuServices warmup before language switch).
+        let cached_templates = builtin_shell_new_templates();
+        let reg_fallback_tpl = ShellNewTemplate {
+            extension: ".toml".into(),
+            label: "Arquivo TOML (.toml)".into(),
+            default_stem: "Novo Arquivo TOML".into(),
+            payload: ShellNewPayload::Empty,
+            raw_friendly: Some(None),
+        };
+        let mut cached_with_reg = cached_templates.clone();
+        cached_with_reg.push(reg_fallback_tpl.clone());
+
+        let build_all_labels = |lang: u8| -> Vec<String> {
+            crate::i18n::set_thread_lang(Some(lang));
+            let _ = crate::i18n::tr("Abrir");
+            let bg = Direct2DContextMenu::build_background(
+                ContextMenuContext {
+                    target_dir: PathBuf::from(r"C:\Demo"),
+                    selected_paths: Vec::new(),
+                    selected_is_dir: Vec::new(),
+                    is_real_fs: true,
+                    clipboard_has_files: true,
+                    clipboard_has_image: true,
+                    undo_label: Some("Desfazer renomeação"),
+                    redo_label: Some("Refazer cópia"),
+                },
+                &state,
+                &cached_with_reg,
+                &tools,
+                40.0,
+                40.0,
+                960.0,
+                600.0,
+            );
+            assert!(bg.build_elapsed_us < 4000, "bg build exceeded 4ms in lang {lang}: {}us", bg.build_elapsed_us);
+
+            let mut exe = Direct2DContextMenu::build_selection(
+                ContextMenuContext {
+                    target_dir: PathBuf::from(r"C:\Demo"),
+                    selected_paths: vec![PathBuf::from(r"C:\Demo\game.exe")],
+                    selected_is_dir: vec![false],
+                    is_real_fs: true,
+                    clipboard_has_files: false,
+                    clipboard_has_image: false,
+                    undo_label: None,
+                    redo_label: None,
+                },
+                None,
+                &[],
+                1,
+                40.0,
+                40.0,
+                960.0,
+                600.0,
+            );
+            assert!(exe.build_elapsed_us < 4000, "sel build exceeded 4ms in lang {lang}: {}us", exe.build_elapsed_us);
+
+            let arch = Direct2DContextMenu::build_selection(
+                ContextMenuContext {
+                    target_dir: PathBuf::from(r"C:\Demo"),
+                    selected_paths: vec![
+                        PathBuf::from(r"C:\Demo\Fotos.zip"),
+                        PathBuf::from(r"C:\Demo\Img.png"),
+                    ],
+                    selected_is_dir: vec![false, false],
+                    is_real_fs: true,
+                    clipboard_has_files: false,
+                    clipboard_has_image: false,
+                    undo_label: None,
+                    redo_label: None,
+                },
+                None,
+                &[],
+                2,
+                40.0,
+                40.0,
+                960.0,
+                600.0,
+            );
+            assert!(arch.build_elapsed_us < 4000, "arch build exceeded 4ms in lang {lang}: {}us", arch.build_elapsed_us);
+
+            let img = Direct2DContextMenu::build_selection(
+                ContextMenuContext {
+                    target_dir: PathBuf::from(r"C:\Demo"),
+                    selected_paths: vec![PathBuf::from(r"C:\Demo\wall.png")],
+                    selected_is_dir: vec![false],
+                    is_real_fs: true,
+                    clipboard_has_files: false,
+                    clipboard_has_image: false,
+                    undo_label: None,
+                    redo_label: None,
+                },
+                None,
+                &[],
+                3,
+                40.0,
+                40.0,
+                960.0,
+                600.0,
+            );
+            let iso = Direct2DContextMenu::build_selection(
+                ContextMenuContext {
+                    target_dir: PathBuf::from(r"C:\Demo"),
+                    selected_paths: vec![PathBuf::from(r"C:\Demo\disc.iso")],
+                    selected_is_dir: vec![false],
+                    is_real_fs: true,
+                    clipboard_has_files: false,
+                    clipboard_has_image: false,
+                    undo_label: None,
+                    redo_label: None,
+                },
+                None,
+                &[],
+                4,
+                40.0,
+                40.0,
+                960.0,
+                600.0,
+            );
+
+            let mut labels = Vec::new();
+            collect_menu_labels(&bg.levels[0].entries, &mut labels);
+            collect_menu_labels(&exe.levels[0].entries, &mut labels);
+            assert!(exe.apply_async_extensions(1, &[], Some(&[]), 960.0, 600.0));
+            collect_menu_labels(&exe.levels[0].entries, &mut labels);
+            collect_menu_labels(&arch.levels[0].entries, &mut labels);
+            collect_menu_labels(&img.levels[0].entries, &mut labels);
+            collect_menu_labels(&iso.levels[0].entries, &mut labels);
+
+            // Verify no menu label exceeds MENU_MAX_W (truncation check across all languages).
+            for lbl in &labels {
+                let lw = crate::ui::gfx::measure_raw(lbl, 11.5, Weight::Regular);
+                assert!(
+                    lw + 56.0 <= MENU_MAX_W + 1.0,
+                    "Label overflows MENU_MAX_W ({MENU_MAX_W}) in lang {lang}: {lbl:?} (w={})",
+                    lw + 56.0
+                );
+            }
+            labels
+        };
+
+        let pt_labels = build_all_labels(crate::i18n::PT);
+        assert_eq!(cached_templates[0].resolved_stem(), "Novo documento de texto");
+        assert_eq!(reg_fallback_tpl.resolved_stem(), "Novo Arquivo TOML");
+        let forbidden_en = [
+            "Open with",
+            "Sort by",
+            "Group by",
+            "Quick toggles",
+            "Compress to .zip",
+            "Compress to .7z",
+            "Compress to .tar.gz",
+            "Extract here",
+            "Extract to ",
+            "Integrity & Signature",
+            "Loading shell extensions…",
+            "No third-party extensions",
+            "Show more options",
+            "Choose another app…",
+            "File Locksmith",
+            "Paste shortcut",
+            "Paste verified",
+            "Paste clipboard image",
+            "Icons — Small",
+            "Date modified",
+            "Cloud status",
+            "Preview on hover",
+            "Hidden items",
+            "File name extensions",
+            "Start folder",
+            "Use current folder",
+            "This PC",
+            "Calculate folder sizes",
+            "Disk usage",
+            "Open in new tab",
+            "Open in secondary pane",
+            "Run as Administrator",
+            "Set as desktop background",
+            "Mount virtual disk",
+            "Copy path",
+            "Copy as path",
+            "Copy POSIX / WSL path",
+            "Desktop (create shortcut)",
+            "Create shortcut here",
+            "Create link",
+            "Symbolic link",
+            "Batch Rename",
+            "Prisma Protected Delete",
+            "Open in Terminal",
+            "SHA-256 checksum",
+            "BLAKE3 checksum",
+            "MD5 checksum",
+            "Verify Authenticode",
+            "Share via P2P",
+            "Add to Google Drive Backup",
+            "Cloud: Always keep",
+            "Cloud: Free up space",
+            "Link .exe to Game Profile",
+            "Text Document",
+            "Markdown Document",
+        ];
+        for bad in forbidden_en {
+            assert!(
+                !pt_labels.iter().any(|l| l.contains(bad)),
+                "English context menu string leaked in PT: {bad}"
+            );
+        }
+        for exact_bad_en in [
+            "Hardlink", "Open", "Cut", "Copy", "Rename", "Delete", "Properties", "Refresh",
+            "Undo", "Redo", "Share", "New", "Folder", "View", "List", "Tiles", "Name", "Type",
+            "Size", "None", "Date", "Extensions", "Send to", "Undo rename", "Redo copy",
+        ] {
+            assert!(
+                !pt_labels.iter().any(|l| l == exact_bad_en),
+                "Exact English context menu label leaked in PT: {exact_bad_en}"
+            );
+        }
+        for expected_pt in [
+            "Novo",
+            "Pasta",
+            "Documento de texto (.txt)",
+            "Arquivo TOML (.toml)",
+            "Recarregar",
+            "Ajustes rápidos",
+            "Ordenar por",
+            "Agrupar por",
+            "Abrir com",
+            "Escolher outro aplicativo…",
+            "Integridade e Assinatura",
+            "Desbloqueador de Arquivo (Quem está usando?)",
+            "Carregando extensões do sistema…",
+            "Nenhuma extensão de terceiros",
+            "Mostrar mais opções",
+            "Extrair para \"Fotos\\\"",
+        ] {
+            assert!(
+                pt_labels.iter().any(|l| l == expected_pt),
+                "Missing PT label: {expected_pt}"
+            );
+        }
+
+        let en_labels = build_all_labels(crate::i18n::EN);
+        assert_eq!(cached_templates[0].resolved_stem(), "New Text Document");
+        assert_eq!(reg_fallback_tpl.resolved_stem(), "New TOML File");
+        for expected_en in [
+            "New",
+            "Folder",
+            "Text Document (.txt)",
+            "TOML File (.toml)",
+            "Refresh",
+            "Open with",
+            "Choose another app…",
+            "Sort by",
+            "Group by",
+            "Quick toggles",
+            "Compress to .zip",
+            "Extract here",
+            "Extract to \"Fotos\\\"",
+            "Integrity & Signature",
+            "Loading shell extensions…",
+            "No third-party extensions",
+            "Show more options",
+            "File Locksmith (Who is locking this?)",
+            "Undo rename",
+            "Redo copy",
+        ] {
+            assert!(
+                en_labels.iter().any(|l| l == expected_en),
+                "Missing EN label: {expected_en}"
+            );
+        }
+
+        let es_labels = build_all_labels(crate::i18n::ES);
+        assert_eq!(cached_templates[0].resolved_stem(), "Nuevo documento de texto");
+        assert_eq!(reg_fallback_tpl.resolved_stem(), "Nuevo Archivo TOML");
+        for expected_es in [
+            "Nuevo",
+            "Carpeta",
+            "Documento de texto (.txt)",
+            "Archivo TOML (.toml)",
+            "Recargar",
+            "Abrir con",
+            "Elegir otra aplicación…",
+            "Ordenar por",
+            "Agrupar por",
+            "Ajustes rápidos",
+            "Comprimir en .zip",
+            "Extraer aquí",
+            "Extraer en \"Fotos\\\"",
+            "Integridad y Firma",
+            "Cargando extensiones del sistema…",
+            "Sin extensiones de terceros",
+            "Mostrar más opciones",
+            "Desbloqueador de archivos (¿Quién lo bloquea?)",
+            "Deshacer cambio de nombre",
+            "Rehacer copia",
+        ] {
+            assert!(
+                es_labels.iter().any(|l| l == expected_es),
+                "Missing ES label: {expected_es}"
+            );
+        }
     }
 }

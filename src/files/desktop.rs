@@ -972,7 +972,7 @@ impl DesktopHostRuntime {
             ContextAction::NewFolder => {
                 let candidate = crate::files::context_menu::next_collision_safe_path(
                     &desktop_root,
-                    "Nova pasta",
+                    &crate::i18n::tr("Nova pasta"),
                     "",
                 );
                 let _ = fs::create_dir(&candidate);

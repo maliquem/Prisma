@@ -90,6 +90,20 @@ pub fn system_lang() -> u8 {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_LANG_OVERRIDE: RefCell<Option<u8>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_thread_lang(lang: Option<u8>) -> Option<u8> {
+    let normalized = lang.map(|l| if (l as usize) < NAMES.len() { l } else { EN });
+    let prev = TEST_LANG_OVERRIDE.with(|slot| slot.replace(normalized));
+    let effective = self::lang();
+    CACHE.with(|c| c.borrow_mut().reset(effective));
+    prev
+}
+
 pub fn set_lang(lang: u8) {
     let next = if (lang as usize) < NAMES.len() { lang } else { EN };
     LANG.store(next, Ordering::Relaxed);
@@ -97,6 +111,10 @@ pub fn set_lang(lang: u8) {
 }
 
 pub fn lang() -> u8 {
+    #[cfg(test)]
+    if let Some(l) = TEST_LANG_OVERRIDE.with(|slot| *slot.borrow()) {
+        return l;
+    }
     LANG.load(Ordering::Relaxed)
 }
 
@@ -306,6 +324,27 @@ pub fn tr(s: &str) -> Cow<'_, str> {
     })
 }
 
+/// Tradução em passada única de chave com 1 espaço `{}` (segura mesmo se `a` contiver `{}`).
+pub fn tr_fmt1(pt_key: &str, a: &str) -> String {
+    let tpl = tr(pt_key);
+    match tpl.split_once("{}") {
+        Some((pre, post)) => format!("{pre}{a}{post}"),
+        None => tpl.into_owned(),
+    }
+}
+
+/// Tradução em passada única de chave com 2 espaços `{}` (segura se `a` ou `b` contiver `{}`).
+pub fn tr_fmt2(pt_key: &str, a: &str, b: &str) -> String {
+    let tpl = tr(pt_key);
+    if let Some((pre, rest)) = tpl.split_once("{}") {
+        if let Some((mid, post)) = rest.split_once("{}") {
+            return format!("{pre}{a}{mid}{b}{post}");
+        }
+        return format!("{pre}{a}{rest}");
+    }
+    tpl.into_owned()
+}
+
 /// Teste: grava o que foi desenhado fora do português sem tradução.
 #[cfg(debug_assertions)]
 fn note_missing(s: &str) {
@@ -429,5 +468,13 @@ mod tests {
         assert_eq!(cache.hot.len(), 1);
         assert!(cache.warm.is_empty());
         assert_eq!(calls, 5);
+    }
+
+    #[test]
+    fn tr_fmt_single_pass_preserves_braces_in_args() {
+        let prev = super::set_thread_lang(Some(super::EN));
+        let msg = super::tr_fmt2("{} montado em {}", "disc_{}.iso", r"E:\");
+        assert_eq!(msg, r"Mounted disc_{}.iso at E:\");
+        super::set_thread_lang(prev);
     }
 }

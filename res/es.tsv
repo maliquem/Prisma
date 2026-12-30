@@ -7222,3 +7222,171 @@ Risco zero: mantém a barra e área de trabalho do Windows 11 intactas e ativa P
 Substitui a Barra de Tarefas e o Explorador mantendo explorer.exe vivo, com Modo Teste de 15 minutos e reversão automática.	Reemplaza la Barra de Tareas y el Explorador manteniendo vivo explorer.exe, con Modo de Prueba de 15 minutos y reversión automática.
 Assume o Shell completo sem explorer.exe (Winlogon\Shell opt-in), com ícones da Área de Trabalho, Snap, Áreas Virtuais e sentinela --bar-watch.	Asume el Shell completo sin explorer.exe (Winlogon\Shell opt-in), con iconos del Escritorio, Snap, Escritorios Virtuales y vigía --bar-watch.
 Confirmar	Confirmar
+
+Documento de texto (.txt)	Documento de texto (.txt)
+Novo documento de texto	Nuevo documento de texto
+Documento Markdown (.md)	Documento Markdown (.md)
+Novo documento	Nuevo documento
+Arquivo {}	Archivo {}
+Novo {}	Nuevo {}
+Novo arquivo	Nuevo archivo
+Novo arquivo {}	Nuevo archivo {}
+Nova pasta	Nueva carpeta
+Novo	Nuevo
+Colar atalho	Pegar acceso directo
+Colar verificado (SHA-256)	Pegar verificado (SHA-256)
+Colar imagem copiada como .png	Pegar imagen del portapapeles como .png
+Refazer	Rehacer
+Terminal	Terminal
+Terminal (Administrador)	Terminal (Administrador)
+Abrir no VS Code	Abrir en VS Code
+Abrir no Cursor	Abrir en Cursor
+Exibir	Ver
+Lista	Lista
+Ícones — Pequenos	Iconos — Pequeños
+Ícones — Médios	Iconos — Medianos
+Ícones — Grandes	Iconos — Grandes
+Blocos	Mosaicos
+Data de modificação	Fecha de modificación
+Crescente	Ascendente
+Decrescente	Descendente
+Agrupar por	Agrupar por
+Status na nuvem	Estado en la nube
+Ajustes rápidos	Ajustes rápidos
+Pré-visualizar ao passar o mouse	Vista previa al pasar el cursor
+Itens ocultos	Elementos ocultos
+Extensões de nomes de arquivos	Extensiones de nombre de archivo
+Todas as pastas na mesma janela	Todas las carpetas en una sola ventana
+Pasta inicial	Carpeta de inicio
+Usar pasta atual	Usar carpeta actual
+Este Computador (padrão)	Este equipo (predeterminado)
+Calcular tamanho das pastas automaticamente	Calcular tamaño de carpetas automáticamente
+Abrir arquivos .zip com o programa padrão	Abrir archivos .zip con la app predeterminada
+Perguntar antes de mover para a Lixeira	Preguntar antes de mover a la Papelera
+Mostrar menu clássico do Windows no botão direito	Mostrar menú clásico de Windows al hacer clic derecho
+Calcular tamanho das pastas	Calcular tamaño de carpetas
+Uso do disco (Mapa em 0 ms)	Uso de disco (Mapa en 0 ms)
+Mostrar mais opções	Mostrar más opciones
+Abrir em nova aba	Abrir en nueva pestaña
+Abrir no painel lateral	Abrir en panel secundario
+Escolher outro aplicativo…	Elegir otra aplicación…
+Executar como Administrador	Ejecutar como Administrador
+Definir como papel de parede	Establecer como fondo de escritorio
+Montar disco virtual	Montar disco virtual
+Recortar	Cortar
+Copiar como caminho	Copiar como ruta
+Copiar caminho POSIX / WSL	Copiar ruta POSIX / WSL
+Prisma P2P (prisma://)	Prisma P2P (prisma://)
+Compartilhar do Windows / Próximo	Compartir de Windows / Cercano
+Enviar para	Enviar a
+Área de Trabalho (criar atalho)	Escritorio (crear acceso directo)
+Criar atalho aqui	Crear acceso directo aquí
+Criar link	Crear enlace
+Link simbólico	Enlace simbólico
+Link físico (Hardlink)	Enlace físico (Hardlink)
+Renomear em lote…	Renombrar por lotes…
+Exclusão Protegida Prisma	Eliminación Protegida Prisma
+Compactar em .zip	Comprimir en .zip
+Compactar em .7z	Comprimir en .7z
+Compactar em .tar.gz	Comprimir en .tar.gz
+Extrair aqui	Extraer aquí
+Extrair para "{}\"	Extraer en "{}\"
+Abrir no Terminal	Abrir en Terminal
+Integridade e Assinatura	Integridad y Firma
+Hash SHA-256	Suma SHA-256
+Hash BLAKE3	Suma BLAKE3
+Hash MD5	Suma MD5
+Verificar assinatura Authenticode / ECDSA	Verificar firma Authenticode / ECDSA
+Compartilhar via P2P (prisma://)	Compartir vía P2P (prisma://)
+Adicionar ao Backup no Google Drive	Añadir a Copia en Google Drive
+Nuvem: Manter sempre neste dispositivo	Nube: Mantener siempre en este dispositivo
+Nuvem: Liberar espaço	Nube: Liberar espacio
+Desbloqueador de Arquivo (Quem está usando?)	Desbloqueador de archivos (¿Quién lo bloquea?)
+Vincular .exe a Perfil de Jogo / Surround 5.1 / CPU	Vincular .exe a Perfil de Juego / Surround 5.1 / CPU
+Extensões	Extensiones
+Carregando extensões do sistema…	Cargando extensiones del sistema…
+Nenhuma extensão de terceiros	Sin extensiones de terceros
+Desfazer renomeação	Deshacer cambio de nombre
+Desfazer criação	Deshacer creación
+Desfazer cópia	Deshacer copia
+Desfazer movimentação	Deshacer movimiento
+Desfazer exclusão	Deshacer eliminación
+Refazer renomeação	Rehacer cambio de nombre
+Refazer criação	Rehacer creación
+Refazer cópia	Rehacer copia
+Refazer movimentação	Rehacer movimiento
+Refazer exclusão	Rehacer eliminación
+Nada para desfazer	Nada que deshacer
+Nada para refazer	Nada que rehacer
+As propriedades exigem um arquivo ou pasta do sistema	Las propiedades requieren un archivo o carpeta del sistema
+O mapa de uso do disco exige uma pasta do sistema	El mapa de uso de disco requiere una carpeta del sistema
+Não é possível criar itens em um local virtual	No se pueden crear elementos en una ubicación virtual
+{} atalho(s) criado(s)	Se crearon {} acceso(s) directo(s)
+Imagem da área de transferência salva como {}	Imagen del portapapeles guardada como {}
+Menu clássico do Windows ativado (Shift+Botão direito abre o menu Prisma)	Menú clásico de Windows activado (Mayús+Clic derecho abre el menú Prisma)
+Pasta inicial definida para {}	Carpeta de inicio establecida en {}
+Calculando tamanho das pastas…	Calculando tamaño de carpetas…
+Papel de parede atualizado	Fondo de escritorio actualizado
+imagem de disco	imagen de disco
+Montando {}…	Montando {}…
+{} montado em {}	{} montado en {}
+{} montado	{} montado
+Falha ao montar: {}	Error al montar: {}
+Caminho(s) copiado(s) para a área de transferência	Ruta(s) copiada(s) al portapapeles
+Caminho(s) POSIX / WSL copiado(s) para a área de transferência	Ruta(s) POSIX / WSL copiada(s) al portapapeles
+Enviado para o Compartilhamento P2P do Prisma	Enviado a Compartir P2P de Prisma
+Falha ao abrir Compartilhamento Prisma: {}	Error al abrir Compartir de Prisma: {}
+{} atalho(s) enviado(s) para a Área de Trabalho	Se enviaron {} acceso(s) directo(s) al Escritorio
+Hardlink NTFS criado	Enlace físico NTFS creado
+Link simbólico criado	Enlace simbólico creado
+Compactando para {}…	Comprimiendo en {}…
+{} criado	{} creado
+Falha na compactação: {}	Error al comprimir: {}
+Extraindo arquivo…	Extrayendo archivo…
+{} item(ns) extraído(s)	{} elemento(s) extraído(s)
+Falha na extração: {}	Error al extraer: {}
+Extraído	Extraído
+Calculando {}…	Calculando {}…
+{} ({}…) — Confere com a área de transferência ✓	{} ({}…) — Coincide con el portapapeles ✓
+{} ({}…) copiado — Diferente da área de transferência ✕	{} ({}…) copiado — No coincide con el portapapeles ✕
+{} copiado: {}…	{} copiado: {}…
+Falha ao calcular hash: {}	Error al calcular suma: {}
+Enviado para o Backup no Google Drive do Prisma	Enviado a Copia en Google Drive de Prisma
+Falha ao enviar para o Backup: {}	Error al enviar a Copia: {}
+Fixando item(ns) da nuvem localmente…	Fijando elemento(s) en la nube localmente…
+Liberando espaço local da nuvem…	Liberando espacio local en la nube…
+{} item(ns) da nuvem fixado(s) neste dispositivo	Se fijaron {} elemento(s) en la nube en este dispositivo
+Espaço local liberado para {} item(ns) da nuvem	Se liberó espacio local para {} elemento(s) en la nube
+Estado na nuvem: {}	Estado en la nube: {}
+Arquivo compactado	Archivo comprimido
+Apenas arquivos .exe podem ser vinculados a um Perfil de Jogo do Prisma	Solo se pueden vincular archivos .exe a un Perfil de Juego de Prisma
+{} já está vinculado aos Perfis de Jogo do Prisma	{} ya está vinculado en los Perfiles de Juego de Prisma
+{} vinculado ao Perfil de Jogo do Prisma (Surround 5.1 e CPU Sets prontos)	{} vinculado al Perfil de Juego de Prisma (Surround 5.1 y CPU Sets listos)
+{} item(ns) recortado(s)	{} elemento(s) cortado(s)
+{} item(ns) copiado(s)	{} elemento(s) copiado(s)
+Não é possível colar em um local virtual	No se puede pegar en una ubicación virtual
+Na fila do HDD (evitando sobrecarga do disco)…	En cola del HDD (evitando saturación del disco)…
+Movendo itens da área de transferência…	Moviendo elementos del portapapeles…
+Colando com verificação (SHA-256)…	Pegando con verificación (SHA-256)…
+Copiando itens da área de transferência…	Copiando elementos del portapapeles…
+Não é possível colar atalhos em um local virtual	No se pueden pegar accesos directos en una ubicación virtual
+Nenhum arquivo na área de transferência para criar atalhos	No hay archivos en el portapapeles para crear accesos directos
+Renomeação desfeita ({} item(ns))	Cambio de nombre deshecho ({} elemento(s))
+Movimentação desfeita ({} item(ns))	Movimiento deshecho ({} elemento(s))
+O item criado não existe mais	El elemento creado ya no existe
+Falha ao desfazer criação: {}	Error al deshacer creación: {}
+Criação de '{}' desfeita	Creación de '{}' deshecha
+Os itens copiados não existem mais	Los elementos copiados ya no existen
+Cópia desfeita ({} item(ns) removido(s))	Copia deshecha ({} elemento(s) eliminado(s))
+{} item(ns) restaurado(s) da Lixeira	Se restauraron {} elemento(s) de la Papelera
+Renomeação refeita ({} item(ns))	Cambio de nombre rehecho ({} elemento(s))
+Movimentação refeita ({} item(ns))	Movimiento rehecho ({} elemento(s))
+O destino já existe	El destino ya existe
+Falha ao refazer criação de pasta: {}	Error al rehacer creación de carpeta: {}
+Falha ao refazer criação de arquivo: {}	Error al rehacer creación de archivo: {}
+Criação de '{}' refeita	Creación de '{}' rehecha
+Não é possível refazer a cópia após remoção permanente	No es posible rehacer la copia tras eliminación permanente
+Cópia refeita ({} item(ns) restaurado(s))	Copia rehecha ({} elemento(s) restaurado(s))
+Criação refeita ({} item(ns) restaurado(s))	Creación rehecha ({} elemento(s) restaurado(s))
+Os itens para excluir novamente não existem mais	Los elementos a volver a eliminar ya no existen
+Exclusão refeita ({} item(ns) movido(s) para a Lixeira)	Eliminación rehecha ({} elemento(s) movido(s) a la Papelera)
