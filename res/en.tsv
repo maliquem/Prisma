@@ -7393,7 +7393,6 @@ Os itens para excluir novamente não existem mais	Items to re-delete no longer e
 Exclusão refeita ({} item(ns) movido(s) para a Lixeira)	Redid delete ({} item(s) moved to Recycle Bin)
 
 Página Prisma Shell	Prisma Shell page
-Barra de tarefas, gerenciador de arquivos, papel de parede HDR10, área de trabalho e atalhos Win+*.	Taskbar, file manager, HDR10 wallpaper, desktop, and Win+* shortcuts.
 Níveis de Adoção Progressiva 1–3, Aparência do Shell, Papel de Parede HDR10, Área de Trabalho e suíte Win+*.	Progressive Adoption Levels 1–3, Shell Appearance, HDR10 Wallpaper, Desktop & Win+* suite.
 Acesso Rápido & Aparência do Shell	Quick Launch & Shell Appearance
 Abrir Barra	Launch Bar
@@ -7406,3 +7405,7 @@ Tema aplicado e sincronizado ao vivo (< 2 ms)	Theme applied & synced live (< 2 m
 Tema do Shell salvo	Shell theme saved
 Aplicar tema {} em todas as janelas do Prisma Shell	Apply {} theme across all Prisma Shell windows
 Confirmar ({})	Confirm ({})
+BETA	BETA
+Em beta. Barra de tarefas, gerenciador de arquivos, papel de parede HDR10, área de trabalho e atalhos Win+*.	In beta. Taskbar, file manager, HDR10 wallpaper, desktop, and Win+* shortcuts.
+Prisma Shell (Beta Público)	Prisma Shell (Public Beta)
+Todos os módulos já estão disponíveis para uso, mas o Shell ainda está em fase Beta e pode receber ajustes de acabamento e compatibilidade. O Nível 1 vem ativo por padrão sem alterar sua barra ou área de trabalho do Windows; nos Níveis 2 e 3, Reverter para Explorer restaura tudo em 1 clique.	All modules are ready to use, while Shell is still in Beta and may receive polish and compatibility adjustments. Level 1 is active by default without changing your Windows taskbar or desktop; in Levels 2 and 3, Revert to Explorer restores everything in 1 click.

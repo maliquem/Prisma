@@ -47,6 +47,8 @@ thread_local! {
     static SHELL_PAGE_CACHE: RefCell<Option<ShellPageCache>> = const { RefCell::new(None) };
 }
 
+const BETA_BODY: &str = "Todos os módulos já estão disponíveis para uso, mas o Shell ainda está em fase Beta e pode receber ajustes de acabamento e compatibilidade. O Nível 1 vem ativo por padrão sem alterar sua barra ou área de trabalho do Windows; nos Níveis 2 e 3, Reverter para Explorer restaura tudo em 1 clique.";
+
 /// Limpa o cache em memória da página para recarregar os JSONs do Shell na próxima abertura.
 pub fn invalidate_cache() {
     SHELL_PAGE_CACHE.with(|c| {
@@ -116,6 +118,8 @@ fn draw_active_level_pill(ui: &mut Ui, r: Rect, label: &str) {
 }
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
+    let title_w = measure("Prisma Shell", 24.0, Weight::Semibold, None).0;
+    let beta_bw = (measure("BETA", 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
     header_room(
         ui,
         a,
@@ -123,6 +127,8 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         "Níveis de Adoção Progressiva 1–3, Aparência do Shell, Papel de Parede HDR10, Área de Trabalho e suíte Win+*.",
         56.0,
     );
+    let hdr_bx = (a.x + 28.0 + title_w + 12.0).min(a.right() - 28.0 - beta_bw);
+    ui.badge(hdr_bx, 27.0, 22.0, "BETA", WARN);
 
     let x = a.x + 28.0;
     let w = a.w - 56.0;
@@ -153,9 +159,33 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     }
 
     let cw = view.w - 12.0;
-    let total_h = 920.0f32;
+    let body_w = (cw - 32.0).max(160.0);
+    let body_h = measure(BETA_BODY, 11.5, Weight::Regular, Some(body_w)).1.ceil();
+    let beta_h = (36.0 + body_h + 10.0).max(72.0);
+    let total_h = 920.0f32 + beta_h + 12.0;
     ui.begin_scroll("shell-page-scroll", view, total_h);
     let mut y = view.y;
+
+    // Aviso Beta Público no topo da página
+    let card_beta = rect(view.x, y, cw, beta_h);
+    tinted_card(ui, card_beta, WARN);
+    let pill_w = ui.badge(card_beta.x + 16.0, card_beta.y + 10.0, 20.0, "BETA", WARN);
+    ui.c.text_fit(
+        rect(card_beta.x + 16.0 + pill_w + 8.0, card_beta.y + 9.0, (cw - 32.0 - pill_w - 8.0).max(120.0), 22.0),
+        "Prisma Shell (Beta Público)",
+        14.0,
+        WARN,
+        Align::Left,
+        Weight::Semibold,
+    );
+    ui.c.text_wrap(
+        rect(card_beta.x + 16.0, card_beta.y + 34.0, body_w, body_h + 4.0),
+        BETA_BODY,
+        11.5,
+        TEXT2,
+        Weight::Regular,
+    );
+    y = card_beta.bottom() + 12.0;
 
     // 0. Quick-Launch & Live Shell Material/Theme card
     let card_quick = rect(view.x, y, cw, 188.0);
@@ -674,6 +704,22 @@ mod tests {
         let start_src = format!("Abrindo {}…", QUICK_LAUNCH[2].2);
         assert_eq!(tr(&start_src), "Launching Start Menu…");
         assert_eq!(tr("Confirmar (14:59)"), "Confirm (14:59)");
+        crate::i18n::set_thread_lang(prev);
+    }
+
+    #[test]
+    fn shell_beta_notice_and_translations_present() {
+        let shell_nav = super::NAV.iter().find(|n| n.0 == Page::Shell).expect("missing Page::Shell in NAV");
+        assert!(shell_nav.3.starts_with("Em beta. "), "unexpected Shell NAV desc: {}", shell_nav.3);
+        let prev = crate::i18n::set_thread_lang(Some(crate::i18n::EN));
+        assert_eq!(tr("BETA"), "BETA");
+        assert_eq!(tr("Prisma Shell (Beta Público)"), "Prisma Shell (Public Beta)");
+        assert!(tr(shell_nav.3).starts_with("In beta. "));
+        assert_ne!(tr(BETA_BODY), BETA_BODY);
+        crate::i18n::set_thread_lang(Some(crate::i18n::ES));
+        assert_eq!(tr("Prisma Shell (Beta Público)"), "Prisma Shell (Beta Pública)");
+        assert!(tr(shell_nav.3).starts_with("En beta. "));
+        assert_ne!(tr(BETA_BODY), BETA_BODY);
         crate::i18n::set_thread_lang(prev);
     }
 }

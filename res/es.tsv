@@ -7392,7 +7392,6 @@ Os itens para excluir novamente não existem mais	Los elementos a volver a elimi
 Exclusão refeita ({} item(ns) movido(s) para a Lixeira)	Eliminación rehecha ({} elemento(s) movido(s) a la Papelera)
 
 Página Prisma Shell	Página Prisma Shell
-Barra de tarefas, gerenciador de arquivos, papel de parede HDR10, área de trabalho e atalhos Win+*.	Barra de tareas, gestor de archivos, fondo HDR10, escritorio y atajos Win+*.
 Níveis de Adoção Progressiva 1–3, Aparência do Shell, Papel de Parede HDR10, Área de Trabalho e suíte Win+*.	Niveles de Adopción Progresiva 1–3, Apariencia del Shell, Fondo HDR10, Escritorio y suite Win+*.
 Acesso Rápido & Aparência do Shell	Acceso Rápido y Apariencia del Shell
 Abrir Barra	Abrir Barra
@@ -7405,3 +7404,7 @@ Tema aplicado e sincronizado ao vivo (< 2 ms)	Tema aplicado y sincronizado en vi
 Tema do Shell salvo	Tema del Shell guardado
 Aplicar tema {} em todas as janelas do Prisma Shell	Aplicar tema {} en todas las ventanas de Prisma Shell
 Confirmar ({})	Confirmar ({})
+BETA	BETA
+Em beta. Barra de tarefas, gerenciador de arquivos, papel de parede HDR10, área de trabalho e atalhos Win+*.	En beta. Barra de tareas, gestor de archivos, fondo HDR10, escritorio y atajos Win+*.
+Prisma Shell (Beta Público)	Prisma Shell (Beta Pública)
+Todos os módulos já estão disponíveis para uso, mas o Shell ainda está em fase Beta e pode receber ajustes de acabamento e compatibilidade. O Nível 1 vem ativo por padrão sem alterar sua barra ou área de trabalho do Windows; nos Níveis 2 e 3, Reverter para Explorer restaura tudo em 1 clique.	Todos los módulos ya están listos para usar, pero Shell sigue en fase Beta y puede recibir ajustes de acabado y compatibilidad. El Nivel 1 viene activo por defecto sin alterar tu barra o escritorio de Windows; en los Niveles 2 y 3, Revertir a Explorer lo restaura todo en 1 clic.

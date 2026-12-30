@@ -2,7 +2,7 @@
 
 [English](README.md) · [Português (Brasil)](README.pt-BR.md) · [Español](README.es.md) · [Русский](README.ru.md) · **简体中文**
 
-一款轻量的 Windows 11 实用工具，完全用 Rust 编写，采用自研 Direct2D/DirectWrite 渲染而不依赖任何界面框架（占用 **0 MB** 独立显存，最小化时释放像素缓冲）。它常驻托盘，只加载正在使用的部分，整个程序只有一个 `Prisma.exe`（约 31 MB，v4.2.0）。它可以代替任务管理器，并把高级用户和电脑玩家通常要一个个收集的工具集中在一起。
+一款轻量的 Windows 11 实用工具，完全用 Rust 编写，采用自研 Direct2D/DirectWrite 渲染而不依赖任何界面框架（占用 **0 MB** 独立显存，最小化时释放像素缓冲）。它常驻托盘，只加载正在使用的部分，整个程序只有一个 `Prisma.exe`（约 31 MB，v5.0.0）。它可以代替任务管理器，并把高级用户和电脑玩家通常要一个个收集的工具集中在一起。
 
 **[下载最新版本](https://github.com/maliquem/Prisma/releases/latest)** · **[指南：每项功能的说明（英文）](docs/guide/GUIDE.md)**
 
@@ -66,7 +66,7 @@ Prisma 每天检查一次本页面。有新版本且你打开窗口时，它会�
 - **工具：** **8 组共 30 项工具**（支持双语症状搜索），新增 **验证并修复 WMI**、**重建图标与缩略图缓存**、**修复 Microsoft Store 与应用** 及 **电池与电源健康**。自动生成通俗 **智能结论**（CBS、WinRE、DISM、TRIM、驱动、唤醒计时器），通过 `JobObject` 安全取消进程树，支持 **IPv6 + DoH** DNS 与 `.txt` 报告导出。
 - **复制与 Prisma Shift+Del：** 新增 **活动队列** 标签页（实时速度曲线、CPU/磁盘监控、**实时限速** `无限制`/`50`/`150`/`300 MB/s`、`重试错误` 与剪贴板预填）；**复制列表** 提供 **测试列表** 预演、`仅变更/更新`、`跳过仅云端（OneDrive）` 和 **`.sha256` 清单导出**。**Shift+Del** 在 **已删除** 标签页中标记 **Plan B (`takeown`/`icacls`)** 与重启待删 **`MoveFileEx`** 计数。
 - **下载：** HTTP/2 + `Range` 多连接/多镜像管理器，支持 **URL 批量范围展开**（`[01-12]`，最多 200 项）、**`#sha256=`** 校验、**`magnet:?` / `.torrent`**、原生 **AES-128 CNG** HLS (`.m3u8`) 解密、一键 **`yt-dlp`**（校验 `SHA2-256SUMS`）与 **`ffmpeg`**（`.ts → .mp4` `360p`–`4K` / `.mp3`）、**队列并发限制**（`1/2/4/8/无限制`）、队列后操作（`通知`、`休眠`）、实时速度曲线及一键安装 **Chrome/Edge 与 Firefox 扩展**（`127.0.0.1:17890` 防 DNS 重绑定）。
-- **Backup（`Prisma Backup`、`Prisma Drive`、`E2EE 保险库`、`快照`、`存档`、`Drive 应用`、`种子`）：** 内置 Google Drive OAuth（或自备 `client.json`），并行扫描 **提速 18×**、删除规则模拟 **提速 60×**、回收站批量删除 **提速 4×**（`IFileOperation`），`.idx.wal` 日志 + 5 万条哈希缓存，自动排除构建/缓存目录，支持限速与内存测速。新增 **Prisma Drive（`cfapi` 按需流式挂载）**（`4 MiB` 分块）、文件夹级 **E2EE 保险库（`AES-256-GCM` + `PBKDF2-SHA256`）**、**免下载云端 SHA-256 审计**、每文件夹最多 **60 个时间快照**、**`backup.pack`** 直传管道（GameTranslation，>4 GB 免重压）、**存档**、**Drive 应用（`DriveFS`）** 与 **种子 → Drive**（qBittorrent WebUI，5 万+ 虚拟树，100 GB 配额，750 GB/天自动暂停与重启续传）。
+- **Backup（`Prisma Backup`、`Prisma Drive`、`E2EE 保险库`、`快照`、`存档`、`Drive 应用`、`种子`）：** 内置 Google Drive OAuth（或自备 `client.json`），并行扫描 **提速 18×**、删除规则模拟 **提速 60×**、回收站批量删除 **提速 4×**（`IFileOperation`），支持按文件夹/子文件夹/文件粒度流式打包 **`.tar.lz4`**（`< 0.5 ms` Merkle 跳过、`AES-256-GCM` E2EE、一键还原），并在 **Prisma Files** 与 **Windows 资源管理器**中支持一键压缩 **`.tar.lz4`** 与智能防双层嵌套解压；`.idx.wal` 日志 + 5 万条哈希缓存，自动排除构建/缓存目录，支持限速与内存测速。新增 **Prisma Drive（`cfapi` 按需流式挂载）**（`4 MiB` 分块）、文件夹级 **E2EE 保险库（`AES-256-GCM` + `PBKDF2-SHA256`）**、**免下载云端 SHA-256 审计**、每文件夹最多 **60 个时间快照**、**`backup.pack`** 直传管道（GameTranslation，>4 GB 免重压）、**存档**、**Drive 应用（`DriveFS`）** 与 **种子 → Drive**（qBittorrent WebUI，5 万+ 虚拟树，100 GB 配额，750 GB/天自动暂停与重启续传）。
 - **安全更新（测试中）：** 汇总社区反馈给出 NVIDIA 驱动与 Windows 更新建议（Gemini/DeepSeek/Claude/ChatGPT，密钥存凭据管理器/DPAPI），**离线优先 WUA 筛选**（`主要`/`全部`），非 NVIDIA 显卡驱动信息，**交互式 `winget` 更新器**（固定/取消固定与批量更新），一键 **测试** 密钥、**立即搜索** 与 **结论历史**。
 - **优化：** 建议关闭闲置进程并保护 **活跃音频与媒体**，提供 **Windows 11 EcoQoS（效率模式）** 批量/单项降耗而不关闭程序，**一键恢复会话** 与累计释放内存统计。
 - **电源：** **Prisma 空闲** 与 **Prisma 游戏** 自动切换（AC + DC、Modern Standby `S0ix`、AMD X3D Dual-CCD），含 **温和热守护**（`75–95 °C`）、**电池自动省电**、**Alt+Tab 保持游戏模式**（`15–300 s`）、2 小时时间线及 **计划编辑器**（筛选、AC/DC 差异高亮、隐藏项、一键恢复 `.pow` 备份）。
@@ -96,6 +96,7 @@ Prisma 每天检查一次本页面。有新版本且你打开窗口时，它会�
 ### Prisma、集成与隐私
 
 - **提醒：** 分类/重要度/重复/稍后提醒/历史（10–200），**自然语言快捷添加**，`+5/+15/+25 番茄钟/+1 小时` 计时器，**`.ics` 导入导出**，4 种悬浮样式（支持 FSE/DND 延迟）与 4 种 WASAPI 提示音，`http`/`https` 与本地程序触发，**Telegram** 机器人（一键获取 Chat ID），Google Drive 与实时 P2P（`iroh`）同步。
+- **Prisma Shell（公开测试版 / Beta）：** 可选的 Direct2D 桌面外壳套件（**Prisma Bar**、**开始菜单**、双栏 **Prisma Files**、`Win+A` **控制中心**、**日历**、遮挡时 `0.0%` GPU 占用的 **HDR10/视频壁纸**、**Snap 布局** 与 `Win+*` 快捷键），内置 6 套实时 OKLCH 材质预设（`< 2 ms` IPC 同步）与 3 级**渐进式启用**：安全的 **Level 1 伴侣模式**默认启用且不改动 Windows 11 任务栏或桌面；**Level 2**（15 分钟安全试用并自动还原）与 **Level 3**（无 `explorer.exe` 纯净模式）需主动开启，并随时支持**一键还原为 Explorer**。
 - **小组件：** 4 种样式（可固定 Windows 11 任务栏的胶囊），**幽灵模式（鼠标穿透）**，**悬停自动躲避**（~22% 透明度），**边缘磁吸**，透明度预设（`100/85/70/50%`），**11 项遥测开关**（含网络与电池）与点击快捷面板。
 - **Prisma Launcher（`prisma-link`）：** 按用户 SID 限制的私有管道，控制监视、电源、无边框、音量、HDR 启动、NVIDIA、截图录制、回放、临时共享邀请、定向 P2P 文件、云存档（`backup.pack`）、手柄与商店游戏库。
 - **强制关闭与替换任务管理器：** 默认 `Alt+F4` 按 PID 结束卡死窗口；一键将 `Ctrl+Shift+Esc` 改为打开 Prisma。

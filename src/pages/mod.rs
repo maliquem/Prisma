@@ -472,7 +472,7 @@ const NAV: &[(Page, &str, Icon, &str)] = &[
     (Page::Volume, "Som", ICON_VOL, "Volume, aparelhos e equalizador de cada saída e de cada programa."),
     (Page::Controllers, "Controles", ICON_PAD, "Botões, macros, menu radial e teclado na tela para controles."),
     (Page::Shortcuts, "Atalhos", ICON_KEYS, "Atalhos globais para abrir programas e funções do Prisma."),
-    (Page::Shell, "Prisma Shell", ICON_SHELL, "Barra de tarefas, gerenciador de arquivos, papel de parede HDR10, área de trabalho e atalhos Win+*."),
+    (Page::Shell, "Prisma Shell", ICON_SHELL, "Em beta. Barra de tarefas, gerenciador de arquivos, papel de parede HDR10, área de trabalho e atalhos Win+*."),
     (Page::Reminders, "Lembretes", ICON_BELL, "Alertas agendados com som, prioridade configurável, gatilhos, Telegram e sincronização."),
     (Page::Widget, "Widget", ICON_WID, "Uso, temperatura, plano de energia, HDR e VRR por cima de tudo."),
     (Page::Adjust, "Configurações", ICON_ADJ, ""),
@@ -687,6 +687,12 @@ pub fn draw(mut ui: Ui, app: &mut App, full: Rect) {
         let color = if current { WHITE } else { TEXT2 };
         if mini {
             ui.c.icon(r.x + 11.0, r.y + 11.0, 22.0, icon, if current { ACCENT } else { color });
+        } else if *page == Page::Shell {
+            ui.c.icon(r.x + 12.0, r.y + (r.h - 18.0) / 2.0, 18.0, icon, if current { ACCENT } else { color });
+            let bw = (measure("BETA", 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+            let label_w = (r.w - 40.0 - bw - 12.0).max(40.0);
+            ui.c.text_fit(rect(r.x + 40.0, r.y, label_w, r.h), label, 13.5, color, Align::Left, if current { Weight::Semibold } else { Weight::Regular });
+            ui.badge(r.right() - bw - 6.0, r.y + (r.h - 18.0) * 0.5, 18.0, "BETA", WARN);
         } else {
             ui.c.icon(r.x + 12.0, r.y + (r.h - 18.0) / 2.0, 18.0, icon, if current { ACCENT } else { color });
             ui.c.text(rect(r.x + 40.0, r.y, r.w - 46.0, r.h), label, 13.5, color, Align::Left, if current { Weight::Semibold } else { Weight::Regular });
